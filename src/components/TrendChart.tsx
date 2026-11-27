@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { PriceSnapshotSummary, TimeseriesPoint } from "../../shared/types.ts";
 import { formatMesoCompact, formatMesoExact } from "../lib/format.ts";
 
@@ -9,6 +9,24 @@ interface TrendChartProps {
   currentLowestPrice?: number | null;
 }
 
+function buildSmoothLinePath(coords: Array<{ x: number; y: number }>): string {
+  if (coords.length === 0) return "";
+  if (coords.length === 1) return `M${coords[0].x.toFixed(1)},${coords[0].y.toFixed(1)}`;
+  let d = `M${coords[0].x.toFixed(1)},${coords[0].y.toFixed(1)}`;
+  for (let i = 0; i < coords.length - 1; i++) {
+    const p0 = coords[i - 1] ?? coords[i];
+    const p1 = coords[i];
+    const p2 = coords[i + 1];
+    const p3 = coords[i + 2] ?? p2;
+    const cp1x = p1.x + (p2.x - p0.x) / 6;
+    const cp1y = p1.y + (p2.y - p0.y) / 6;
+    const cp2x = p2.x - (p3.x - p1.x) / 6;
+    const cp2y = p2.y - (p3.y - p1.y) / 6;
+    d += ` C${cp1x.toFixed(1)},${cp1y.toFixed(1)} ${cp2x.toFixed(1)},${cp2y.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)}`;
+  }
+  return d;
+}
+
 export function TrendChart({
   points,
   snapshots = [],
@@ -16,6 +34,7 @@ export function TrendChart({
   currentLowestPrice,
 }: TrendChartProps) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const gradId = useId();
 
   const validMedians = points
     .map((p) => p.medianPrice)
@@ -34,21 +53,29 @@ export function TrendChart({
   if (allValues.length === 0) {
     return (
       <div
-        className="flex h-36 items-center justify-center rounded border text-xs"
-        style={{ borderColor: "var(--border)", color: "var(--text-secondary)" }}
+        className="flex h-36 items-center justify-center rounded-lg border text-xs"
+        style={{
+          borderColor: "var(--border)",
+          backgroundColor: "var(--bg-canvas)",
+          color: "var(--text-secondary)",
+        }}
       >
         選取期間內尚無成交或追蹤紀錄
       </div>
     );
   }
 
-  const minVal = Math.min(...allValues);
-  const maxVal = Math.max(...allValues);
+  const rawMin = Math.min(...allValues);
+  const rawMax = Math.max(...allValues);
+  const padSpan = Math.max(1, (rawMax - rawMin) * 0.12);
+  const minVal = Math.max(0, rawMin - padSpan * 0.4);
+  const maxVal = rawMax + padSpan * 0.6;
   const span = Math.max(1, maxVal - minVal);
-  const width = 420;
-  const height = 148;
+
+  const width = 340;
+  const height = 144;
   const padX = 12;
-  const padY = 18;
+  const padY = 20;
   const plotW = width - padX * 2;
   const plotH = height - padY * 2;
 
@@ -57,26 +84,23 @@ export function TrendChart({
 
   const yFor = (v: number) => padY + plotH - ((v - minVal) / span) * plotH;
 
-  const medianPath =
-    points.length > 0
-      ? points
-          .map((p, i) => `${i === 0 ? "M" : "L"}${xForPoint(i).toFixed(1)},${yFor(p.medianPrice).toFixed(1)}`)
-          .join(" ")
+  const coords = points.map((p, i) => ({ x: xForPoint(i), y: yFor(p.medianPrice) }));
+  const medianPath = buildSmoothLinePath(coords);
+  const baselineY = padY + plotH;
+  const areaPath =
+    coords.length > 1
+      ? `${medianPath} L${coords[coords.length - 1].x.toFixed(1)},${baselineY.toFixed(1)} L${coords[0].x.toFixed(1)},${baselineY.toFixed(1)} Z`
       : "";
 
   const snapPoints = snapshots.filter((s) => s.min_price != null && s.min_price > 0);
-  const snapPath =
-    snapPoints.length > 1
-      ? snapPoints
-          .map((s, i) => {
-            const x = padX + (i / (snapPoints.length - 1)) * plotW;
-            const y = yFor(s.min_price!);
-            return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
-          })
-          .join(" ")
-      : "";
+  const snapCoords = snapPoints.map((s, i) => ({
+    x: snapPoints.length <= 1 ? padX + plotW / 2 : padX + (i / (snapPoints.length - 1)) * plotW,
+    y: yFor(s.min_price!),
+  }));
+  const snapPath = snapCoords.length > 1 ? buildSmoothLinePath(snapCoords) : "";
 
   const activePoint = hoverIdx != null && points[hoverIdx] ? points[hoverIdx] : null;
+  const activeCoord = hoverIdx != null && coords[hoverIdx] ? coords[hoverIdx] : null;
   const lowestY =
     currentLowestPrice != null && currentLowestPrice > 0 ? yFor(currentLowestPrice) : null;
 
@@ -95,53 +119,39 @@ export function TrendChart({
     setHoverIdx(bestIdx);
   };
 
-  return (
-    <div className="space-y-1.5">
-      <div
-        className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
-        style={{ color: "var(--text-secondary)" }}
-      >
-        <span className="tabular-nums">區間高 {formatMesoCompact(maxVal)}</span>
-        <div className="flex flex-wrap items-center gap-2.5">
-          {points.length > 0 && (
-            <span className="inline-flex items-center gap-1">
-              <span className="inline-block h-0.5 w-3" style={{ backgroundColor: "var(--accent)" }} />
-              <span>官方日中位</span>
-            </span>
-          )}
-          {lowestY != null && (
-            <span className="inline-flex items-center gap-1">
-              <span
-                className="inline-block w-3 border-t border-dashed"
-                style={{ borderColor: "var(--negative)" }}
-              />
-              <span>目前最低 {formatMesoCompact(currentLowestPrice!)}</span>
-            </span>
-          )}
-          {snapPoints.length > 1 && (
-            <span className="inline-flex items-center gap-1">
-              <span
-                className="inline-block h-0.5 w-3"
-                style={{ backgroundColor: "var(--positive)" }}
-              />
-              <span>即時快照</span>
-            </span>
-          )}
-        </div>
-        <span className="tabular-nums">區間低 {formatMesoCompact(minVal)}</span>
-      </div>
+  const tooltipLeftPct = activeCoord
+    ? Math.max(18, Math.min(82, (activeCoord.x / width) * 100))
+    : 50;
+  const tooltipTopPx = activeCoord
+    ? Math.max(4, Math.min(92, (activeCoord.y / height) * 144 - 34))
+    : 8;
 
+  return (
+    <div
+      className="relative rounded-lg border p-2"
+      style={{
+        borderColor: "var(--border)",
+        backgroundColor: "var(--bg-surface)",
+      }}
+    >
       <div className="relative">
         <svg
           viewBox={`0 0 ${width} ${height}`}
-          className="h-36 w-full touch-pan-y rounded border"
-          style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+          className="h-36 w-full touch-pan-y select-none"
           role="img"
           aria-label="歷史價格走勢圖（滑鼠懸停或點擊可檢視各日價格）"
           onPointerMove={(e) => handlePointerPick(e.clientX, e.currentTarget.getBoundingClientRect())}
           onClick={(e) => handlePointerPick(e.clientX, e.currentTarget.getBoundingClientRect())}
           onPointerLeave={() => setHoverIdx(null)}
         >
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="#F97316" stopOpacity="0.24" />
+              <stop offset="100%" stopColor="#F97316" stopOpacity="0.01" />
+            </linearGradient>
+          </defs>
+
+          {/* Subtle horizontal guides */}
           <line
             x1={padX}
             y1={padY + plotH / 2}
@@ -152,6 +162,10 @@ export function TrendChart({
             strokeWidth="1"
           />
 
+          {/* Area fill beneath median curve */}
+          {areaPath && <path d={areaPath} fill={`url(#${gradId})`} />}
+
+          {/* Optional target price line */}
           {targetPrice != null && targetPrice > 0 && (
             <line
               x1={padX}
@@ -164,33 +178,68 @@ export function TrendChart({
             />
           )}
 
+          {/* Current lowest price dashed reference line + label */}
           {lowestY != null && (
-            <line
-              x1={padX}
-              y1={lowestY}
-              x2={width - padX}
-              y2={lowestY}
-              stroke="var(--negative)"
-              strokeDasharray="5 3"
-              strokeWidth="1.35"
-            />
+            <g>
+              <line
+                x1={padX}
+                y1={lowestY}
+                x2={width - padX}
+                y2={lowestY}
+                stroke="#F97316"
+                strokeDasharray="5 3"
+                strokeWidth="1.4"
+              />
+              <rect
+                x={padX}
+                y={Math.max(4, lowestY - 16)}
+                width="62"
+                height="14"
+                rx="3"
+                fill="var(--bg-surface)"
+                fillOpacity="0.92"
+              />
+              <text
+                x={padX + 2}
+                y={Math.max(14, lowestY - 6)}
+                fontSize="9.5"
+                fontWeight="600"
+                fill="#F97316"
+              >
+                目前最低價
+              </text>
+            </g>
           )}
 
+          {/* Smooth median price line */}
           {medianPath && (
             <path
               d={medianPath}
               fill="none"
-              stroke="var(--accent)"
-              strokeWidth="2"
+              stroke="#F97316"
+              strokeWidth="2.2"
+              strokeLinecap="round"
               strokeLinejoin="round"
             />
           )}
 
-          {activePoint && hoverIdx != null && (
+          {/* Snapshots overlay line if available */}
+          {snapPath && (
+            <path
+              d={snapPath}
+              fill="none"
+              stroke="var(--positive)"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+          )}
+
+          {/* Hover vertical guideline */}
+          {activeCoord && (
             <line
-              x1={xForPoint(hoverIdx)}
+              x1={activeCoord.x}
               y1={padY / 2}
-              x2={xForPoint(hoverIdx)}
+              x2={activeCoord.x}
               y2={height - padY / 2}
               stroke="var(--border-strong)"
               strokeDasharray="2 2"
@@ -198,6 +247,7 @@ export function TrendChart({
             />
           )}
 
+          {/* Interactive data points */}
           {points.map((p, i) => {
             const x = xForPoint(i);
             const y = yFor(p.medianPrice);
@@ -220,65 +270,48 @@ export function TrendChart({
                   cx={x}
                   cy={y}
                   r={active ? "4.5" : "2.5"}
-                  fill={active ? "var(--text-primary)" : "var(--accent)"}
-                  stroke={active ? "var(--accent)" : "none"}
-                  strokeWidth={active ? "2" : "0"}
+                  fill={active ? "#FFFFFF" : "#F97316"}
+                  stroke="#F97316"
+                  strokeWidth={active ? "2.2" : "0"}
                   pointerEvents="none"
                 >
                   <title>
-                    {p.bucketDate}: 中位 {formatMesoCompact(p.medianPrice)} ({p.sampleCount} 筆)
+                    {p.bucketDate.slice(0, 10)}: 日中位 {formatMesoExact(p.medianPrice)} ({p.sampleCount} 筆)
                   </title>
                 </circle>
               </g>
             );
           })}
-
-          {snapPath && (
-            <path
-              d={snapPath}
-              fill="none"
-              stroke="var(--positive)"
-              strokeWidth="1.75"
-              strokeLinejoin="round"
-            />
-          )}
         </svg>
 
+        {/* Dark Floating Hover Tooltip (#1F2937) */}
         {activePoint && (
           <div
             role="status"
             data-testid="trend-tooltip"
-            className="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-[11px] tabular-nums"
+            className="pointer-events-none absolute z-20 -translate-x-1/2 whitespace-nowrap rounded-md px-2.5 py-1 text-[11px] font-medium text-white shadow-md tabular-nums"
             style={{
-              borderColor: "var(--border-strong)",
-              backgroundColor: "var(--bg-canvas)",
-              color: "var(--text-primary)",
+              left: `${tooltipLeftPct}%`,
+              top: `${tooltipTopPx}px`,
+              backgroundColor: "#1F2937",
             }}
           >
-            <span className="font-semibold">{activePoint.bucketDate.slice(0, 10)}</span>
-            <span>
-              日中位{" "}
-              <strong style={{ color: "var(--accent)" }}>
-                {formatMesoExact(activePoint.medianPrice)}
-              </strong>{" "}
-              ({formatMesoCompact(activePoint.medianPrice)})
-            </span>
-            <span style={{ color: "var(--text-secondary)" }}>
-              高 {formatMesoCompact(activePoint.maxPrice)} / 低 {formatMesoCompact(activePoint.minPrice)}
+            {activePoint.bucketDate.slice(5, 10).replace("-", "/")} 日中位{" "}
+            <span className="font-bold">{formatMesoCompact(activePoint.medianPrice)}</span>
+            <span className="ml-1.5 text-[10px] text-gray-300">
+              ({activePoint.sampleCount}筆)
             </span>
           </div>
         )}
       </div>
 
-      {points.length > 0 && (
-        <div
-          className="flex justify-between text-[10px] tabular-nums"
-          style={{ color: "var(--text-secondary)" }}
-        >
-          <span>{points[0].bucketDate.slice(0, 10)}</span>
-          <span>{points[points.length - 1].bucketDate.slice(0, 10)}</span>
-        </div>
-      )}
+      <div
+        className="mt-1 flex items-center justify-between px-1 text-[10px] tabular-nums"
+        style={{ color: "var(--text-secondary)" }}
+      >
+        <span>區間低 {formatMesoCompact(rawMin)}</span>
+        <span>區間高 {formatMesoCompact(rawMax)}</span>
+      </div>
     </div>
   );
 }

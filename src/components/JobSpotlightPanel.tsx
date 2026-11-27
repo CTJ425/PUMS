@@ -524,11 +524,11 @@ export function JobSpotlightPanel({
                   const iconUrl = dict.getItemIconUrl(variant.nameKo, variant.itemCode);
                   return (
                     <tr key={variant.variantId} role="row">
-                      <th scope="row" role="rowheader" className="min-w-[165px] text-left font-normal">
+                      <th scope="row" role="rowheader" className="min-w-[148px] text-left font-normal">
                         <button
                           type="button"
                           onClick={() => onInspect(variant)}
-                          className="flex items-center gap-2.5 text-left"
+                          className="flex items-center gap-2 text-left"
                         >
                           <div
                             className="flex h-9 w-9 shrink-0 items-center justify-center rounded border p-1"
@@ -559,7 +559,7 @@ export function JobSpotlightPanel({
                         </button>
                       </th>
 
-                      <td data-label="達標重點" role="cell" className="min-w-[130px]">
+                      <td data-label="達標重點" role="cell" className="min-w-[115px]">
                         <div className="flex flex-wrap items-center gap-1">
                           {variant.gradeLabel && (
                             <span

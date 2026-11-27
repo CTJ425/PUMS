@@ -306,6 +306,10 @@ export function useMarketSearch(dict: BilingualDictionary) {
     sortCol,
     sortDir,
     toggleSort,
+    setSort: (col: TableSortColumn, dir: SortDirection) => {
+      setSortCol(col);
+      setSortDir(dir);
+    },
     reload: () => loadInitial(),
     loadMore,
   };

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { KeyRound, Moon, Search, Sun, X } from "lucide-react";
+import { Bookmark, KeyRound, Moon, Search, Settings, Store, Sun, X } from "lucide-react";
 import type { MarketStatus } from "../../shared/types.ts";
 import type { SearchCandidate } from "../lib/dictionary.ts";
 import { formatMesoCompact } from "../lib/format.ts";
@@ -17,8 +17,11 @@ interface CommandBarProps {
   dictReady: boolean;
   status: MarketStatus | null;
   watchlistCount: number;
+  watchlistOpen: boolean;
+  onToggleWatchlist: () => void;
   hasWriteKey: boolean;
   onOpenWriteKey: () => void;
+  onOpenOptionsDialog: () => void;
   theme: "system" | "light" | "dark";
   onCycleTheme: () => void;
 }
@@ -36,15 +39,20 @@ export function CommandBar({
   dictReady,
   status,
   watchlistCount,
+  watchlistOpen,
+  onToggleWatchlist,
   hasWriteKey,
   onOpenWriteKey,
+  onOpenOptionsDialog,
   theme,
   onCycleTheme,
 }: CommandBarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
+  const settingsRef = useRef<HTMLDivElement>(null);
   const listboxId = useId();
   const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [activeIdx, setActiveIdx] = useState(-1);
   const [debouncedReady, setDebouncedReady] = useState(false);
 
@@ -67,6 +75,9 @@ export function CommandBar({
       if (boxRef.current && !boxRef.current.contains(e.target as Node)) {
         setDropdownOpen(false);
       }
+      if (settingsRef.current && !settingsRef.current.contains(e.target as Node)) {
+        setSettingsOpen(false);
+      }
     };
     window.addEventListener("pointerdown", onPointerDown);
     return () => window.removeEventListener("pointerdown", onPointerDown);
@@ -85,6 +96,9 @@ export function CommandBar({
         e.preventDefault();
         inputRef.current?.focus();
       }
+      if (e.key === "Escape") {
+        setSettingsOpen(false);
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -92,21 +106,32 @@ export function CommandBar({
 
   return (
     <header
-      className="sticky top-0 z-20 border-b px-4 py-2.5"
+      className="sticky top-0 z-30 border-b"
       style={{
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border)",
       }}
     >
-      <div className="mx-auto flex max-w-[1480px] flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <h1 className="text-base font-bold tracking-tight">
+      {/* Upper Utility Row */}
+      <div className="mx-auto flex max-w-[1680px] flex-wrap items-center justify-between gap-3 px-4 py-2.5 lg:px-5">
+        {/* Left: Brand + Sync Status */}
+        <div className="flex items-center gap-2.5">
+          <div
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-ink)" }}
+            aria-hidden="true"
+          >
+            <Store size={17} />
+          </div>
+          <h1 className="text-base font-bold tracking-tight" style={{ color: "var(--text-primary)" }}>
             玩樂宇宙交易所看板
           </h1>
           <span
-            className="inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-xs font-medium"
+            className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium"
             style={{
-              borderColor: "var(--border)",
+              backgroundColor: status?.closed
+                ? "color-mix(in srgb, var(--negative) 12%, transparent)"
+                : "var(--positive-soft)",
               color: status?.closed ? "var(--negative)" : "var(--positive)",
             }}
           >
@@ -119,44 +144,10 @@ export function CommandBar({
             />
             {status?.closed ? "官方維護中" : "同步連線中"}
           </span>
-
-          <nav className="hidden items-center gap-1 lg:flex" aria-label="查詢檢視模式">
-            <button
-              type="button"
-              aria-pressed={viewMode === "market"}
-              onClick={() => onViewModeChange("market")}
-              className="rounded border px-2.5 py-1 text-xs font-semibold transition-colors"
-              style={{
-                borderColor: viewMode === "market" ? "var(--accent)" : "var(--border)",
-                backgroundColor:
-                  viewMode === "market"
-                    ? "color-mix(in srgb, var(--accent) 14%, transparent)"
-                    : "var(--bg-canvas)",
-                color: viewMode === "market" ? "var(--accent)" : "var(--text-secondary)",
-              }}
-            >
-              全部商品
-            </button>
-            <button
-              type="button"
-              aria-pressed={viewMode === "spotlight"}
-              onClick={() => onViewModeChange("spotlight")}
-              className="rounded border px-2.5 py-1 text-xs font-semibold transition-colors"
-              style={{
-                borderColor: viewMode === "spotlight" ? "var(--accent)" : "var(--border)",
-                backgroundColor:
-                  viewMode === "spotlight"
-                    ? "color-mix(in srgb, var(--accent) 14%, transparent)"
-                    : "var(--bg-canvas)",
-                color: viewMode === "spotlight" ? "var(--accent)" : "var(--text-secondary)",
-              }}
-            >
-              各職業重點裝備
-            </button>
-          </nav>
         </div>
 
-        <div ref={boxRef} className="relative min-w-[240px] flex-1 max-w-md">
+        {/* Center: Search Bar + Floating Autocomplete */}
+        <div ref={boxRef} className="relative order-3 w-full md:order-2 md:max-w-md md:flex-1 lg:max-w-lg">
           <Search
             size={15}
             aria-hidden="true"
@@ -223,15 +214,11 @@ export function CommandBar({
                 }
               }
             }}
-            placeholder={
-              dictReady
-                ? "搜尋中文或韓文道具名稱（按 / 聚焦）"
-                : "載入道具字典中，可直接輸入韓文…"
-            }
-            aria-label="搜尋道具名稱"
-            className="w-full rounded border py-1.5 pl-9 pr-8 text-sm transition-colors"
+            placeholder={dictReady ? "搜尋裝備、道具、屬性..." : "載入字典中，可直接輸入名稱..."}
+            aria-label="搜尋裝備、道具、屬性"
+            className="w-full rounded-lg border py-1.5 pl-9 pr-8 text-sm transition-colors"
             style={{
-              backgroundColor: "var(--bg-subtle)",
+              backgroundColor: "var(--bg-canvas)",
               borderColor: "var(--border)",
               color: "var(--text-primary)",
             }}
@@ -258,7 +245,7 @@ export function CommandBar({
               id={listboxId}
               role="listbox"
               aria-label="道具搜尋建議"
-              className="absolute left-0 right-0 top-full z-40 mt-1 max-h-80 overflow-y-auto rounded border py-1"
+              className="absolute left-0 right-0 top-full z-40 mt-1.5 max-h-80 overflow-y-auto rounded-lg border py-1 shadow-lg"
               style={{
                 backgroundColor: "var(--bg-surface)",
                 borderColor: "var(--border-strong)",
@@ -284,11 +271,9 @@ export function CommandBar({
                         setActiveIdx(-1);
                         onPickAutocomplete(cand);
                       }}
-                      className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors"
+                      className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--bg-subtle)]"
                       style={{
-                        backgroundColor: isActive
-                          ? "color-mix(in srgb, var(--accent) 14%, transparent)"
-                          : "transparent",
+                        backgroundColor: isActive ? "var(--accent-soft)" : undefined,
                         color: "var(--text-primary)",
                       }}
                     >
@@ -328,21 +313,37 @@ export function CommandBar({
           )}
         </div>
 
-        <div className="flex items-center gap-2 text-xs">
-          <span
-            className="tabular-nums rounded border px-2.5 py-1.5 font-medium"
+        {/* Right: Watchlist Badge, Write Key, Theme Toggle, Settings Gear */}
+        <div className="order-2 flex items-center gap-2 text-xs md:order-3">
+          <button
+            type="button"
+            onClick={onToggleWatchlist}
+            aria-expanded={watchlistOpen}
+            className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium transition-colors"
             style={{
-              borderColor: "var(--border)",
-              backgroundColor: "var(--bg-subtle)",
+              borderColor: watchlistOpen ? "var(--accent)" : "var(--border)",
+              backgroundColor: watchlistOpen ? "var(--accent-soft)" : "var(--bg-surface)",
+              color: watchlistOpen ? "var(--accent-text)" : "var(--text-primary)",
             }}
+            title="開啟自選盯盤追蹤清單"
           >
-            追蹤中 {watchlistCount}
-          </span>
+            <Bookmark size={13} aria-hidden="true" />
+            <span>追蹤中</span>
+            <span
+              className="tabular-nums inline-flex h-4 min-w-[18px] items-center justify-center rounded-full px-1 text-[11px] font-bold"
+              style={{
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-ink)",
+              }}
+            >
+              {watchlistCount}
+            </span>
+          </button>
 
           <button
             type="button"
             onClick={onOpenWriteKey}
-            className="inline-flex items-center gap-1.5 rounded border px-2.5 py-1.5 font-medium transition-colors"
+            className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium transition-colors"
             style={{
               borderColor: hasWriteKey ? "var(--positive)" : "var(--border)",
               color: hasWriteKey ? "var(--positive)" : "var(--text-secondary)",
@@ -351,14 +352,15 @@ export function CommandBar({
             title="設定共編追蹤寫入金鑰 (X-Watchlist-Key)"
           >
             <KeyRound size={14} aria-hidden="true" />
-            <span>{hasWriteKey ? "已解鎖寫入" : "寫入金鑰"}</span>
+            <span className="hidden sm:inline">{hasWriteKey ? "已解鎖寫入" : "寫入金鑰"}</span>
           </button>
 
           <button
             type="button"
             onClick={onCycleTheme}
             aria-label={`切換主題（目前：${theme === "system" ? "跟隨系統" : theme === "dark" ? "深色" : "淺色"}）`}
-            className="inline-flex items-center gap-1 rounded border px-2.5 py-1.5 font-medium"
+            title={`切換主題（目前：${theme === "system" ? "自動" : theme === "dark" ? "深色" : "淺色"}）`}
+            className="inline-flex items-center gap-1 rounded-lg border p-1.5 font-medium"
             style={{
               borderColor: "var(--border)",
               backgroundColor: "var(--bg-surface)",
@@ -366,13 +368,110 @@ export function CommandBar({
             }}
           >
             {theme === "dark" ? (
-              <Moon size={14} aria-hidden="true" />
+              <Moon size={15} aria-hidden="true" />
             ) : (
-              <Sun size={14} aria-hidden="true" />
+              <Sun size={15} aria-hidden="true" />
             )}
-            <span>{theme === "system" ? "自動" : theme === "dark" ? "深色" : "淺色"}</span>
           </button>
+
+          <div ref={settingsRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setSettingsOpen((o) => !o)}
+              aria-expanded={settingsOpen}
+              aria-label="面板設定與進階能力篩選"
+              className="inline-flex items-center justify-center rounded-lg border p-1.5"
+              style={{
+                borderColor: settingsOpen ? "var(--accent)" : "var(--border)",
+                backgroundColor: settingsOpen ? "var(--accent-soft)" : "var(--bg-surface)",
+                color: settingsOpen ? "var(--accent-text)" : "var(--text-secondary)",
+              }}
+            >
+              <Settings size={15} aria-hidden="true" />
+            </button>
+
+            {settingsOpen && (
+              <div
+                className="absolute right-0 top-full z-40 mt-1.5 w-60 rounded-lg border p-3 text-xs shadow-lg"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-strong)",
+                }}
+              >
+                <div className="mb-2 font-semibold" style={{ color: "var(--text-primary)" }}>
+                  看板快速設定
+                </div>
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      onOpenOptionsDialog();
+                    }}
+                    className="w-full rounded border px-2.5 py-1.5 text-left font-medium hover:bg-[var(--bg-subtle)]"
+                    style={{ borderColor: "var(--border)", color: "var(--text-primary)" }}
+                  >
+                    開啟 67 項進階屬性條件
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      onOpenWriteKey();
+                    }}
+                    className="w-full rounded border px-2.5 py-1.5 text-left font-medium hover:bg-[var(--bg-subtle)]"
+                    style={{ borderColor: "var(--border)", color: "var(--text-primary)" }}
+                  >
+                    設定追蹤寫入金鑰
+                  </button>
+                  <div
+                    className="flex items-center justify-between pt-1 text-[11px] tabular-nums"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    <span>版本資訊</span>
+                    <span>v{__APP_VERSION__} · {__GIT_SHA__}</span>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
+      </div>
+
+      {/* Lower Left-Aligned Navigation Tab Bar */}
+      <div className="border-t" style={{ borderColor: "var(--border)" }}>
+        <nav
+          className="mx-auto flex max-w-[1680px] items-center gap-6 px-4 lg:px-5"
+          role="tablist"
+          aria-label="主檢視切換"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "market"}
+            onClick={() => onViewModeChange("market")}
+            className="py-2.5 text-sm transition-colors"
+            style={{
+              fontWeight: viewMode === "market" ? 700 : 500,
+              color: viewMode === "market" ? "var(--text-primary)" : "var(--text-secondary)",
+            }}
+          >
+            全部商品
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === "spotlight"}
+            onClick={() => onViewModeChange("spotlight")}
+            className="py-2.5 text-sm transition-colors"
+            style={{
+              fontWeight: viewMode === "spotlight" ? 700 : 500,
+              color: viewMode === "spotlight" ? "var(--text-primary)" : "var(--text-secondary)",
+            }}
+          >
+            各職業重點裝備
+          </button>
+        </nav>
       </div>
     </header>
   );

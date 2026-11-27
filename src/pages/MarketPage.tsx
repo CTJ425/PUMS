@@ -1,7 +1,12 @@
-import { PanelLeftOpen } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { X } from "lucide-react";
+import { findCategoryPath, getCategoryLabelZhTw } from "../../shared/categories.ts";
 import { normalizeExtra } from "../../shared/extraKeys.ts";
-import { parseOptionQuery, serializeOptionQuery } from "../../shared/optionCodes.ts";
+import {
+  OPTION_DEF_MAP,
+  parseOptionQuery,
+  serializeOptionQuery,
+} from "../../shared/optionCodes.ts";
 import {
   ARMOUR_MAIN_STAT_PCT_MIN,
   clampStatPct,
@@ -13,11 +18,15 @@ import {
   type SpotlightStatOp,
 } from "../../shared/spotlight.ts";
 import { AdvancedOptionsDialog } from "../components/AdvancedOptionsDialog.tsx";
-import { CategoryFilterBar } from "../components/CategoryFilterBar.tsx";
+import {
+  CategorySidebar,
+  JOB_SHORTCUT_MAP,
+  type JobShortcutId,
+} from "../components/CategorySidebar.tsx";
 import { CommandBar } from "../components/CommandBar.tsx";
 import { ItemInspector, type InspectTarget } from "../components/ItemInspector.tsx";
 import { JobSpotlightPanel } from "../components/JobSpotlightPanel.tsx";
-import { MarketTable } from "../components/MarketTable.tsx";
+import { MarketCardList, type FilterChipItem } from "../components/MarketCardList.tsx";
 import { MobileBottomNav, type MobileNavTab } from "../components/MobileBottomNav.tsx";
 import { WatchlistKeyDialog } from "../components/WatchlistKeyDialog.tsx";
 import { WatchlistSidebar } from "../components/WatchlistSidebar.tsx";
@@ -31,8 +40,12 @@ export function MarketPage() {
   const watchlist = useWatchlist();
 
   const [advOpen, setAdvOpen] = useState(false);
+  const [watchlistOpen, setWatchlistOpen] = useState(false);
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [activeJob, setActiveJob] = useState<JobShortcutId | null>(null);
+  const [prioritizeBelowAvg, setPrioritizeBelowAvg] = useState(false);
+  const [medianPriceMap, setMedianPriceMap] = useState<Map<string, number>>(() => new Map());
+
   const [viewMode, setViewMode] = useState<"market" | "spotlight">(() => {
     try {
       const sp = new URLSearchParams(window.location.search);
@@ -100,7 +113,6 @@ export function MarketPage() {
     return () => window.removeEventListener("storage", onStorage);
   }, [applyColorSchemeMeta]);
 
-  // Sync URL query parameters (q, cat, opt) on initial mount
   useEffect(() => {
     const sp = new URLSearchParams(window.location.search);
     const q = sp.get("q");
@@ -156,6 +168,15 @@ export function MarketPage() {
     });
   }, [applyColorSchemeMeta]);
 
+  const handleMedianLoaded = useCallback((itemCode: string, medianPrice: number) => {
+    setMedianPriceMap((prev) => {
+      if (prev.get(itemCode) === medianPrice) return prev;
+      const next = new Map(prev);
+      next.set(itemCode, medianPrice);
+      return next;
+    });
+  }, []);
+
   const autocompleteItems = useMemo(
     () => (market.queryText.trim() ? dict.searchCandidates(market.queryText, 15) : []),
     [dict, market.queryText],
@@ -177,8 +198,75 @@ export function MarketPage() {
     return map;
   }, [market.sortedItems, watchlist.items]);
 
+  const watchlistCodeSet = useMemo(
+    () => new Set(watchlist.items.map((w) => w.item_code)),
+    [watchlist.items],
+  );
+
+  const filterChips = useMemo<FilterChipItem[]>(() => {
+    const chips: FilterChipItem[] = [];
+    if (activeJob) {
+      const cfg = JOB_SHORTCUT_MAP.get(activeJob);
+      if (cfg) {
+        chips.push({
+          id: `job-${activeJob}`,
+          label: cfg.chipLabel,
+          onRemove: () => setActiveJob(null),
+        });
+      }
+    }
+    if (market.selectedCategory) {
+      const trail = findCategoryPath(market.categories, market.selectedCategory);
+      const leaf = trail?.[trail.length - 1];
+      const catLabel = leaf ? getCategoryLabelZhTw(leaf) : market.selectedCategory;
+      chips.push({
+        id: `cat-${market.selectedCategory}`,
+        label: catLabel,
+        onRemove: () => market.selectCategory(null),
+      });
+    }
+    if (market.queryText.trim()) {
+      chips.push({
+        id: "query-text",
+        label: `關鍵字：${market.queryText.trim()}`,
+        onRemove: () => market.updateQueryText(""),
+      });
+    }
+    if (market.categoryParams.supportsOptionFilters) {
+      for (const f of market.optionFilters) {
+        const def = OPTION_DEF_MAP.get(f.code);
+        const label = def?.labelZhTw ?? String(f.code);
+        let valText = "";
+        if (def?.kind === "choice") {
+          valText = def.choiceLabelsZhTw?.[f.min ?? 0] ?? String(f.min);
+        } else if (def?.kind === "toggle") {
+          valText = "包含";
+        } else {
+          valText = `${f.min ?? ""}~${f.max ?? ""}`;
+        }
+        chips.push({
+          id: `opt-${f.code}`,
+          label: `${label} ${valText}`,
+          onRemove: () =>
+            market.setOptionFilters((prev) => prev.filter((item) => item.code !== f.code)),
+        });
+      }
+    }
+    return chips;
+  }, [
+    activeJob,
+    market,
+  ]);
+
+  const clearAllFilters = useCallback(() => {
+    setActiveJob(null);
+    market.selectCategory(null);
+    market.updateQueryText("");
+    market.setOptionFilters([]);
+  }, [market]);
+
   return (
-    <div className="min-h-screen">
+    <div className="min-h-screen" style={{ backgroundColor: "var(--bg-canvas)" }}>
       <CommandBar
         queryText={market.queryText}
         onQueryChange={(val) => {
@@ -222,8 +310,11 @@ export function MarketPage() {
         dictReady={dictReady}
         status={market.status}
         watchlistCount={watchlist.items.length}
+        watchlistOpen={watchlistOpen}
+        onToggleWatchlist={() => setWatchlistOpen((o) => !o)}
         hasWriteKey={watchlist.hasWriteKey}
         onOpenWriteKey={() => watchlist.setWriteKeyModalOpen(true)}
+        onOpenOptionsDialog={() => setAdvOpen(true)}
         theme={theme}
         onCycleTheme={cycleTheme}
       />
@@ -241,31 +332,36 @@ export function MarketPage() {
         </div>
       )}
 
-      <div className="flex min-h-[calc(100dvh-57px)] items-start">
-        {sidebarOpen && (
-          <WatchlistSidebar
-            items={watchlist.items}
-            configured={watchlist.configured}
-            loading={watchlist.loading}
-            dict={dict}
-            variant="sidebar"
-            onCollapse={() => setSidebarOpen(false)}
-            onRefresh={() => void watchlist.reload()}
-            onSelect={(wl) =>
-              setInspectTarget({
-                itemCode: wl.item_code,
-                itemMainType: wl.item_main_type,
-                itemSubType: wl.item_sub_type,
-                itemNameKo: wl.item_name_ko,
-                initialExtra: wl.extra_filter,
-              })
-            }
-            onUpdateTarget={watchlist.setTargetPrice}
-            onRemove={watchlist.removeItem}
-          />
+      {/* 3-Column Workbench */}
+      <div className="mx-auto flex max-w-[1680px] flex-col items-start gap-4 px-4 py-4 pb-20 lg:flex-row lg:px-5 lg:pb-10">
+        {viewMode === "market" && mobileTab !== "watchlist" && (
+          <div className="w-full shrink-0 space-y-2 lg:sticky lg:top-[112px] lg:w-[252px]">
+            <CategorySidebar
+              categories={market.categories}
+              selectedCategory={market.selectedCategory}
+              onSelectCategory={(cat) => {
+                market.selectCategory(cat);
+                setViewMode("market");
+              }}
+              activeJob={activeJob}
+              onSelectJob={setActiveJob}
+              supportsOptionFilters={market.categoryParams.supportsOptionFilters}
+              optionFilters={market.optionFilters}
+              onChangeOptionFilters={market.setOptionFilters}
+              onOpenOptionsDialog={() => setAdvOpen(true)}
+            />
+            <div
+              data-testid="app-version"
+              aria-label="版本資訊"
+              className="hidden select-none px-1 text-[11px] font-medium tabular-nums lg:block"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              v{__APP_VERSION__} · {__GIT_SHA__}
+            </div>
+          </div>
         )}
 
-        <main className="min-w-0 flex-1 space-y-3 p-3 pb-20 lg:p-4 lg:pb-8">
+        <main className="min-w-0 w-full flex-1 space-y-3">
           {mobileTab === "watchlist" && (
             <div className="lg:hidden">
               <WatchlistSidebar
@@ -325,31 +421,9 @@ export function MarketPage() {
               />
             ) : (
               <>
-                <CategoryFilterBar
-                  categories={market.categories}
-                  selectedCategory={market.selectedCategory}
-                  onSelectCategory={(cat) => {
-                    market.selectCategory(cat);
-                    setViewMode("market");
-                  }}
-                  supportsOptionFilters={market.categoryParams.supportsOptionFilters}
-                  optionFilters={market.optionFilters}
-                  onChangeOptionFilters={market.setOptionFilters}
-                  onRemoveOptionFilter={(code) =>
-                    market.setOptionFilters((prev) => prev.filter((f) => f.code !== code))
-                  }
-                  onOpenOptionsDialog={() => setAdvOpen(true)}
-                  onResetAll={() => {
-                    market.selectCategory(null);
-                    market.updateQueryText("");
-                    market.setOptionFilters([]);
-                    setViewMode("market");
-                  }}
-                />
-
                 {(market.error || watchlist.error) && (
                   <div
-                    className="rounded border px-3 py-2 text-xs font-medium"
+                    className="rounded-lg border px-3 py-2 text-xs font-medium"
                     style={{
                       borderColor: "var(--negative)",
                       color: "var(--negative)",
@@ -361,15 +435,23 @@ export function MarketPage() {
                   </div>
                 )}
 
-                <MarketTable
+                <MarketCardList
                   items={market.sortedItems}
                   loading={market.loading}
                   loadingMore={market.loadingMore}
                   hasNext={market.hasNext}
                   requiresSubtype={market.categoryParams.requiresSubtype}
+                  selectedItemCode={inspectTarget?.itemCode ?? null}
+                  watchlistCodeSet={watchlistCodeSet}
+                  medianPriceMap={medianPriceMap}
+                  filterChips={filterChips}
+                  onClearAllFilters={clearAllFilters}
+                  onRefresh={() => void market.reload()}
+                  prioritizeBelowAvg={prioritizeBelowAvg}
+                  onTogglePrioritizeBelowAvg={() => setPrioritizeBelowAvg((v) => !v)}
                   sortCol={market.sortCol}
                   sortDir={market.sortDir}
-                  onToggleSort={market.toggleSort}
+                  onChangeSort={market.setSort}
                   onLoadMore={() => void market.loadMore()}
                   onInspect={(item) =>
                     setInspectTarget({
@@ -406,16 +488,62 @@ export function MarketPage() {
             v{__APP_VERSION__} · {__GIT_SHA__}
           </div>
         </main>
+
+        {/* Right Detail Panel (sticky 360px column on >=1200px, drawer on smaller screens) */}
+        <ItemInspector
+          target={inspectTarget}
+          optionFilters={viewMode === "spotlight" ? [] : market.optionFilters}
+          watchlistItems={watchlist.items}
+          dict={dict}
+          onClose={() => setInspectTarget(null)}
+          onMedianLoaded={handleMedianLoaded}
+          onAddWatchlist={watchlist.addItem}
+        />
       </div>
 
-      <ItemInspector
-        target={inspectTarget}
-        optionFilters={viewMode === "spotlight" ? [] : market.optionFilters}
-        watchlistItems={watchlist.items}
-        dict={dict}
-        onClose={() => setInspectTarget(null)}
-        onAddWatchlist={watchlist.addItem}
-      />
+      {/* Watchlist Drawer opened via Header "追蹤中" pill */}
+      {watchlistOpen && (
+        <div className="fixed inset-0 z-40 flex justify-end bg-black/30">
+          <div className="h-full w-full max-w-sm overflow-y-auto bg-[var(--bg-surface)] shadow-xl">
+            <div
+              className="flex items-center justify-between border-b px-4 py-3"
+              style={{ borderColor: "var(--border)" }}
+            >
+              <span className="text-sm font-bold">我的追蹤清單 ({watchlist.items.length})</span>
+              <button
+                type="button"
+                onClick={() => setWatchlistOpen(false)}
+                aria-label="關閉追蹤清單"
+                className="rounded p-1 hover:bg-[var(--bg-subtle)]"
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            </div>
+            <div className="p-3">
+              <WatchlistSidebar
+                items={watchlist.items}
+                configured={watchlist.configured}
+                loading={watchlist.loading}
+                dict={dict}
+                variant="page"
+                onRefresh={() => void watchlist.reload()}
+                onSelect={(wl) => {
+                  setWatchlistOpen(false);
+                  setInspectTarget({
+                    itemCode: wl.item_code,
+                    itemMainType: wl.item_main_type,
+                    itemSubType: wl.item_sub_type,
+                    itemNameKo: wl.item_name_ko,
+                    initialExtra: wl.extra_filter,
+                  });
+                }}
+                onUpdateTarget={watchlist.setTargetPrice}
+                onRemove={watchlist.removeItem}
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       <AdvancedOptionsDialog
         open={advOpen}
@@ -442,34 +570,18 @@ export function MarketPage() {
         }}
       />
 
-      {!sidebarOpen && (
-        <div className="fixed bottom-2.5 left-2.5 z-20 hidden items-center gap-1.5 lg:flex">
-          <button
-            type="button"
-            onClick={() => setSidebarOpen(true)}
-            aria-label="展開自選盯盤欄"
-            className="inline-flex items-center gap-1 rounded border px-2.5 py-1 text-xs font-semibold"
-            style={{
-              borderColor: "var(--border-strong)",
-              backgroundColor: "var(--bg-surface)",
-              color: "var(--text-primary)",
-            }}
-          >
-            <PanelLeftOpen size={13} aria-hidden="true" />
-            <span>自選盯盤 ({watchlist.items.length})</span>
-          </button>
-          <div
-            data-testid="app-version"
-            aria-label="版本資訊"
-            className="pointer-events-none select-none rounded border px-2 py-0.5 text-[11px] font-medium tabular-nums"
-            style={{
-              borderColor: "var(--border)",
-              backgroundColor: "color-mix(in srgb, var(--bg-surface) 92%, transparent)",
-              color: "var(--text-secondary)",
-            }}
-          >
-            v{__APP_VERSION__} · {__GIT_SHA__}
-          </div>
+      {viewMode === "spotlight" && (
+        <div
+          data-testid="app-version"
+          aria-label="版本資訊"
+          className="pointer-events-none fixed bottom-2.5 left-2.5 z-20 hidden select-none rounded border px-2 py-0.5 text-[11px] font-medium tabular-nums lg:block"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "color-mix(in srgb, var(--bg-surface) 92%, transparent)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          v{__APP_VERSION__} · {__GIT_SHA__}
         </div>
       )}
     </div>
