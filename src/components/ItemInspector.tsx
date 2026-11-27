@@ -65,27 +65,17 @@ export function ItemInspector({
   onClose,
   onAddWatchlist,
 }: ItemInspectorProps) {
-  const mobileDialogRef = useRef<HTMLDialogElement>(null);
-  const [isDesktop, setIsDesktop] = useState(() =>
-    typeof window !== "undefined" ? window.matchMedia("(min-width: 1024px)").matches : true,
-  );
+  const dialogRef = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
-    const mq = window.matchMedia("(min-width: 1024px)");
-    const onChange = () => setIsDesktop(mq.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
-
-  useEffect(() => {
-    const dialog = mobileDialogRef.current;
+    const dialog = dialogRef.current;
     if (!dialog) return;
-    if (target && !isDesktop) {
+    if (target) {
       if (!dialog.open) dialog.showModal();
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [target, isDesktop]);
+  }, [target]);
 
   const [variants, setVariants] = useState<GroupedItem[]>([]);
   const [selectedExtra, setSelectedExtra] = useState<ExtraRecord | null>(null);
@@ -588,31 +578,20 @@ export function ItemInspector({
     </div>
   );
 
-  if (isDesktop) {
-    return (
-      <aside
-        className="sticky top-16 h-[calc(100vh-5.5rem)] w-[430px] shrink-0 overflow-hidden rounded border"
-        style={{
-          backgroundColor: "var(--bg-surface)",
-          borderColor: "var(--border)",
-        }}
-        aria-label="道具價格明細面板"
-      >
-        {content}
-      </aside>
-    );
-  }
-
   return (
     <dialog
-      ref={mobileDialogRef}
-      aria-label={`${zhTwName} 價格明細`}
+      ref={dialogRef}
+      className="inspector-drawer z-50"
+      aria-label={`${zhTwName} 價格明細抽屜`}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
       }}
+      onClick={(e) => {
+        if (e.target === dialogRef.current) onClose();
+      }}
     >
-      {content}
+      <div className="h-full">{content}</div>
     </dialog>
   );
 }

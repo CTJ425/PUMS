@@ -4,21 +4,21 @@
   color-scheme: light dark;
 
   --bg-canvas-light: #f6f7f9;
-  --bg-canvas-dark: #101216;
+  --bg-canvas-dark: #0d1015;
   --bg-surface-light: #ffffff;
-  --bg-surface-dark: #16191f;
+  --bg-surface-dark: #141820;
   --bg-subtle-light: #eef0f4;
-  --bg-subtle-dark: #1d2129;
+  --bg-subtle-dark: #1c222d;
 
   --text-primary-light: #11141a;
-  --text-primary-dark: #eceff4;
+  --text-primary-dark: #edf0f5;
   --text-secondary-light: #4a5260;
-  --text-secondary-dark: #9aa4b5;
+  --text-secondary-dark: #98a3b4;
 
   --border-light: #d7dce4;
-  --border-dark: #282d37;
+  --border-dark: #252c38;
   --border-strong-light: #9ea8b8;
-  --border-strong-dark: #3e4656;
+  --border-strong-dark: #3b4557;
 
   --accent-light: #c25900;
   --accent-dark: #f08a24;
@@ -154,7 +154,28 @@ dialog:modal {
 }
 
 dialog::backdrop {
-  background-color: rgba(8, 10, 14, 0.62);
+  background-color: rgba(8, 10, 14, 0.56);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Right-side slide-over drawer (<dialog>) */
+dialog.inspector-drawer,
+dialog.inspector-drawer:modal {
+  position: fixed;
+  inset: 0 0 0 auto;
+  z-index: 50;
+  margin: 0 0 0 auto;
+  width: min(100vw, 440px);
+  max-width: 100vw;
+  height: 100dvh;
+  max-height: 100dvh;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--border-strong);
+  border-radius: 0;
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
   overflow: hidden;
   overscroll-behavior: contain;
 }
@@ -245,13 +266,18 @@ dialog::backdrop {
 
   .market-table tbody tr {
     border-bottom: 1px solid var(--border);
-    padding: 0.625rem 0.75rem;
+    padding: 0.75rem 0.875rem;
   }
 
   .market-table tbody th,
   .market-table tbody td {
     border-bottom: none;
-    padding: 0.2rem 0;
+    padding: 0.25rem 0;
+  }
+
+  .market-table tbody td[data-label="操作"] button {
+    min-height: 36px;
+    padding: 0.375rem 0.75rem;
   }
 
   .market-table tbody td[data-label]::before {

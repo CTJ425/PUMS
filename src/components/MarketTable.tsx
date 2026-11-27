@@ -59,7 +59,7 @@ export function MarketTable({
           color: "var(--text-secondary)",
         }}
       >
-        請從左側「裝備」底下選擇武器、防具或飾品的子分類，再進行查詢與能力篩選。
+        請從上方「裝備」分類選單底下選擇武器、防具或飾品的子分類，再進行查詢與能力篩選。
       </div>
     );
   }
@@ -172,7 +172,7 @@ export function MarketTable({
                             src={iconUrl}
                             alt={zhTw}
                             referrerPolicy="no-referrer"
-                            loading="lazy"
+                            decoding="async"
                             className="h-full w-full object-contain"
                           />
                         </div>

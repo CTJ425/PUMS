@@ -81,7 +81,7 @@ export function CommandBar({
             {status?.closed ? "官方維護中" : "同步連線中"}
           </span>
 
-          <nav className="flex items-center gap-1" aria-label="查詢檢視模式">
+          <nav className="hidden items-center gap-1 lg:flex" aria-label="查詢檢視模式">
             <button
               type="button"
               aria-pressed={viewMode === "market"}
