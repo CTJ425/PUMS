@@ -111,16 +111,23 @@ export function CategorySidebar({
       };
       const min = parseNum(draft.min);
       const max = parseNum(draft.max);
+      const normalizedMin = min != null && max != null && min > max ? max : min;
+      const normalizedMax = min != null && max != null && min > max ? min : max;
 
       onChangeOptionFilters((prev) => {
         const stripSet = new Set<number>([code]);
         if (replaceCode != null) stripSet.add(replaceCode);
         const base = prev.filter((item) => !stripSet.has(item.code));
-        if (min == null && max == null) return base;
-        if (hasAllStatConflict(code, base.map((i) => i.code)) || base.length >= MAX_OPTION_FILTERS) {
+        if (normalizedMin == null && normalizedMax == null) return base;
+        if (
+          hasAllStatConflict(code, base.map((i) => i.code)) ||
+          base.length >= MAX_OPTION_FILTERS
+        ) {
           return prev;
         }
-        return [...base, { code, min, max }].toSorted((a, b) => a.code - b.code);
+        return [...base, { code, min: normalizedMin, max: normalizedMax }].toSorted(
+          (a, b) => a.code - b.code,
+        );
       });
     },
     [onChangeOptionFilters],
@@ -227,6 +234,10 @@ export function CategorySidebar({
         onChange={(e) => {
           const nextCode = Number(e.target.value);
           if (nextCode === otherCode) return;
+          const remainingCodes = optionFilters
+            .filter((f) => f.code !== code)
+            .map((f) => f.code);
+          if (hasAllStatConflict(nextCode, remainingCodes)) return;
           setCode(nextCode);
           commitImmediately(slotIdx, nextCode, draft, code);
         }}

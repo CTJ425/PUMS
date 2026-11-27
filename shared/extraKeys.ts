@@ -155,11 +155,12 @@ export function canonicalizeComplexExtra(raw: unknown): string {
 
 /** Normalize raw itemOption/extra object matching upstream Xt(). */
 export function normalizeExtra(raw: ExtraRecord | null | undefined): Record<string, string> {
-  if (!raw) return {};
-  const result: Record<string, string> = {};
+  const result: Record<string, string> = Object.create(null) as Record<string, string>;
+  if (!raw || typeof raw !== "object") return {};
   for (const [k, v] of Object.entries(raw)) {
     if (v == null) continue;
     const lower = normalizeExtraKeyAlias(k);
+    if (!/^[a-z0-9_]{1,8}$/i.test(lower)) continue;
     if (lower === EXTRA_KEY.ENHANCE && (v === "0" || v === 0 || v === "")) {
       continue;
     }
@@ -170,7 +171,7 @@ export function normalizeExtra(raw: ExtraRecord | null | undefined): Record<stri
       result[lower] = String(v);
     }
   }
-  return result;
+  return { ...result };
 }
 
 /** Build query params for /marketplace/items/itemOption (excludes g2 and m1). */
@@ -522,13 +523,13 @@ export function matchesTargetExtra(
   if (keys.length === 0) return true;
   const candidate = normalizeExtra(listingExtra);
   for (const k of keys) {
-    if (candidate[k] !== targetNormalized[k]) {
+    if (!Object.hasOwn(candidate, k) || candidate[k] !== targetNormalized[k]) {
       return false;
     }
   }
   // Ensure no extra unrequested keys diverge when comparing exact option variants
   for (const k of Object.keys(candidate)) {
-    if (candidate[k] !== targetNormalized[k]) {
+    if (!Object.hasOwn(targetNormalized, k) || candidate[k] !== targetNormalized[k]) {
       return false;
     }
   }

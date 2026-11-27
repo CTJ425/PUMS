@@ -1,9 +1,9 @@
--- Rebirth Maple Market Companion v1 Schema
--- Run in Supabase SQL Editor: https://supabase.com/dashboard/project/aimgibjqcsplqqcuzafs/sql
+-- Rebirth Maple Market Companion Schema
+-- Run in your Supabase project SQL Editor after creating the project
 
 create extension if not exists pgcrypto;
 
--- 1. Watchlist items monitored by the 15-minute Cron Worker
+-- 1. Watchlist items monitored by the 5-minute Cron Worker
 create table if not exists public.watchlist_items (
   id uuid primary key default gen_random_uuid(),
   item_key text not null unique,
@@ -27,7 +27,7 @@ create index if not exists idx_watchlist_active_sync
 create table if not exists public.price_snapshots (
   id bigint generated always as identity primary key,
   item_key text not null references public.watchlist_items(item_key) on delete cascade,
-  bucket_ts timestamptz not null, -- 15-minute UTC floor bucket for atomic dedupe
+  bucket_ts timestamptz not null, -- 5-minute UTC floor bucket for atomic dedupe
   on_sale_count integer not null default 0,
   has_more_listings boolean not null default false,
   min_price bigint, -- per-unit lowest price (null when 0 matching listings)

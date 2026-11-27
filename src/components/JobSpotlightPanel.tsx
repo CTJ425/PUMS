@@ -13,6 +13,7 @@ import {
   Bookmark,
   BookmarkCheck,
   RefreshCw,
+  RotateCcw,
   Shield,
   Sword,
 } from "lucide-react";
@@ -30,7 +31,12 @@ import {
   type SpotlightVariant,
 } from "../../shared/spotlight.ts";
 import { fetchJobSpotlight } from "../lib/api.ts";
-import { benchmarkKeyOf, useBenchmarks } from "../hooks/useBenchmarks.ts";
+import {
+  benchmarkKeyOf,
+  retryRateLimitedBenchmarks,
+  useBenchmarks,
+  useVisibleBenchmarkKeys,
+} from "../hooks/useBenchmarks.ts";
 import type { BilingualDictionary } from "../lib/dictionary.ts";
 import { formatMesoCompact, formatMesoExact, formatRelativeTime } from "../lib/format.ts";
 import { AvgSpreadBadge } from "./AvgSpreadBadge.tsx";
@@ -97,6 +103,7 @@ export function JobSpotlightPanel({
   const [sortCol, setSortCol] = useState<SpotlightSortCol>("minPrice");
   const [sortDir, setSortDir] = useState<SpotlightSortDir>("ascending");
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const listContainerRef = useRef<HTMLDivElement>(null);
   const requestSeqRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
 
@@ -238,7 +245,17 @@ export function JobSpotlightPanel({
       })),
     [visibleVariants],
   );
-  const benchmarkMap = useBenchmarks(benchmarkTargets);
+  const listSignature = useMemo(
+    () => benchmarkTargets.map(benchmarkKeyOf).join("|"),
+    [benchmarkTargets],
+  );
+  const visibleBenchKeys = useVisibleBenchmarkKeys(listContainerRef, listSignature);
+  const benchmarkMap = useBenchmarks(benchmarkTargets, visibleBenchKeys);
+  const rateLimitedTargets = useMemo(
+    () =>
+      benchmarkTargets.filter((t) => benchmarkMap.get(benchmarkKeyOf(t))?.rateLimited),
+    [benchmarkTargets, benchmarkMap],
+  );
 
   const sortOptions: Array<{ col: SpotlightSortCol; label: string }> = [
     { col: "minPrice", label: "最低單價" },
@@ -298,6 +315,18 @@ export function JobSpotlightPanel({
                 掃描 {activeData.candidatesScanned} 款・符合 {visibleVariants.length} 件
                 {activeData.fetchedAt ? `・${formatRelativeTime(activeData.fetchedAt)}` : ""}
               </span>
+            )}
+            {rateLimitedTargets.length > 0 && (
+              <button
+                type="button"
+                onClick={() => retryRateLimitedBenchmarks(rateLimitedTargets)}
+                className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold hover:bg-[var(--bg-subtle)]"
+                style={{ borderColor: "var(--border)", color: "var(--accent-text)" }}
+                title="重新查詢因限流暫時略過的 30 日歷史均價"
+              >
+                <RotateCcw size={12} aria-hidden="true" />
+                <span>重試均價 ({rateLimitedTargets.length})</span>
+              </button>
             )}
             <button
               type="button"
@@ -359,7 +388,7 @@ export function JobSpotlightPanel({
 
               {slot === "armour_accessory" && (
                 <div
-                  className="flex flex-wrap items-center gap-1.5 border-l pl-2.5"
+                  className="flex flex-wrap items-center gap-1.5 sm:border-l sm:pl-2.5"
                   style={{ borderColor: "var(--border)" }}
                 >
                   <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
@@ -567,6 +596,7 @@ export function JobSpotlightPanel({
         </div>
       ) : visibleVariants.length === 0 ? null : (
         <div
+          ref={listContainerRef}
           className="space-y-2.5 transition-opacity"
           style={{ opacity: loading ? 0.6 : 1 }}
         >
@@ -587,6 +617,7 @@ export function JobSpotlightPanel({
             return (
               <div
                 key={variant.variantId}
+                data-bench-key={benchKey}
                 className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border p-3.5 transition-colors hover:border-[var(--border-strong)] sm:flex-nowrap"
                 style={{
                   borderColor: "var(--border)",

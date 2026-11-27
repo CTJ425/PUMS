@@ -35,6 +35,7 @@ export interface InitialMarketSearchState {
 
 export function useMarketSearch(
   dict: BilingualDictionary,
+  dictReady = true,
   initial?: InitialMarketSearchState,
 ) {
   const [status, setStatus] = useState<MarketStatus | null>(null);
@@ -44,7 +45,9 @@ export function useMarketSearch(
   );
   const [queryText, setQueryText] = useState(() => initial?.query ?? "");
   const [pickedKoName, setPickedKoName] = useState<string | null>(null);
-  const [submittedMultiSearch, setSubmittedMultiSearch] = useState(false);
+  const [submittedMultiSearch, setSubmittedMultiSearch] = useState(() =>
+    Boolean(initial?.query?.trim()),
+  );
   const [optionFilters, setOptionFilters] = useState<SelectedOptionFilter[]>(
     () => initial?.options ?? [],
   );
@@ -122,6 +125,11 @@ export function useMarketSearch(
         setNextCursor(null);
         setError(null);
         setLoading(false);
+        return;
+      }
+
+      if (queryText.trim() && !pickedKoName && !dictReady) {
+        setLoading(true);
         return;
       }
 
@@ -213,12 +221,15 @@ export function useMarketSearch(
     },
     [
       apiName,
+      dictReady,
       effectiveOptions,
       isCandidateMode,
       itemCategory,
       itemMainType,
       itemSubType,
       pageSize,
+      pickedKoName,
+      queryText,
       requiresSubtype,
       searchResolution.candidates,
       submittedMultiSearch,

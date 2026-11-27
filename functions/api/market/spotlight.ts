@@ -263,6 +263,16 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
     (a, b) => a.minPrice - b.minPrice || b.onSaleCount - a.onSaleCount,
   );
 
+  if (aborted && variants.length === 0) {
+    return jsonResponse(
+      {
+        error: "官方交易所查詢較頻繁，請稍候幾秒後點擊「重新掃描」。",
+        upstreamStatus: rateLimitedStatus ?? 429,
+      },
+      429,
+    );
+  }
+
   const body: SpotlightResponse = {
     job,
     slot,

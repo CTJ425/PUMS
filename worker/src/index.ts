@@ -31,7 +31,10 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<{
 }> {
   let res: Response;
   try {
-    res = await fetch(url, init);
+    res = await fetch(url, {
+      ...init,
+      signal: init?.signal ?? AbortSignal.timeout(8000),
+    });
   } catch {
     return { ok: false, status: 502, data: null };
   }
@@ -140,8 +143,8 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
       break;
     }
     if (!listRes.ok || listRes.data?.code !== "SUCCESS") {
-      // Advance permanent 4xx items in the sync queue so invalid entries don't starve later items
-      if (listRes.status >= 400 && listRes.status < 500) {
+      // Advance deterministic 4xx / non-SUCCESS application errors so stale entries don't starve later items
+      if (listRes.status >= 200 && listRes.status < 500) {
         syncedIds.push(item.id);
       }
       continue;

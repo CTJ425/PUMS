@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { X } from "lucide-react";
 import { findCategoryPath, getCategoryLabelZhTw } from "../../shared/categories.ts";
 import { normalizeExtra } from "../../shared/extraKeys.ts";
+import { canonicalizeItemKey } from "../../shared/itemKey.ts";
 import {
   OPTION_DEF_MAP,
   parseOptionQuery,
@@ -45,7 +46,7 @@ export function MarketPage() {
       return { category: null, query: "", options: [] };
     }
   }, []);
-  const market = useMarketSearch(dict, initialSearch);
+  const market = useMarketSearch(dict, dictReady, initialSearch);
   const watchlist = useWatchlist();
 
   const [advOpen, setAdvOpen] = useState(false);
@@ -120,13 +121,13 @@ export function MarketPage() {
   }, [applyColorSchemeMeta]);
 
   useEffect(() => {
-    if (!watchlistOpen) return;
+    if (!watchlistOpen || advOpen || watchlist.writeKeyModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setWatchlistOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [watchlistOpen]);
+  }, [watchlistOpen, advOpen, watchlist.writeKeyModalOpen]);
 
   useEffect(() => {
     const sp = new URLSearchParams();
@@ -197,6 +198,16 @@ export function MarketPage() {
     () => new Set(watchlist.items.map((w) => w.item_key)),
     [watchlist.items],
   );
+
+  const selectedItemKey = useMemo(() => {
+    if (!inspectTarget) return null;
+    return canonicalizeItemKey(
+      inspectTarget.itemMainType,
+      inspectTarget.itemSubType,
+      inspectTarget.itemCode,
+      normalizeExtra(inspectTarget.initialExtra ?? null),
+    );
+  }, [inspectTarget]);
 
   const selectedCategoryTrail = useMemo(
     () =>
@@ -291,6 +302,9 @@ export function MarketPage() {
         onPickAutocomplete={(cand) => {
           setViewMode("market");
           setMobileTab("market");
+          if (market.selectedCategory) {
+            market.selectCategory(null);
+          }
           market.pickCandidate(cand.koName, cand.zhTwName);
           if (cand.itemCode && cand.mainType) {
             setInspectTarget({
@@ -337,7 +351,13 @@ export function MarketPage() {
       {/* 3-Column Workbench */}
       <div className="mx-auto flex max-w-[1680px] flex-col items-start gap-4 px-4 py-4 pb-20 lg:flex-row lg:px-5 lg:pb-10">
         {viewMode === "market" && (
-          <div className={mobileTab === "watchlist" ? "hidden w-full lg:block lg:w-auto" : "w-full lg:w-auto"}>
+          <div
+            className={
+              mobileTab === "watchlist"
+                ? "hidden w-full lg:block lg:w-auto"
+                : "max-h-[44dvh] w-full overflow-y-auto lg:max-h-none lg:w-auto lg:overflow-visible"
+            }
+          >
             <CategorySidebar
               categories={market.categories}
               selectedCategory={market.selectedCategory}
@@ -423,6 +443,17 @@ export function MarketPage() {
                   })
                 }
                 onTrack={(variant) => {
+                  if (watchlistKeySet.has(variant.variantId)) {
+                    setInspectTarget({
+                      itemCode: variant.itemCode,
+                      itemMainType: variant.mainType,
+                      itemSubType: variant.subType,
+                      itemNameKo: variant.nameKo,
+                      initialExtra: variant.extra,
+                      initialMinPrice: variant.minPrice,
+                    });
+                    return;
+                  }
                   void watchlist.addItem({
                     item_code: variant.itemCode,
                     item_main_type: variant.mainType,
@@ -458,7 +489,7 @@ export function MarketPage() {
                   hasNext={market.hasNext}
                   requiresSubtype={market.categoryParams.requiresSubtype}
                   isLeafCategorySelected={isLeafCategorySelected}
-                  selectedItemCode={inspectTarget?.itemCode ?? null}
+                  selectedItemKey={selectedItemKey}
                   watchlistKeySet={watchlistKeySet}
                   filterChips={filterChips}
                   onClearAllFilters={clearAllFilters}
@@ -481,6 +512,23 @@ export function MarketPage() {
                     })
                   }
                   onTrack={(item) => {
+                    const key = canonicalizeItemKey(
+                      item.itemMainType,
+                      item.itemSubType,
+                      item.itemCode,
+                      item.itemOption,
+                    );
+                    if (watchlistKeySet.has(key)) {
+                      setInspectTarget({
+                        itemCode: item.itemCode,
+                        itemMainType: item.itemMainType,
+                        itemSubType: item.itemSubType,
+                        itemNameKo: item.itemName,
+                        initialExtra: item.itemOption,
+                        initialMinPrice: item.minPrice,
+                      });
+                      return;
+                    }
                     void watchlist.addItem({
                       item_code: item.itemCode,
                       item_main_type: item.itemMainType,
@@ -512,6 +560,7 @@ export function MarketPage() {
           target={inspectTarget}
           optionFilters={viewMode === "spotlight" ? [] : market.optionFilters}
           watchlistItems={watchlist.items}
+          escapeBlocked={advOpen || watchlistOpen || watchlist.writeKeyModalOpen}
           dict={dict}
           onClose={() => setInspectTarget(null)}
           onAddWatchlist={watchlist.addItem}

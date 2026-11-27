@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore, type RefObject } from "react";
 import { normalizeExtra } from "../../shared/extraKeys.ts";
 import { canonicalizeItemKey } from "../../shared/itemKey.ts";
 import type { BenchmarkEntry } from "../../shared/types.ts";
@@ -11,11 +11,12 @@ export interface BenchmarkTargetItem {
   extra?: Record<string, unknown> | null;
 }
 
-const BATCH_SIZE = 5;
-const INITIAL_DELAY_MS = 180;
-const INTER_BATCH_DELAY_MS = 420;
-const RETRY_DELAY_MS = 1600;
+const BATCH_SIZE = 4;
+const INITIAL_DELAY_MS = 220;
+const INTER_BATCH_DELAY_MS = 650;
+const RETRY_DELAY_MS = 2200;
 const MAX_RETRIES = 2;
+const EAGER_VISIBLE_COUNT = 6;
 
 export function benchmarkKeyOf(item: BenchmarkTargetItem): string {
   return canonicalizeItemKey(
@@ -75,7 +76,7 @@ function scheduleRetry(items: Array<{ key: string; item: BenchmarkTargetItem }>)
         pendingQueue.set(key, item);
       }
     }
-    schedulePump(50);
+    schedulePump(60);
   }, RETRY_DELAY_MS);
 }
 
@@ -191,6 +192,53 @@ function schedulePump(delayMs = INITIAL_DELAY_MS) {
   }, delayMs);
 }
 
+/** Sync a 30-day timeseries summary fetched in ItemInspector back into the shared card store. */
+export function upsertBenchmarkEntry(item: BenchmarkTargetItem, entry: BenchmarkEntry) {
+  if (!item.itemCode || !item.itemMainType) return;
+  const key = benchmarkKeyOf(item);
+  retryCounts.delete(key);
+  pendingQueue.delete(key);
+  const prev = storeSnapshot.get(key);
+  if (
+    prev &&
+    prev.avgPrice30d === entry.avgPrice30d &&
+    prev.sampleDays === entry.sampleDays &&
+    !prev.rateLimited
+  ) {
+    return;
+  }
+  const next = new Map(storeSnapshot);
+  next.set(key, { avgPrice30d: entry.avgPrice30d, sampleDays: entry.sampleDays });
+  storeSnapshot = next;
+  notifyListeners();
+}
+
+/** Re-enqueue items previously marked `rateLimited: true` so the user can retry without full reload. */
+export function retryRateLimitedBenchmarks(targets: ReadonlyArray<BenchmarkTargetItem>) {
+  let changed = false;
+  const next = new Map(storeSnapshot);
+  for (const item of targets) {
+    const key = benchmarkKeyOf(item);
+    const existing = next.get(key);
+    if (existing?.rateLimited && !inFlight.has(key)) {
+      next.delete(key);
+      retryCounts.delete(key);
+      pendingQueue.set(key, {
+        itemCode: item.itemCode,
+        itemMainType: item.itemMainType,
+        itemSubType: item.itemSubType ?? null,
+        extra: item.extra ?? null,
+      });
+      changed = true;
+    }
+  }
+  if (changed) {
+    storeSnapshot = next;
+    notifyListeners();
+    schedulePump(50);
+  }
+}
+
 /** Reset shared client benchmark cache (called on explicit manual refresh). */
 export function clearBenchmarkCache() {
   generation += 1;
@@ -211,15 +259,74 @@ export function clearBenchmarkCache() {
 }
 
 /**
- * Lazily batch-fetches and shares 30-day exact-variant historical averages via a
+ * Observe `[data-bench-key]` children inside `containerRef` so offscreen list cards wait until
+ * scrolled near the viewport before requesting 30-day benchmarks (reducing burst rate-limits).
+ */
+export function useVisibleBenchmarkKeys(
+  containerRef: RefObject<HTMLElement | null>,
+  listSignature: string,
+): ReadonlySet<string> {
+  const [visibleKeys, setVisibleKeys] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || typeof IntersectionObserver === "undefined") return;
+
+    const obs = new IntersectionObserver(
+      (entries) => {
+        const newlyVisible: string[] = [];
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const key = (entry.target as HTMLElement).dataset.benchKey;
+          if (key) {
+            newlyVisible.push(key);
+            obs.unobserve(entry.target);
+          }
+        }
+        if (newlyVisible.length > 0) {
+          setVisibleKeys((prev) => {
+            let anyAdded = false;
+            const next = new Set(prev);
+            for (const k of newlyVisible) {
+              if (!next.has(k)) {
+                next.add(k);
+                anyAdded = true;
+              }
+            }
+            return anyAdded ? next : prev;
+          });
+        }
+      },
+      { rootMargin: "240px 0px" },
+    );
+
+    const nodes = container.querySelectorAll<HTMLElement>("[data-bench-key]");
+    nodes.forEach((el) => obs.observe(el));
+
+    return () => obs.disconnect();
+  }, [containerRef, listSignature]);
+
+  return visibleKeys;
+}
+
+/**
+ * Lazily batch-fetches and shares 30-day exact-variant historical averages for visible rows via a
  * single-flight serialized queue (Option A parity with ItemInspector).
  */
-export function useBenchmarks(items: ReadonlyArray<BenchmarkTargetItem>) {
+export function useBenchmarks(
+  items: ReadonlyArray<BenchmarkTargetItem>,
+  visibleKeys?: ReadonlySet<string>,
+) {
   const cache = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  const enqueueTargets = useMemo(() => {
+    if (!visibleKeys) return items;
+    return items.filter((item, idx) => idx < EAGER_VISIBLE_COUNT || visibleKeys.has(benchmarkKeyOf(item)));
+  }, [items, visibleKeys]);
 
   useEffect(() => {
     let added = false;
-    for (const item of items) {
+    for (const item of enqueueTargets) {
       if (!item.itemCode || !item.itemMainType) continue;
       const key = benchmarkKeyOf(item);
       const cached = storeSnapshot.get(key);
@@ -238,7 +345,7 @@ export function useBenchmarks(items: ReadonlyArray<BenchmarkTargetItem>) {
     if (added) {
       schedulePump(INITIAL_DELAY_MS);
     }
-  }, [items, cache]);
+  }, [enqueueTargets, cache]);
 
   return cache;
 }

@@ -19,6 +19,7 @@ import {
   fetchTimeseriesStats,
   fetchWatchlistHistory,
 } from "../lib/api.ts";
+import { upsertBenchmarkEntry } from "../hooks/useBenchmarks.ts";
 import type { BilingualDictionary } from "../lib/dictionary.ts";
 import {
   formatMesoCompact,
@@ -44,6 +45,7 @@ interface ItemInspectorProps {
   target: InspectTarget | null;
   optionFilters: SelectedOptionFilter[];
   watchlistItems: WatchlistItem[];
+  escapeBlocked?: boolean;
   dict: BilingualDictionary;
   onClose: () => void;
   onAddWatchlist: (payload: {
@@ -61,6 +63,7 @@ export function ItemInspector({
   target,
   optionFilters,
   watchlistItems,
+  escapeBlocked = false,
   dict,
   onClose,
   onAddWatchlist,
@@ -102,6 +105,8 @@ export function ItemInspector({
   const [days, setDays] = useState<7 | 30 | 90>(30);
   const [timeseries, setTimeseries] = useState<TimeseriesResponse | null>(null);
   const [timeseriesLoading, setTimeseriesLoading] = useState(false);
+  const [timeseriesError, setTimeseriesError] = useState<string | null>(null);
+  const [timeseriesRetryTick, setTimeseriesRetryTick] = useState(0);
   const [snapshots, setSnapshots] = useState<PriceSnapshotSummary[]>([]);
   const [targetInput, setTargetInput] = useState("");
   const [savingWatch, setSavingWatch] = useState(false);
@@ -119,19 +124,20 @@ export function ItemInspector({
   }, []);
 
   useEffect(() => {
-    if (!target) return;
+    if (!target || escapeBlocked) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [target, onClose]);
+  }, [target, escapeBlocked, onClose]);
 
   useEffect(() => {
     if (!target) {
       setVariants([]);
       setListings([]);
       setTimeseries(null);
+      setTimeseriesError(null);
       setSnapshots([]);
       setTargetInput("");
       setListingsError(null);
@@ -141,6 +147,7 @@ export function ItemInspector({
     setSellerSortMode("PRICE_ASC");
     setTargetInput("");
     setListingsError(null);
+    setTimeseriesError(null);
     setVariants([]);
     setListings([]);
     setTimeseries(null);
@@ -221,6 +228,7 @@ export function ItemInspector({
     if (!target) return;
     const controller = new AbortController();
     setTimeseriesLoading(true);
+    setTimeseriesError(null);
     void fetchTimeseriesStats(
       {
         itemCode: target.itemCode,
@@ -232,17 +240,39 @@ export function ItemInspector({
       controller.signal,
     )
       .then((res) => {
-        if (!controller.signal.aborted) setTimeseries(res);
+        if (controller.signal.aborted) return;
+        setTimeseries(res);
+        setTimeseriesError(null);
+        if (days === 30) {
+          const summary = computePeriodAvgMedian(res.points);
+          upsertBenchmarkEntry(
+            {
+              itemCode: target.itemCode,
+              itemMainType: target.itemMainType,
+              itemSubType: target.itemSubType,
+              extra: selectedExtra,
+            },
+            {
+              avgPrice30d: summary.avgPrice,
+              sampleDays: summary.sampleDays,
+            },
+          );
+        }
       })
-      .catch(() => {
-        if (!controller.signal.aborted) setTimeseries(null);
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setTimeseries(null);
+          setTimeseriesError(
+            err instanceof Error ? err.message : "無法載入歷史均價資料（上游可能暫時限流）",
+          );
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setTimeseriesLoading(false);
       });
 
     return () => controller.abort();
-  }, [target, days, selectedExtra]);
+  }, [target, days, selectedExtra, timeseriesRetryTick]);
 
   const currentItemKey = useMemo(() => {
     if (!target) return "";
@@ -258,6 +288,12 @@ export function ItemInspector({
     () => watchlistItems.find((w) => w.item_key === currentItemKey) ?? null,
     [watchlistItems, currentItemKey],
   );
+
+  useEffect(() => {
+    setTargetInput(
+      matchedWatchItem?.target_price != null ? String(matchedWatchItem.target_price) : "",
+    );
+  }, [matchedWatchItem?.id, matchedWatchItem?.target_price]);
 
   useEffect(() => {
     if (!matchedWatchItem) {
@@ -366,7 +402,8 @@ export function ItemInspector({
       item_name_ko: target.itemNameKo,
       item_name_zhtw: zhTwName,
       extra_filter: normalizedExtra,
-      target_price: parsed != null && Number.isFinite(parsed) ? parsed : null,
+      target_price:
+        parsed != null && Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : null,
     });
     setSavingWatch(false);
   };
@@ -519,6 +556,20 @@ export function ItemInspector({
                 <span style={{ color: "var(--text-secondary)" }}>
                   讀取近 {days} 天歷史均價中…
                 </span>
+              ) : timeseriesError ? (
+                <div className="flex w-full items-center justify-between gap-2">
+                  <span style={{ color: "var(--negative)" }}>
+                    歷史均價載入失敗（上游限流或連線異常）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setTimeseriesRetryTick((t) => t + 1)}
+                    className="shrink-0 rounded border px-2 py-0.5 text-[11px] font-semibold hover:bg-[var(--bg-subtle)]"
+                    style={{ borderColor: "var(--border)", color: "var(--accent-text)" }}
+                  >
+                    重試
+                  </button>
+                </div>
               ) : periodAvgMedian != null ? (
                 <>
                   <div className="tabular-nums">
@@ -745,7 +796,9 @@ export function ItemInspector({
                 />
               ) : sortedListings.length === 0 ? (
                 <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                  目前無在售賣單。
+                  {hasNext
+                    ? "目前頁次無符合此潛能／結晶組合之賣單，請點擊下方按鈕繼續載入。"
+                    : "目前無在售賣單。"}
                 </p>
               ) : (
                 sortedListings.map((l, idx) => {

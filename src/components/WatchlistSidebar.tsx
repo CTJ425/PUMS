@@ -138,7 +138,9 @@ export function WatchlistSidebar({
                   const parsed = targetInput.trim() === "" ? null : Number(targetInput.trim());
                   void onUpdateTarget(
                     item.id,
-                    parsed != null && Number.isFinite(parsed) ? parsed : null,
+                    parsed != null && Number.isFinite(parsed) && parsed >= 0
+                      ? Math.trunc(parsed)
+                      : null,
                   ).then((ok) => {
                     if (ok) setEditingId(null);
                   });
@@ -147,9 +149,17 @@ export function WatchlistSidebar({
                 <input
                   type="number"
                   min={0}
+                  step={1}
+                  aria-label="設定目標單價（楓幣）"
                   placeholder="目標單價"
                   value={targetInput}
                   onChange={(e) => setTargetInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setEditingId(null);
+                    }
+                  }}
                   className="tabular-nums w-full rounded border px-1.5 py-0.5 text-xs"
                   style={{
                     borderColor: "var(--border)",
@@ -165,6 +175,17 @@ export function WatchlistSidebar({
                   }}
                 >
                   儲存
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingId(null)}
+                  className="shrink-0 rounded border px-2 py-0.5 font-medium"
+                  style={{
+                    borderColor: "var(--border)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  取消
                 </button>
               </form>
             ) : (

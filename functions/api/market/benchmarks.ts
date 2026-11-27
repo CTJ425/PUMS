@@ -15,7 +15,7 @@ const KV_TTL_SECONDS = 600;
 const EDGE_CACHE_SECONDS = 300;
 const MAX_ITEMS_PER_REQUEST = 10;
 const UPSTREAM_CONCURRENCY = 1;
-const UPSTREAM_GAP_MS = 110;
+const UPSTREAM_GAP_MS = 180;
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 interface RequestedItemInput {
@@ -63,7 +63,9 @@ async function parseRequestItems(rawItems: unknown): Promise<ValidatedRequestedI
       entry.extra && typeof entry.extra === "object" && !Array.isArray(entry.extra)
         ? (entry.extra as Record<string, unknown>)
         : null;
+    if (rawExtra && Object.keys(rawExtra).length > 24) continue;
     const normalizedExtra = normalizeExtra(rawExtra);
+    if (JSON.stringify(normalizedExtra).length > 2048) continue;
     const canonicalKey = canonicalizeItemKey(itemMainType, itemSubType, itemCode, normalizedExtra);
 
     if (seen.has(canonicalKey)) continue;

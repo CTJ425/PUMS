@@ -95,6 +95,7 @@ const EXTRA_PARAM_RE = /^extra\[[a-z0-9_]{1,8}\]$/i;
 export function jsonResponse(body: unknown, status = 200, cacheSeconds = 0): Response {
   const headers: Record<string, string> = {
     "Content-Type": "application/json; charset=utf-8",
+    "X-Content-Type-Options": "nosniff",
   };
   if (cacheSeconds > 0) {
     headers["Cache-Control"] = `public, max-age=${cacheSeconds}`;
@@ -105,6 +106,7 @@ export function jsonResponse(body: unknown, status = 200, cacheSeconds = 0): Res
 }
 
 const MAX_PROXY_PARAM_LENGTH = 256;
+const MAX_COMPLEX_EXTRA_LENGTH = 2048;
 
 function buildCanonicalUpstreamUrl(
   route: RouteRule,
@@ -114,7 +116,11 @@ function buildCanonicalUpstreamUrl(
   const entries = [...incomingSearch.entries()].sort(([a], [b]) => a.localeCompare(b));
   for (const [key, rawVal] of entries) {
     if (key.length > 32) continue;
-    const val = rawVal.trim().slice(0, MAX_PROXY_PARAM_LENGTH);
+    const limit =
+      key === "extra[g2]" || key === "extra[m1]"
+        ? MAX_COMPLEX_EXTRA_LENGTH
+        : MAX_PROXY_PARAM_LENGTH;
+    const val = rawVal.trim().slice(0, limit);
     if (!val) continue;
     const isExtra =
       (route.upstreamPath.endsWith("/itemOption") ||
@@ -151,6 +157,7 @@ export async function fetchUpstreamJson(url: string): Promise<{
   try {
     res = await fetch(url, {
       method: "GET",
+      signal: AbortSignal.timeout(8000),
       headers: {
         Accept: "application/json",
         "User-Agent": "PUMS-Market-Companion/1.0",
@@ -376,6 +383,9 @@ export async function handleDictProxy(
   if (request.method !== "GET") {
     return jsonResponse({ error: "Method not allowed" }, 405);
   }
+  if (name !== "name-locale" && name !== "items") {
+    return jsonResponse({ error: "Unknown dictionary" }, 404);
+  }
 
   const kvKey = `dict:payload:${name}`;
   if (env.MARKET_CACHE) {
@@ -385,6 +395,7 @@ export async function handleDictProxy(
         status: 200,
         headers: {
           "Content-Type": "application/json; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
           "Cache-Control": "public, max-age=3600, s-maxage=86400",
           "X-Proxy-Cache": "KV-HIT",
         },
@@ -401,35 +412,47 @@ export async function handleDictProxy(
     if (hit) return hit;
   }
 
-  let targetUrl: string;
-  if (name === "name-locale") {
-    targetUrl = `${UPSTREAM_BASE}/gameinfo/name-locale.json`;
-  } else if (name === "items") {
-    targetUrl = await discoverGameinfoItemsUrl(env);
-  } else {
-    return jsonResponse({ error: "Unknown dictionary" }, 404);
+  const targetUrl =
+    name === "name-locale"
+      ? `${UPSTREAM_BASE}/gameinfo/name-locale.json`
+      : await discoverGameinfoItemsUrl(env);
+
+  let res: Response;
+  try {
+    res = await fetch(targetUrl, {
+      signal: AbortSignal.timeout(10000),
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "PUMS-Market-Companion/1.0",
+      },
+    });
+  } catch {
+    if (name === "items" && env.MARKET_CACHE) {
+      ctx.waitUntil(env.MARKET_CACHE.delete("dict:items:url").catch(() => {}));
+    }
+    return jsonResponse({ error: "Failed to fetch upstream dictionary" }, 502);
   }
 
-  const res = await fetch(targetUrl, {
-    headers: {
-      Accept: "application/json",
-      "User-Agent": "PUMS-Market-Companion/1.0",
-    },
-  });
   if (!res.ok) {
-    if (name === "items" && env.MARKET_CACHE && (res.status === 404 || res.status >= 500)) {
+    if (name === "items" && env.MARKET_CACHE) {
       ctx.waitUntil(env.MARKET_CACHE.delete("dict:items:url").catch(() => {}));
     }
     return jsonResponse({ error: "Failed to fetch upstream dictionary" }, 502);
   }
   const text = await res.text();
-  // Validate JSON before caching
+  // Validate JSON before caching; invalidate cached asset URL if stale SPA HTML returned
   try {
     const parsed = JSON.parse(text) as Record<string, unknown>;
     if (name === "items" && !Array.isArray(parsed.items)) {
+      if (env.MARKET_CACHE) {
+        ctx.waitUntil(env.MARKET_CACHE.delete("dict:items:url").catch(() => {}));
+      }
       return jsonResponse({ error: "Invalid items dictionary payload" }, 502);
     }
   } catch {
+    if (name === "items" && env.MARKET_CACHE) {
+      ctx.waitUntil(env.MARKET_CACHE.delete("dict:items:url").catch(() => {}));
+    }
     return jsonResponse({ error: "Malformed dictionary JSON" }, 502);
   }
 

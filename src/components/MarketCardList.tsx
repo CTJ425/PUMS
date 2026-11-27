@@ -1,9 +1,14 @@
-import { useMemo } from "react";
-import { Bookmark, BookmarkCheck, RefreshCw } from "lucide-react";
+import { useMemo, useRef } from "react";
+import { Bookmark, BookmarkCheck, RefreshCw, RotateCcw } from "lucide-react";
 import { getCategoryLabelZhTw } from "../../shared/categories.ts";
 import { canonicalizeItemKey } from "../../shared/itemKey.ts";
 import type { GroupedItem } from "../../shared/types.ts";
-import { benchmarkKeyOf, useBenchmarks } from "../hooks/useBenchmarks.ts";
+import {
+  benchmarkKeyOf,
+  retryRateLimitedBenchmarks,
+  useBenchmarks,
+  useVisibleBenchmarkKeys,
+} from "../hooks/useBenchmarks.ts";
 import type { SortDirection, TableSortColumn } from "../hooks/useMarketSearch.ts";
 import type { BilingualDictionary } from "../lib/dictionary.ts";
 import { formatMesoCompact, formatMesoExact } from "../lib/format.ts";
@@ -24,7 +29,7 @@ interface MarketCardListProps {
   hasNext: boolean;
   requiresSubtype: boolean;
   isLeafCategorySelected: boolean;
-  selectedItemCode: string | null;
+  selectedItemKey: string | null;
   watchlistKeySet: ReadonlySet<string>;
   filterChips: FilterChipItem[];
   onClearAllFilters: () => void;
@@ -45,7 +50,7 @@ export function MarketCardList({
   hasNext,
   requiresSubtype,
   isLeafCategorySelected,
-  selectedItemCode,
+  selectedItemKey,
   watchlistKeySet,
   filterChips,
   onClearAllFilters,
@@ -59,6 +64,7 @@ export function MarketCardList({
   dict,
 }: MarketCardListProps) {
   const sortSelectValue = `${sortCol}:${sortDir}`;
+  const listContainerRef = useRef<HTMLDivElement>(null);
   const benchmarkTargets = useMemo(
     () =>
       items.map((it) => ({
@@ -69,7 +75,17 @@ export function MarketCardList({
       })),
     [items],
   );
-  const benchmarkMap = useBenchmarks(benchmarkTargets);
+  const listSignature = useMemo(
+    () => benchmarkTargets.map(benchmarkKeyOf).join("|"),
+    [benchmarkTargets],
+  );
+  const visibleBenchKeys = useVisibleBenchmarkKeys(listContainerRef, listSignature);
+  const benchmarkMap = useBenchmarks(benchmarkTargets, visibleBenchKeys);
+  const rateLimitedTargets = useMemo(
+    () =>
+      benchmarkTargets.filter((t) => benchmarkMap.get(benchmarkKeyOf(t))?.rateLimited),
+    [benchmarkTargets, benchmarkMap],
+  );
 
   return (
     <div className="space-y-3">
@@ -81,6 +97,7 @@ export function MarketCardList({
               key={chip.id}
               type="button"
               onClick={chip.onRemove}
+              aria-label={`移除篩選條件：${chip.label}`}
               className="inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors hover:bg-[var(--bg-subtle)]"
               style={{
                 backgroundColor: "var(--bg-surface)",
@@ -112,24 +129,42 @@ export function MarketCardList({
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={onRefresh}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-60"
-          style={{
-            backgroundColor: "var(--bg-surface)",
-            borderColor: "var(--border)",
-            color: "var(--text-primary)",
-          }}
-        >
-          <RefreshCw
-            size={13}
-            className={loading ? "animate-spin" : ""}
-            aria-hidden="true"
-          />
-          <span>重新整理</span>
-        </button>
+        <div className="flex items-center gap-2">
+          {rateLimitedTargets.length > 0 && (
+            <button
+              type="button"
+              onClick={() => retryRateLimitedBenchmarks(rateLimitedTargets)}
+              className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors hover:bg-[var(--bg-subtle)]"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border)",
+                color: "var(--accent-text)",
+              }}
+              title="重新查詢因限流暫時略過的 30 日歷史均價"
+            >
+              <RotateCcw size={12} aria-hidden="true" />
+              <span>重試均價 ({rateLimitedTargets.length})</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-60"
+            style={{
+              backgroundColor: "var(--bg-surface)",
+              borderColor: "var(--border)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <RefreshCw
+              size={13}
+              className={loading ? "animate-spin" : ""}
+              aria-hidden="true"
+            />
+            <span>重新整理</span>
+          </button>
+        </div>
       </div>
 
       {/* Row 2: Sort Selector + Count */}
@@ -213,6 +248,7 @@ export function MarketCardList({
         </div>
       ) : (
         <div
+          ref={listContainerRef}
           className="space-y-2.5 transition-opacity"
           style={{ opacity: loading ? 0.65 : 1 }}
           aria-busy={loading}
@@ -227,7 +263,7 @@ export function MarketCardList({
               item.itemCode,
               item.itemOption,
             );
-            const isSelected = selectedItemCode === item.itemCode;
+            const isSelected = selectedItemKey === itemKey;
             const isTracked = watchlistKeySet.has(itemKey);
             const benchKey = benchmarkKeyOf({
               itemCode: item.itemCode,
@@ -243,7 +279,8 @@ export function MarketCardList({
 
             return (
               <div
-                key={`${item.itemMainType}-${item.itemSubType ?? ""}-${item.itemCode}`}
+                key={itemKey}
+                data-bench-key={benchKey}
                 className="flex items-center justify-between gap-2.5 rounded-[10px] px-3.5 py-3 transition-colors hover:border-[var(--border-strong)]"
                 style={{
                   border: isSelected

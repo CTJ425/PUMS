@@ -1,5 +1,5 @@
 # Copy to .dev.vars for local wrangler pages dev (never commit .dev.vars)
-SUPABASE_URL="https://aimgibjqcsplqqcuzafs.supabase.co"
+SUPABASE_URL="https://<YOUR_SUPABASE_PROJECT_REF>.supabase.co"
 # Get Service Role / Secret key from Supabase Dashboard -> Settings -> API
 SUPABASE_SERVICE_ROLE_KEY=""
 # Shared passcode for creating/updating/deleting watchlist entries via UI
