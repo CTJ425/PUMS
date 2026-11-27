@@ -78,7 +78,7 @@ export function MarketTable({
         aria-label="市場商品最低價比較表"
         className="table-wrapper"
       >
-        <table className="market-table" role="table">
+        <table className="market-table" role="table" aria-busy={loading}>
           <caption className="visually-hidden">
             市場商品最低價比較表（點擊欄位標題可切換排序，目前僅對已載入分頁排序）
           </caption>

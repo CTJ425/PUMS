@@ -143,13 +143,23 @@ export async function fetchUpstreamJson(url: string): Promise<{
   text: string;
   parsed: UpstreamEnvelope<unknown> | null;
 }> {
-  const res = await fetch(url, {
+  let res = await fetch(url, {
     method: "GET",
     headers: {
       Accept: "application/json",
       "User-Agent": "PUMS-Market-Companion/1.0",
     },
   });
+  if (res.status === 429 || res.status === 503) {
+    await new Promise((r) => setTimeout(r, 650));
+    res = await fetch(url, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "PUMS-Market-Companion/1.0",
+      },
+    });
+  }
   const text = await res.text();
   const contentType = res.headers.get("content-type") ?? "";
   if (!res.ok || !contentType.toLowerCase().includes("application/json")) {

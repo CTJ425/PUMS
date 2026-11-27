@@ -14,6 +14,7 @@ export function compactKoKey(koName: string): string {
 export interface SearchCandidate {
   koName: string;
   zhTwName: string;
+  enName?: string;
   itemCode?: string;
   mainType?: string;
   subType?: string;
@@ -119,6 +120,31 @@ export class BilingualDictionary {
     return `/api/dict/image?file=${encodeURIComponent(fileName)}`;
   }
 
+  searchCandidates(rawQuery: string, limit = 15): SearchCandidate[] {
+    const q = normalizeLookupText(rawQuery);
+    if (!q) return [];
+
+    const scored: Array<{
+      rank: number;
+      len: number;
+      entry: SearchIndexEntry;
+    }> = [];
+
+    for (const entry of this.searchEntries) {
+      if (!entry.norms.some((n) => n.includes(q))) continue;
+      const exact = entry.norms.some((n) => n === q);
+      const prefix = entry.norms.some((n) => n.startsWith(q));
+      scored.push({
+        rank: exact ? 0 : prefix ? 1 : 2,
+        len: entry.zhTw.length,
+        entry,
+      });
+    }
+
+    scored.sort((a, b) => a.rank - b.rank || a.len - b.len);
+    return scored.slice(0, limit).map((s) => this.toCandidate(s.entry));
+  }
+
   resolveSearch(rawQuery: string, maxCandidates = 20): {
     mode: "empty" | "direct" | "candidates";
     apiName?: string;
@@ -180,9 +206,11 @@ export class BilingualDictionary {
     const item = entry.item;
     const isExt = item?.mainType === "Extended";
     const itemCode = isExt && item?.marketItemId ? item.marketItemId : item?.itemId;
+    const enName = this.getDisplaySubtitle(entry.ko, itemCode) ?? undefined;
     return {
       koName: entry.ko,
       zhTwName: entry.zhTw,
+      enName,
       itemCode,
       mainType: isExt ? "EXTENDED" : item?.mainType?.toUpperCase(),
       subType: isExt ? "Extended" : item?.subType,

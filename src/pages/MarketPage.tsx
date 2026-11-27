@@ -1,5 +1,5 @@
 import { PanelLeftOpen } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { normalizeExtra } from "../../shared/extraKeys.ts";
 import { parseOptionQuery, serializeOptionQuery } from "../../shared/optionCodes.ts";
 import {
@@ -156,6 +156,27 @@ export function MarketPage() {
     });
   }, [applyColorSchemeMeta]);
 
+  const autocompleteItems = useMemo(
+    () => (market.queryText.trim() ? dict.searchCandidates(market.queryText, 15) : []),
+    [dict, market.queryText],
+  );
+
+  const cachedPrices = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of market.sortedItems) {
+      if (item.itemCode) map.set(item.itemCode, item.minPrice);
+      if (item.itemName) map.set(item.itemName, item.minPrice);
+    }
+    for (const wl of watchlist.items) {
+      const p = wl.latest_snapshot?.min_price;
+      if (p != null) {
+        if (wl.item_code && !map.has(wl.item_code)) map.set(wl.item_code, p);
+        if (wl.item_name_ko && !map.has(wl.item_name_ko)) map.set(wl.item_name_ko, p);
+      }
+    }
+    return map;
+  }, [market.sortedItems, watchlist.items]);
+
   return (
     <div className="min-h-screen">
       <CommandBar
@@ -163,13 +184,38 @@ export function MarketPage() {
         onQueryChange={(val) => {
           market.updateQueryText(val);
           if (val.trim()) {
-            if (viewMode === "spotlight") setViewMode("market");
+            if (viewMode === "spotlight") {
+              setViewMode("market");
+              setInspectTarget(null);
+            }
             if (mobileTab !== "market") setMobileTab("market");
           }
         }}
         onClearQuery={() => market.updateQueryText("")}
+        autocompleteItems={autocompleteItems}
+        cachedPrices={cachedPrices}
+        onPickAutocomplete={(cand) => {
+          setViewMode("market");
+          setMobileTab("market");
+          market.pickCandidate(cand.koName, cand.zhTwName);
+          if (cand.itemCode && cand.mainType) {
+            setInspectTarget({
+              itemCode: cand.itemCode,
+              itemMainType: cand.mainType,
+              itemSubType: cand.subType ?? null,
+              itemNameKo: cand.koName,
+              initialExtra: null,
+            });
+          }
+        }}
+        onSubmitSearch={() => {
+          setViewMode("market");
+          setMobileTab("market");
+          market.submitMultiSearch();
+        }}
         viewMode={viewMode}
         onViewModeChange={(mode) => {
+          if (mode !== viewMode) setInspectTarget(null);
           setViewMode(mode);
           setMobileTab(mode);
         }}
@@ -288,6 +334,7 @@ export function MarketPage() {
                   }}
                   supportsOptionFilters={market.categoryParams.supportsOptionFilters}
                   optionFilters={market.optionFilters}
+                  onChangeOptionFilters={market.setOptionFilters}
                   onRemoveOptionFilter={(code) =>
                     market.setOptionFilters((prev) => prev.filter((f) => f.code !== code))
                   }
@@ -299,43 +346,6 @@ export function MarketPage() {
                     setViewMode("market");
                   }}
                 />
-
-                {/* Candidate chips when Chinese keyword matches multiple items */}
-                {market.searchResolution.mode === "candidates" && (
-                  <section
-                    className="rounded border p-3"
-                    style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
-                  >
-                    <p className="mb-2 text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-                      共找到 {market.searchResolution.totalMatches} 個相符道具（顯示前{" "}
-                      {market.searchResolution.candidates.length} 個），請選擇要查詢的道具：
-                    </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {market.searchResolution.candidates.map((c) => (
-                        <button
-                          key={`${c.koName}-${c.itemCode ?? ""}`}
-                          type="button"
-                          onClick={() => market.pickCandidate(c.koName, c.zhTwName)}
-                          className="inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-medium"
-                          style={{
-                            borderColor: "var(--border-strong)",
-                            backgroundColor: "var(--bg-canvas)",
-                          }}
-                        >
-                          {c.imgUrl && (
-                            <img
-                              src={c.imgUrl}
-                              alt=""
-                              referrerPolicy="no-referrer"
-                              className="h-4 w-4 object-contain"
-                            />
-                          )}
-                          <span>{c.zhTwName}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </section>
-                )}
 
                 {(market.error || watchlist.error) && (
                   <div
@@ -424,6 +434,7 @@ export function MarketPage() {
         activeTab={mobileTab}
         watchlistCount={watchlist.items.length}
         onSelectTab={(tab) => {
+          if (tab !== mobileTab) setInspectTarget(null);
           setMobileTab(tab);
           if (tab === "market" || tab === "spotlight") {
             setViewMode(tab);

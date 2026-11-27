@@ -309,7 +309,7 @@ export function AdvancedOptionsDialog({
                       min={0}
                       max={maxBound}
                       disabled={disabled}
-                      placeholder={`最大 (${maxBound})`}
+                      placeholder="最大"
                       aria-label={`${def.labelZhTw}最大值`}
                       value={current?.max ?? ""}
                       onChange={(e) => {

@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { ChevronDown, RotateCcw, SlidersHorizontal, X } from "lucide-react";
 import { getCategoryLabelZhTw } from "../../shared/categories.ts";
 import {
+  ALL_STAT_PERCENT_CODE,
+  MAX_OPTION_FILTERS,
   OPTION_DEF_MAP,
+  hasAllStatConflict,
   type SelectedOptionFilter,
 } from "../../shared/optionCodes.ts";
 import type { CategoryNode } from "../../shared/types.ts";
@@ -13,6 +16,11 @@ interface CategoryFilterBarProps {
   onSelectCategory: (val: string | null) => void;
   supportsOptionFilters: boolean;
   optionFilters: SelectedOptionFilter[];
+  onChangeOptionFilters: (
+    next:
+      | SelectedOptionFilter[]
+      | ((prev: SelectedOptionFilter[]) => SelectedOptionFilter[]),
+  ) => void;
   onRemoveOptionFilter: (code: number) => void;
   onOpenOptionsDialog: () => void;
   onResetAll: () => void;
@@ -36,12 +44,36 @@ export function CategoryFilterBar({
   onSelectCategory,
   supportsOptionFilters,
   optionFilters,
+  onChangeOptionFilters,
   onRemoveOptionFilter,
   onOpenOptionsDialog,
   onResetAll,
 }: CategoryFilterBarProps) {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const [mainStatCode, setMainStatCode] = useState<number>(ALL_STAT_PERCENT_CODE);
   const barRef = useRef<HTMLDivElement>(null);
+
+  const upsertQuickFilter = (code: number, minVal: number | undefined, replaceCodes: number[] = []) => {
+    onChangeOptionFilters((prev) => {
+      const stripSet = new Set([code, ...replaceCodes]);
+      const base = prev.filter((item) => !stripSet.has(item.code));
+      if (minVal == null || !Number.isFinite(minVal)) return base;
+      const existingCodes = base.map((i) => i.code);
+      if (hasAllStatConflict(code, existingCodes) || base.length >= MAX_OPTION_FILTERS) {
+        return prev;
+      }
+      return [...base, { code, min: minVal }].toSorted((a, b) => a.code - b.code);
+    });
+  };
+
+  const setChoiceFilter = (code: number, choiceVal: number | undefined) => {
+    onChangeOptionFilters((prev) => {
+      const base = prev.filter((item) => item.code !== code);
+      if (choiceVal == null || !Number.isFinite(choiceVal)) return base;
+      if (base.length >= MAX_OPTION_FILTERS) return prev;
+      return [...base, { code, min: choiceVal, max: choiceVal }].toSorted((a, b) => a.code - b.code);
+    });
+  };
 
   useEffect(() => {
     if (!openMenu) return;
@@ -325,7 +357,7 @@ export function CategoryFilterBar({
           title={
             supportsOptionFilters
               ? "設定 67 項裝備能力／潛能條件（最多 5 項）"
-              : "選擇「裝備」下的武器、防具或飾品子分類即可啟用"
+              : "請先選擇武器／防具／飾品分類"
           }
           className="inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-semibold disabled:opacity-45"
           style={{
@@ -335,8 +367,14 @@ export function CategoryFilterBar({
           }}
         >
           <SlidersHorizontal size={13} aria-hidden="true" />
-          <span>進階能力篩選 ({optionFilters.length}/5)</span>
+          <span>+ 進階 67 項能力條件 ({optionFilters.length}/5)</span>
         </button>
+
+        {!supportsOptionFilters && (
+          <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+            請先選擇武器／防具／飾品分類
+          </span>
+        )}
 
         {hasFilters && (
           <button
@@ -353,6 +391,112 @@ export function CategoryFilterBar({
           </button>
         )}
       </div>
+
+      {supportsOptionFilters && (
+        <div
+          className="flex w-full flex-wrap items-center gap-2 border-t pt-2 text-xs"
+          style={{ borderColor: "var(--border)" }}
+          aria-label="動態屬性條件"
+        >
+          <span className="font-semibold" style={{ color: "var(--text-secondary)" }}>
+            動態屬性條件：
+          </span>
+
+          <label className="inline-flex items-center gap-1">
+            <span style={{ color: "var(--text-secondary)" }}>物攻</span>
+            <input
+              type="number"
+              min={0}
+              placeholder="最小"
+              aria-label="物攻最小值"
+              value={optionFilters.find((f) => f.code === 10011)?.min ?? ""}
+              onChange={(e) => {
+                const raw = e.target.value;
+                upsertQuickFilter(10011, raw === "" ? undefined : Number(raw));
+              }}
+              className="tabular-nums w-16 rounded border px-2 py-0.5 text-xs"
+              style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+            />
+          </label>
+
+          <label className="inline-flex items-center gap-1">
+            <span style={{ color: "var(--text-secondary)" }}>魔攻</span>
+            <input
+              type="number"
+              min={0}
+              placeholder="最小"
+              aria-label="魔攻最小值"
+              value={optionFilters.find((f) => f.code === 10012)?.min ?? ""}
+              onChange={(e) => {
+                const raw = e.target.value;
+                upsertQuickFilter(10012, raw === "" ? undefined : Number(raw));
+              }}
+              className="tabular-nums w-16 rounded border px-2 py-0.5 text-xs"
+              style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+            />
+          </label>
+
+          <div className="inline-flex items-center gap-1">
+            <select
+              aria-label="快捷主屬性百分比"
+              value={mainStatCode}
+              onChange={(e) => {
+                const nextCode = Number(e.target.value);
+                const prevFilter = optionFilters.find((f) => f.code === mainStatCode);
+                setMainStatCode(nextCode);
+                if (prevFilter?.min != null) {
+                  upsertQuickFilter(nextCode, prevFilter.min, [20105, 20101, 20102, 20103, 20104]);
+                }
+              }}
+              className="rounded border px-1.5 py-0.5 text-xs"
+              style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+            >
+              <option value={20105}>全屬 %</option>
+              <option value={20101}>STR %</option>
+              <option value={20102}>DEX %</option>
+              <option value={20103}>INT %</option>
+              <option value={20104}>LUK %</option>
+            </select>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              placeholder="最小"
+              aria-label="主屬性百分比最小值"
+              value={optionFilters.find((f) => f.code === mainStatCode)?.min ?? ""}
+              onChange={(e) => {
+                const raw = e.target.value;
+                upsertQuickFilter(
+                  mainStatCode,
+                  raw === "" ? undefined : Number(raw),
+                  [20105, 20101, 20102, 20103, 20104],
+                );
+              }}
+              className="tabular-nums w-16 rounded border px-2 py-0.5 text-xs"
+              style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+            />
+          </div>
+
+          <label className="inline-flex items-center gap-1">
+            <span style={{ color: "var(--text-secondary)" }}>潛能階級</span>
+            <select
+              aria-label="潛能階級"
+              value={optionFilters.find((f) => f.code === 20301)?.min ?? ""}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setChoiceFilter(20301, raw === "" ? undefined : Number(raw));
+              }}
+              className="rounded border px-1.5 py-0.5 text-xs"
+              style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+            >
+              <option value="">不限</option>
+              <option value="1">特殊</option>
+              <option value="2">稀有</option>
+              <option value="3">罕見</option>
+            </select>
+          </label>
+        </div>
+      )}
     </div>
   );
 }

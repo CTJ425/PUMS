@@ -92,7 +92,14 @@ export function ItemInspector({
   const [savingWatch, setSavingWatch] = useState(false);
 
   useEffect(() => {
-    if (!target) return;
+    if (!target) {
+      setVariants([]);
+      setListings([]);
+      setTimeseries(null);
+      setSnapshots([]);
+      return;
+    }
+    const controller = new AbortController();
     setSelectedExtra(target.initialExtra ?? null);
     setListingSort("PRICE_ASC");
     setVariants([]);
@@ -100,38 +107,51 @@ export function ItemInspector({
     setTimeseries(null);
     setSnapshots([]);
 
-    void fetchGroupedItemOptions({
-      itemCode: target.itemCode,
-      itemMainType: target.itemMainType,
-      itemSubType: target.itemSubType,
-      size: 100,
-      options: optionFilters,
-    })
+    void fetchGroupedItemOptions(
+      {
+        itemCode: target.itemCode,
+        itemMainType: target.itemMainType,
+        itemSubType: target.itemSubType,
+        size: 100,
+        options: optionFilters,
+      },
+      controller.signal,
+    )
       .then((res) => {
+        if (controller.signal.aborted) return;
         const sorted = res.items.toSorted((a, b) => a.minPrice - b.minPrice);
         setVariants(sorted);
         if (!target.initialExtra && sorted.length === 1 && sorted[0].itemOption) {
           setSelectedExtra(sorted[0].itemOption);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!controller.signal.aborted) setVariants([]);
+      });
+
+    return () => controller.abort();
   }, [target, optionFilters]);
 
   const normalizedExtra = useMemo(() => normalizeExtra(selectedExtra), [selectedExtra]);
 
   useEffect(() => {
     if (!target) return;
+    const controller = new AbortController();
     setListingsLoading(true);
-    void fetchSellerListings({
-      itemCode: target.itemCode,
-      itemMainType: target.itemMainType,
-      itemSubType: target.itemSubType,
-      status: "LISTED",
-      sort: listingSort,
-      size: 20,
-      extra: selectedExtra,
-    })
+    void fetchSellerListings(
+      {
+        itemCode: target.itemCode,
+        itemMainType: target.itemMainType,
+        itemSubType: target.itemSubType,
+        status: "LISTED",
+        sort: listingSort,
+        size: 20,
+        extra: selectedExtra,
+      },
+      controller.signal,
+    )
       .then((res) => {
+        if (controller.signal.aborted) return;
         const filtered =
           Object.keys(normalizedExtra).length > 0
             ? res.items.filter((l) => matchesTargetExtra(l.extra, normalizedExtra))
@@ -140,21 +160,37 @@ export function ItemInspector({
         setHasNext(res.hasNext);
         setNextCursor(res.nextCursor);
       })
-      .catch(() => setListings([]))
-      .finally(() => setListingsLoading(false));
+      .catch(() => {
+        if (!controller.signal.aborted) setListings([]);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setListingsLoading(false);
+      });
+
+    return () => controller.abort();
   }, [target, selectedExtra, normalizedExtra, listingSort]);
 
   useEffect(() => {
     if (!target) return;
-    void fetchTimeseriesStats({
-      itemCode: target.itemCode,
-      itemMainType: target.itemMainType,
-      itemSubType: target.itemSubType,
-      days,
-      extra: selectedExtra,
-    })
-      .then(setTimeseries)
-      .catch(() => setTimeseries(null));
+    const controller = new AbortController();
+    void fetchTimeseriesStats(
+      {
+        itemCode: target.itemCode,
+        itemMainType: target.itemMainType,
+        itemSubType: target.itemSubType,
+        days,
+        extra: selectedExtra,
+      },
+      controller.signal,
+    )
+      .then((res) => {
+        if (!controller.signal.aborted) setTimeseries(res);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setTimeseries(null);
+      });
+
+    return () => controller.abort();
   }, [target, days, selectedExtra]);
 
   const currentItemKey = useMemo(() => {
@@ -276,7 +312,41 @@ export function ItemInspector({
       </div>
 
       <div className="flex-1 space-y-4 overflow-y-auto p-4 text-sm">
-        {/* Lowest price benchmark + 7d spread */}
+        {/* 1. Watchlist action strip */}
+        <form onSubmit={handleTrackSubmit} className="flex flex-wrap items-center gap-2">
+          <input
+            type="number"
+            min={0}
+            value={targetInput}
+            onChange={(e) => setTargetInput(e.target.value)}
+            placeholder={
+              matchedWatchItem?.target_price != null
+                ? `目前目標 ${matchedWatchItem.target_price}`
+                : "目標通知單價（選填）"
+            }
+            aria-label="目標單價"
+            className="tabular-nums flex-1 rounded border px-2.5 py-1 text-xs"
+            style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+          />
+          <button
+            type="submit"
+            disabled={savingWatch}
+            className="inline-flex items-center gap-1 rounded px-3 py-1 text-xs font-semibold"
+            style={{
+              backgroundColor: matchedWatchItem ? "var(--positive)" : "var(--accent)",
+              color: "var(--accent-ink)",
+            }}
+          >
+            {matchedWatchItem ? (
+              <BookmarkCheck size={13} aria-hidden="true" />
+            ) : (
+              <BookmarkPlus size={13} aria-hidden="true" />
+            )}
+            <span>{matchedWatchItem ? "更新追蹤" : "加入 Supabase 追蹤"}</span>
+          </button>
+        </form>
+
+        {/* 2. Price summary benchmark + range rail */}
         <div
           className="rounded border p-3"
           style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
@@ -315,48 +385,56 @@ export function ItemInspector({
               />
             </div>
           )}
-
-          {/* Watchlist form */}
-          <form onSubmit={handleTrackSubmit} className="mt-3 flex flex-wrap items-center gap-2">
-            <input
-              type="number"
-              min={0}
-              value={targetInput}
-              onChange={(e) => setTargetInput(e.target.value)}
-              placeholder={
-                matchedWatchItem?.target_price != null
-                  ? `目前目標 ${matchedWatchItem.target_price}`
-                  : "目標通知單價（選填）"
-              }
-              aria-label="目標單價"
-              className="tabular-nums flex-1 rounded border px-2.5 py-1 text-xs"
-              style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
-            />
-            <button
-              type="submit"
-              disabled={savingWatch}
-              className="inline-flex items-center gap-1 rounded px-3 py-1 text-xs font-semibold"
-              style={{
-                backgroundColor: matchedWatchItem ? "var(--positive)" : "var(--accent)",
-                color: "var(--accent-ink)",
-              }}
-            >
-              {matchedWatchItem ? (
-                <BookmarkCheck size={13} aria-hidden="true" />
-              ) : (
-                <BookmarkPlus size={13} aria-hidden="true" />
-              )}
-              <span>{matchedWatchItem ? "更新追蹤" : "加入 Supabase 追蹤"}</span>
-            </button>
-          </form>
         </div>
 
-        {/* Option variants when equipment has distinct stat combos */}
+        {/* 3. Historical price trend chart (moved above seller list per REQ-03) */}
+        <section className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h3 className="text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
+                歷史成交行情與快照
+              </h3>
+              {timeseries?.priceBasis && (
+                <span
+                  className="rounded border px-1.5 py-0.5 text-[10px]"
+                  style={{ borderColor: "var(--border)", color: "var(--text-secondary)" }}
+                >
+                  {timeseries.priceBasis}
+                </span>
+              )}
+            </div>
+            <div className="flex gap-1">
+              {([7, 30, 90] as const).map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setDays(d)}
+                  className="rounded border px-2 py-0.5 text-xs font-medium"
+                  style={{
+                    borderColor: days === d ? "var(--accent)" : "var(--border)",
+                    color: days === d ? "var(--accent)" : "var(--text-secondary)",
+                  }}
+                >
+                  {d}天
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <TrendChart
+            points={points}
+            snapshots={snapshots}
+            targetPrice={matchedWatchItem?.target_price}
+            currentLowestPrice={lowestPrice}
+          />
+        </section>
+
+        {/* 4. Option variants when equipment has distinct stat combos (REQ-05 toggle filter) */}
         {variants.length > 1 && (
           <section className="space-y-1.5">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
-                裝備素質分組（依最低價排序，共 {variants.length} 組）
+                裝備素質分組（點擊篩選賣家，共 {variants.length} 組）
               </h3>
               {selectedExtra && (
                 <button
@@ -379,7 +457,8 @@ export function ItemInspector({
                   <button
                     key={i}
                     type="button"
-                    onClick={() => setSelectedExtra(v.itemOption)}
+                    aria-pressed={active}
+                    onClick={() => setSelectedExtra(active ? null : v.itemOption)}
                     className="flex w-full items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-left text-xs"
                     style={{
                       borderColor: active ? "var(--accent)" : "var(--border)",
@@ -416,7 +495,7 @@ export function ItemInspector({
           </section>
         )}
 
-        {/* Seller listings sorted PRICE_ASC by default */}
+        {/* 5. Seller listings sorted PRICE_ASC by default */}
         <section className="space-y-1.5">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
@@ -534,46 +613,7 @@ export function ItemInspector({
           </div>
         </section>
 
-        {/* Historical price trend chart */}
-        <section className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <h3 className="text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
-                歷史成交行情與快照
-              </h3>
-              {timeseries?.priceBasis && (
-                <span
-                  className="rounded border px-1.5 py-0.5 text-[10px]"
-                  style={{ borderColor: "var(--border)", color: "var(--text-secondary)" }}
-                >
-                  {timeseries.priceBasis}
-                </span>
-              )}
-            </div>
-            <div className="flex gap-1">
-              {([7, 30, 90] as const).map((d) => (
-                <button
-                  key={d}
-                  type="button"
-                  onClick={() => setDays(d)}
-                  className="rounded border px-2 py-0.5 text-xs font-medium"
-                  style={{
-                    borderColor: days === d ? "var(--accent)" : "var(--border)",
-                    color: days === d ? "var(--accent)" : "var(--text-secondary)",
-                  }}
-                >
-                  {d}天
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <TrendChart
-            points={points}
-            snapshots={snapshots}
-            targetPrice={matchedWatchItem?.target_price}
-          />
-        </section>
+        {/* Seller listings section ends above */}
       </div>
     </div>
   );

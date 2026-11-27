@@ -1,11 +1,17 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { KeyRound, Moon, Search, Sun, X } from "lucide-react";
 import type { MarketStatus } from "../../shared/types.ts";
+import type { SearchCandidate } from "../lib/dictionary.ts";
+import { formatMesoCompact } from "../lib/format.ts";
 
 interface CommandBarProps {
   queryText: string;
   onQueryChange: (val: string) => void;
   onClearQuery: () => void;
+  autocompleteItems: SearchCandidate[];
+  cachedPrices: Map<string, number>;
+  onPickAutocomplete: (candidate: SearchCandidate) => void;
+  onSubmitSearch: () => void;
   viewMode: "market" | "spotlight";
   onViewModeChange: (mode: "market" | "spotlight") => void;
   dictReady: boolean;
@@ -21,6 +27,10 @@ export function CommandBar({
   queryText,
   onQueryChange,
   onClearQuery,
+  autocompleteItems,
+  cachedPrices,
+  onPickAutocomplete,
+  onSubmitSearch,
   viewMode,
   onViewModeChange,
   dictReady,
@@ -32,6 +42,35 @@ export function CommandBar({
   onCycleTheme,
 }: CommandBarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const listboxId = useId();
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [activeIdx, setActiveIdx] = useState(-1);
+  const [debouncedReady, setDebouncedReady] = useState(false);
+
+  useEffect(() => {
+    if (!queryText.trim()) {
+      setDebouncedReady(false);
+      setActiveIdx(-1);
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedReady(true), 120);
+    return () => window.clearTimeout(timer);
+  }, [queryText]);
+
+  useEffect(() => {
+    setActiveIdx(-1);
+  }, [autocompleteItems]);
+
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      if (boxRef.current && !boxRef.current.contains(e.target as Node)) {
+        setDropdownOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -117,7 +156,7 @@ export function CommandBar({
           </nav>
         </div>
 
-        <div className="relative min-w-[240px] flex-1 max-w-md">
+        <div ref={boxRef} className="relative min-w-[240px] flex-1 max-w-md">
           <Search
             size={15}
             aria-hidden="true"
@@ -127,8 +166,63 @@ export function CommandBar({
           <input
             ref={inputRef}
             type="search"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={dropdownOpen && debouncedReady && autocompleteItems.length > 0}
+            aria-controls={listboxId}
+            aria-activedescendant={
+              activeIdx >= 0 && autocompleteItems[activeIdx]
+                ? `${listboxId}-opt-${activeIdx}`
+                : undefined
+            }
             value={queryText}
-            onChange={(e) => onQueryChange(e.target.value)}
+            onFocus={() => {
+              if (queryText.trim()) setDropdownOpen(true);
+            }}
+            onClick={() => {
+              if (queryText.trim()) setDropdownOpen(true);
+            }}
+            onChange={(e) => {
+              onQueryChange(e.target.value);
+              setDropdownOpen(Boolean(e.target.value.trim()));
+            }}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              const listVisible =
+                dropdownOpen && debouncedReady && autocompleteItems.length > 0;
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                if (!dropdownOpen && queryText.trim()) setDropdownOpen(true);
+                if (autocompleteItems.length > 0) {
+                  setActiveIdx((prev) => (prev + 1) % autocompleteItems.length);
+                }
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                if (autocompleteItems.length > 0) {
+                  setActiveIdx((prev) =>
+                    prev <= 0 ? autocompleteItems.length - 1 : prev - 1,
+                  );
+                }
+              } else if (e.key === "Escape") {
+                if (listVisible) {
+                  e.preventDefault();
+                  setDropdownOpen(false);
+                  setActiveIdx(-1);
+                }
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                if (listVisible && activeIdx >= 0 && autocompleteItems[activeIdx]) {
+                  const chosen = autocompleteItems[activeIdx];
+                  setDropdownOpen(false);
+                  setActiveIdx(-1);
+                  onPickAutocomplete(chosen);
+                } else {
+                  setDropdownOpen(false);
+                  setActiveIdx(-1);
+                  onSubmitSearch();
+                }
+              }
+            }}
             placeholder={
               dictReady
                 ? "搜尋中文或韓文道具名稱（按 / 聚焦）"
@@ -147,6 +241,8 @@ export function CommandBar({
               type="button"
               onClick={() => {
                 onClearQuery();
+                setDropdownOpen(false);
+                setActiveIdx(-1);
                 inputRef.current?.focus();
               }}
               aria-label="清除搜尋"
@@ -155,6 +251,80 @@ export function CommandBar({
             >
               <X size={14} aria-hidden="true" />
             </button>
+          )}
+
+          {dropdownOpen && debouncedReady && autocompleteItems.length > 0 && (
+            <ul
+              id={listboxId}
+              role="listbox"
+              aria-label="道具搜尋建議"
+              className="absolute left-0 right-0 top-full z-40 mt-1 max-h-80 overflow-y-auto rounded border py-1"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border-strong)",
+              }}
+            >
+              {autocompleteItems.map((cand, idx) => {
+                const isActive = idx === activeIdx;
+                const price =
+                  (cand.itemCode ? cachedPrices.get(cand.itemCode) : undefined) ??
+                  cachedPrices.get(cand.koName);
+                return (
+                  <li
+                    key={`${cand.koName}-${cand.itemCode ?? idx}`}
+                    id={`${listboxId}-opt-${idx}`}
+                    role="option"
+                    aria-selected={isActive}
+                  >
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        setDropdownOpen(false);
+                        setActiveIdx(-1);
+                        onPickAutocomplete(cand);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors"
+                      style={{
+                        backgroundColor: isActive
+                          ? "color-mix(in srgb, var(--accent) 14%, transparent)"
+                          : "transparent",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        {cand.imgUrl && (
+                          <img
+                            src={cand.imgUrl}
+                            alt=""
+                            referrerPolicy="no-referrer"
+                            decoding="async"
+                            className="h-5 w-5 shrink-0 object-contain"
+                          />
+                        )}
+                        <span className="min-w-0 truncate font-semibold">{cand.zhTwName}</span>
+                        {cand.enName && (
+                          <span
+                            className="hidden truncate text-[11px] sm:inline"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {cand.enName}
+                          </span>
+                        )}
+                      </span>
+                      {price != null && (
+                        <span
+                          className="tabular-nums shrink-0 font-bold"
+                          style={{ color: "var(--accent)" }}
+                        >
+                          {formatMesoCompact(price)}
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
           )}
         </div>
 

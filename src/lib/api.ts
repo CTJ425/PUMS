@@ -65,8 +65,8 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   return parsed as T;
 }
 
-async function fetchMarketEnvelope<T>(url: string): Promise<T> {
-  const env = await fetchJson<UpstreamEnvelope<T>>(url);
+async function fetchMarketEnvelope<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const env = await fetchJson<UpstreamEnvelope<T>>(url, signal ? { signal } : undefined);
   if (env.code !== "SUCCESS") {
     throw new Error(env.message || "Upstream market error");
   }
@@ -93,6 +93,7 @@ export interface GroupedSearchParams {
 
 export async function fetchGroupedItems(
   params: GroupedSearchParams,
+  signal?: AbortSignal,
 ): Promise<PagedResponse<GroupedItem>> {
   const qs = new URLSearchParams();
   if (params.itemCategory) qs.set("itemCategory", params.itemCategory);
@@ -105,17 +106,21 @@ export async function fetchGroupedItems(
   if (optionQuery) qs.set("option", optionQuery);
   return fetchMarketEnvelope<PagedResponse<GroupedItem>>(
     `/api/market/items/grouped?${qs.toString()}`,
+    signal,
   );
 }
 
-export async function fetchGroupedItemOptions(params: {
-  itemCode: string;
-  itemMainType?: string;
-  itemSubType?: string | null;
-  cursor?: string;
-  size?: number;
-  options?: SelectedOptionFilter[];
-}): Promise<PagedResponse<GroupedItem>> {
+export async function fetchGroupedItemOptions(
+  params: {
+    itemCode: string;
+    itemMainType?: string;
+    itemSubType?: string | null;
+    cursor?: string;
+    size?: number;
+    options?: SelectedOptionFilter[];
+  },
+  signal?: AbortSignal,
+): Promise<PagedResponse<GroupedItem>> {
   const qs = new URLSearchParams({
     itemCode: params.itemCode,
     size: String(params.size ?? 100),
@@ -127,20 +132,24 @@ export async function fetchGroupedItemOptions(params: {
   if (optionQuery) qs.set("option", optionQuery);
   return fetchMarketEnvelope<PagedResponse<GroupedItem>>(
     `/api/market/items/grouped/options?${qs.toString()}`,
+    signal,
   );
 }
 
-export async function fetchSellerListings(params: {
-  itemCode?: string;
-  itemMainType?: string;
-  itemSubType?: string | null;
-  itemName?: string;
-  status?: string;
-  sort?: "PRICE_ASC" | "PRICE_DESC";
-  cursor?: string;
-  size?: number;
-  extra?: ExtraRecord | null;
-}): Promise<PagedResponse<SellerListing>> {
+export async function fetchSellerListings(
+  params: {
+    itemCode?: string;
+    itemMainType?: string;
+    itemSubType?: string | null;
+    itemName?: string;
+    status?: string;
+    sort?: "PRICE_ASC" | "PRICE_DESC";
+    cursor?: string;
+    size?: number;
+    extra?: ExtraRecord | null;
+  },
+  signal?: AbortSignal,
+): Promise<PagedResponse<SellerListing>> {
   const qs = new URLSearchParams({
     status: params.status ?? "LISTED",
     sort: params.sort ?? "PRICE_ASC",
@@ -158,16 +167,20 @@ export async function fetchSellerListings(params: {
   }
   return fetchMarketEnvelope<PagedResponse<SellerListing>>(
     `/api/market/items/itemOption?${qs.toString()}`,
+    signal,
   );
 }
 
-export async function fetchTimeseriesStats(params: {
-  itemCode: string;
-  itemMainType?: string;
-  itemSubType?: string | null;
-  days?: 7 | 30 | 90;
-  extra?: ExtraRecord | null;
-}): Promise<TimeseriesResponse> {
+export async function fetchTimeseriesStats(
+  params: {
+    itemCode: string;
+    itemMainType?: string;
+    itemSubType?: string | null;
+    days?: 7 | 30 | 90;
+    extra?: ExtraRecord | null;
+  },
+  signal?: AbortSignal,
+): Promise<TimeseriesResponse> {
   const qs = new URLSearchParams({
     itemCode: params.itemCode,
     days: String(params.days ?? 7),
@@ -181,6 +194,7 @@ export async function fetchTimeseriesStats(params: {
   }
   return fetchMarketEnvelope<TimeseriesResponse>(
     `/api/market/items/stats/timeseries?${qs.toString()}`,
+    signal,
   );
 }
 
