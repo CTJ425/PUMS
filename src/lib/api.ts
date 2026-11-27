@@ -1,0 +1,243 @@
+import {
+  buildItemOptionExtraParams,
+  buildTimeseriesExtraParams,
+  normalizeExtra,
+} from "../../shared/extraKeys.ts";
+import { serializeOptionQuery, type SelectedOptionFilter } from "../../shared/optionCodes.ts";
+import type {
+  CategoriesResponse,
+  ExtraRecord,
+  GameInfoItemsFile,
+  GroupedItem,
+  MarketStatus,
+  NameLocaleDictionary,
+  PagedResponse,
+  PriceSnapshotSummary,
+  SellerListing,
+  TimeseriesResponse,
+  UpstreamEnvelope,
+  WatchlistItem,
+} from "../../shared/types.ts";
+
+const WATCHLIST_KEY_STORAGE = "pums:watchlist_write_key";
+
+export function getStoredWatchlistKey(): string {
+  try {
+    return localStorage.getItem(WATCHLIST_KEY_STORAGE) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredWatchlistKey(key: string): void {
+  try {
+    if (key.trim()) {
+      localStorage.setItem(WATCHLIST_KEY_STORAGE, key.trim());
+    } else {
+      localStorage.removeItem(WATCHLIST_KEY_STORAGE);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  const text = await res.text();
+  let parsed: unknown = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    throw new Error(`HTTP ${res.status}: invalid JSON response`);
+  }
+  if (!res.ok) {
+    const errObj = parsed as { error?: string } | null;
+    const err = new Error(errObj?.error ?? `HTTP ${res.status}`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+  return parsed as T;
+}
+
+async function fetchMarketEnvelope<T>(url: string): Promise<T> {
+  const env = await fetchJson<UpstreamEnvelope<T>>(url);
+  if (env.code !== "SUCCESS") {
+    throw new Error(env.message || "Upstream market error");
+  }
+  return env.data;
+}
+
+export async function fetchMarketStatus(): Promise<MarketStatus> {
+  return fetchMarketEnvelope<MarketStatus>("/api/market/status");
+}
+
+export async function fetchCategories(): Promise<CategoriesResponse> {
+  return fetchMarketEnvelope<CategoriesResponse>("/api/market/categories");
+}
+
+export interface GroupedSearchParams {
+  itemCategory?: string;
+  itemMainType?: string;
+  itemSubType?: string;
+  itemName?: string;
+  cursor?: string;
+  size?: number;
+  options?: SelectedOptionFilter[];
+}
+
+export async function fetchGroupedItems(
+  params: GroupedSearchParams,
+): Promise<PagedResponse<GroupedItem>> {
+  const qs = new URLSearchParams();
+  if (params.itemCategory) qs.set("itemCategory", params.itemCategory);
+  if (params.itemMainType) qs.set("itemMainType", params.itemMainType);
+  if (params.itemSubType) qs.set("itemSubType", params.itemSubType);
+  if (params.itemName) qs.set("itemName", params.itemName);
+  if (params.cursor) qs.set("cursor", params.cursor);
+  qs.set("size", String(params.size ?? 20));
+  const optionQuery = params.options ? serializeOptionQuery(params.options) : undefined;
+  if (optionQuery) qs.set("option", optionQuery);
+  return fetchMarketEnvelope<PagedResponse<GroupedItem>>(
+    `/api/market/items/grouped?${qs.toString()}`,
+  );
+}
+
+export async function fetchGroupedItemOptions(params: {
+  itemCode: string;
+  itemMainType?: string;
+  itemSubType?: string | null;
+  cursor?: string;
+  size?: number;
+  options?: SelectedOptionFilter[];
+}): Promise<PagedResponse<GroupedItem>> {
+  const qs = new URLSearchParams({
+    itemCode: params.itemCode,
+    size: String(params.size ?? 100),
+  });
+  if (params.itemMainType) qs.set("itemMainType", params.itemMainType);
+  if (params.itemSubType) qs.set("itemSubType", params.itemSubType);
+  if (params.cursor) qs.set("cursor", params.cursor);
+  const optionQuery = params.options ? serializeOptionQuery(params.options) : undefined;
+  if (optionQuery) qs.set("option", optionQuery);
+  return fetchMarketEnvelope<PagedResponse<GroupedItem>>(
+    `/api/market/items/grouped/options?${qs.toString()}`,
+  );
+}
+
+export async function fetchSellerListings(params: {
+  itemCode?: string;
+  itemMainType?: string;
+  itemSubType?: string | null;
+  itemName?: string;
+  status?: string;
+  sort?: "PRICE_ASC" | "PRICE_DESC";
+  cursor?: string;
+  size?: number;
+  extra?: ExtraRecord | null;
+}): Promise<PagedResponse<SellerListing>> {
+  const qs = new URLSearchParams({
+    status: params.status ?? "LISTED",
+    sort: params.sort ?? "PRICE_ASC",
+    size: String(params.size ?? 20),
+  });
+  if (params.itemCode) qs.set("itemCode", params.itemCode);
+  if (params.itemMainType) qs.set("itemMainType", params.itemMainType);
+  if (params.itemSubType) qs.set("itemSubType", params.itemSubType);
+  if (params.itemName) qs.set("itemName", params.itemName);
+  if (params.cursor) qs.set("cursor", params.cursor);
+
+  const norm = normalizeExtra(params.extra);
+  for (const [k, v] of Object.entries(buildItemOptionExtraParams(norm))) {
+    qs.set(k, v);
+  }
+  return fetchMarketEnvelope<PagedResponse<SellerListing>>(
+    `/api/market/items/itemOption?${qs.toString()}`,
+  );
+}
+
+export async function fetchTimeseriesStats(params: {
+  itemCode: string;
+  itemMainType?: string;
+  itemSubType?: string | null;
+  days?: 7 | 30 | 90;
+  extra?: ExtraRecord | null;
+}): Promise<TimeseriesResponse> {
+  const qs = new URLSearchParams({
+    itemCode: params.itemCode,
+    days: String(params.days ?? 7),
+  });
+  if (params.itemMainType) qs.set("itemMainType", params.itemMainType);
+  if (params.itemSubType) qs.set("itemSubType", params.itemSubType);
+
+  const norm = normalizeExtra(params.extra);
+  for (const [k, v] of Object.entries(buildTimeseriesExtraParams(norm))) {
+    qs.set(k, v);
+  }
+  return fetchMarketEnvelope<TimeseriesResponse>(
+    `/api/market/items/stats/timeseries?${qs.toString()}`,
+  );
+}
+
+export async function fetchNameLocaleDict(): Promise<NameLocaleDictionary> {
+  return fetchJson<NameLocaleDictionary>("/api/dict/name-locale");
+}
+
+export async function fetchGameInfoItems(): Promise<GameInfoItemsFile> {
+  return fetchJson<GameInfoItemsFile>("/api/dict/items");
+}
+
+export async function fetchWatchlist(): Promise<{
+  configured: boolean;
+  items: WatchlistItem[];
+}> {
+  return fetchJson("/api/watchlist");
+}
+
+export async function fetchWatchlistHistory(
+  watchlistId: string,
+  days: 7 | 30 = 7,
+): Promise<{ item_key: string; days: number; snapshots: PriceSnapshotSummary[] }> {
+  return fetchJson(`/api/watchlist/${encodeURIComponent(watchlistId)}/history?days=${days}`);
+}
+
+export async function addWatchlistItem(payload: {
+  item_code: string;
+  item_main_type: string;
+  item_sub_type: string | null;
+  item_name_ko: string;
+  item_name_zhtw: string | null;
+  extra_filter: Record<string, string>;
+  target_price: number | null;
+}): Promise<{ item: WatchlistItem }> {
+  return fetchJson("/api/watchlist", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Watchlist-Key": getStoredWatchlistKey(),
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateWatchlistItem(
+  id: string,
+  patch: { target_price?: number | null; is_active?: boolean },
+): Promise<{ item: WatchlistItem }> {
+  return fetchJson(`/api/watchlist/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Watchlist-Key": getStoredWatchlistKey(),
+    },
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function deleteWatchlistItem(id: string): Promise<void> {
+  await fetchJson(`/api/watchlist/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: {
+      "X-Watchlist-Key": getStoredWatchlistKey(),
+    },
+  });
+}

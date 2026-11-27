@@ -1,0 +1,376 @@
+import type { UpstreamEnvelope } from "../../../shared/types.ts";
+
+export interface PagesEnv {
+  MARKET_CACHE?: KVNamespace;
+  SUPABASE_URL?: string;
+  SUPABASE_SERVICE_ROLE_KEY?: string;
+  WATCHLIST_WRITE_KEY?: string;
+  GAMEINFO_ITEMS_PATH?: string;
+}
+
+const UPSTREAM_BASE = "https://rebirth-maple.com";
+
+interface RouteRule {
+  upstreamPath: string;
+  ttlSeconds: number;
+  maxSize: number;
+  allowedParams: ReadonlySet<string>;
+  useKv?: boolean;
+}
+
+const MARKET_ROUTES: Record<string, RouteRule> = {
+  status: {
+    upstreamPath: "/api/marketplace/status",
+    ttlSeconds: 30,
+    maxSize: 50,
+    allowedParams: new Set(),
+  },
+  categories: {
+    upstreamPath: "/api/marketplace/categories",
+    ttlSeconds: 3600,
+    maxSize: 50,
+    allowedParams: new Set(),
+    useKv: true,
+  },
+  "items/grouped": {
+    upstreamPath: "/api/marketplace/items/grouped",
+    ttlSeconds: 20,
+    maxSize: 50,
+    allowedParams: new Set([
+      "itemCategory",
+      "itemMainType",
+      "itemSubType",
+      "itemName",
+      "cursor",
+      "size",
+      "level",
+      "job",
+      "gender",
+      "option",
+    ]),
+  },
+  "items/grouped/options": {
+    upstreamPath: "/api/marketplace/items/grouped/options",
+    ttlSeconds: 20,
+    maxSize: 100,
+    allowedParams: new Set([
+      "itemCode",
+      "itemMainType",
+      "itemSubType",
+      "cursor",
+      "size",
+      "option",
+    ]),
+  },
+  "items/itemOption": {
+    upstreamPath: "/api/marketplace/items/itemOption",
+    ttlSeconds: 15,
+    maxSize: 50,
+    allowedParams: new Set([
+      "itemCode",
+      "itemMainType",
+      "itemSubType",
+      "itemName",
+      "status",
+      "sort",
+      "cursor",
+      "size",
+    ]),
+  },
+  "items/stats/timeseries": {
+    upstreamPath: "/api/marketplace/items/stats/timeseries",
+    ttlSeconds: 300,
+    maxSize: 50,
+    allowedParams: new Set([
+      "itemCode",
+      "itemMainType",
+      "itemSubType",
+      "days",
+    ]),
+  },
+};
+
+const EXTRA_PARAM_RE = /^extra\[[a-z0-9_]{1,8}\]$/i;
+
+export function jsonResponse(body: unknown, status = 200, cacheSeconds = 0): Response {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json; charset=utf-8",
+  };
+  if (cacheSeconds > 0) {
+    headers["Cache-Control"] = `public, max-age=${cacheSeconds}`;
+  } else {
+    headers["Cache-Control"] = "no-store";
+  }
+  return new Response(JSON.stringify(body), { status, headers });
+}
+
+function buildCanonicalUpstreamUrl(
+  route: RouteRule,
+  incomingSearch: URLSearchParams,
+): string {
+  const clean = new URLSearchParams();
+  const entries = [...incomingSearch.entries()].sort(([a], [b]) => a.localeCompare(b));
+  for (const [key, rawVal] of entries) {
+    const val = rawVal.trim();
+    if (!val) continue;
+    const isExtra =
+      (route.upstreamPath.endsWith("/itemOption") ||
+        route.upstreamPath.endsWith("/timeseries")) &&
+      EXTRA_PARAM_RE.test(key);
+    if (!route.allowedParams.has(key) && !isExtra) continue;
+
+    if (key === "size") {
+      const n = Number(val);
+      const clamped = Number.isFinite(n)
+        ? Math.max(1, Math.min(route.maxSize, Math.trunc(n)))
+        : 20;
+      clean.set("size", String(clamped));
+    } else if (key === "days") {
+      const n = Number(val);
+      const validDays = n === 30 || n === 90 ? n : 7;
+      clean.set("days", String(validDays));
+    } else {
+      clean.set(key, val);
+    }
+  }
+  const qs = clean.toString();
+  return `${UPSTREAM_BASE}${route.upstreamPath}${qs ? `?${qs}` : ""}`;
+}
+
+export async function fetchUpstreamJson(url: string): Promise<{
+  ok: boolean;
+  status: number;
+  text: string;
+  parsed: UpstreamEnvelope<unknown> | null;
+}> {
+  const res = await fetch(url, {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      "User-Agent": "PUMS-Market-Companion/1.0",
+    },
+  });
+  const text = await res.text();
+  const contentType = res.headers.get("content-type") ?? "";
+  if (!res.ok || !contentType.toLowerCase().includes("application/json")) {
+    return { ok: false, status: res.status, text, parsed: null };
+  }
+  try {
+    const parsed = JSON.parse(text) as UpstreamEnvelope<unknown>;
+    const valid = parsed != null && parsed.code === "SUCCESS";
+    return { ok: valid, status: res.status, text, parsed };
+  } catch {
+    return { ok: false, status: 502, text, parsed: null };
+  }
+}
+
+export interface WaitUntilContext {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
+export async function handleMarketProxy(
+  subPath: string,
+  request: Request,
+  env: PagesEnv,
+  ctx: WaitUntilContext,
+): Promise<Response> {
+  if (request.method !== "GET") {
+    return jsonResponse({ error: "Method not allowed" }, 405);
+  }
+  const route = MARKET_ROUTES[subPath];
+  if (!route) {
+    return jsonResponse({ error: "Unknown market endpoint" }, 404);
+  }
+
+  const reqUrl = new URL(request.url);
+  const upstreamUrl = buildCanonicalUpstreamUrl(route, reqUrl.searchParams);
+  const kvKey = `market:${upstreamUrl}`;
+
+  if (route.useKv && env.MARKET_CACHE) {
+    const cachedText = await env.MARKET_CACHE.get(kvKey, "text");
+    if (cachedText) {
+      return new Response(cachedText, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": `public, max-age=${route.ttlSeconds}`,
+          "X-Proxy-Cache": "KV-HIT",
+        },
+      });
+    }
+  }
+
+  const cache = (caches as unknown as { default?: Cache }).default;
+  const cacheKey = new Request(upstreamUrl, { method: "GET" });
+  if (cache) {
+    const hit = await cache.match(cacheKey);
+    if (hit) return hit;
+  }
+
+  const upstream = await fetchUpstreamJson(upstreamUrl);
+  if (!upstream.ok) {
+    return jsonResponse(
+      {
+        error: "Upstream marketplace request failed",
+        upstreamStatus: upstream.status,
+      },
+      upstream.status === 429 ? 429 : 502,
+    );
+  }
+
+  const response = new Response(upstream.text, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": `public, max-age=${route.ttlSeconds}`,
+      "X-Proxy-Cache": "MISS",
+    },
+  });
+
+  if (route.useKv && env.MARKET_CACHE) {
+    ctx.waitUntil(
+      env.MARKET_CACHE.put(kvKey, upstream.text, {
+        expirationTtl: Math.max(60, route.ttlSeconds),
+      }),
+    );
+  }
+  if (cache) {
+    ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  }
+  return response;
+}
+
+const ITEMS_ASSET_RE = /\/assets\/gameinfo-items-[A-Za-z0-9_-]+\.json/;
+const VIRTUAL_ITEMS_JS_RE = /\/assets\/_virtual_gameinfo-items-url-[A-Za-z0-9_-]+\.js/;
+const ITEMS_FILE_IN_JS_RE = /gameinfo-items-[A-Za-z0-9_-]+\.json/;
+
+async function discoverGameinfoItemsUrl(env: PagesEnv): Promise<string> {
+  if (env.MARKET_CACHE) {
+    const cachedUrl = await env.MARKET_CACHE.get("dict:items:url", "text");
+    if (cachedUrl) return cachedUrl;
+  }
+
+  try {
+    const htmlRes = await fetch(`${UPSTREAM_BASE}/zh-tw/market`, {
+      headers: {
+        Accept: "text/html",
+        "User-Agent": "PUMS-Market-Companion/1.0",
+      },
+    });
+    if (htmlRes.ok) {
+      const html = await htmlRes.text();
+      const directMatch = ITEMS_ASSET_RE.exec(html);
+      if (directMatch) {
+        const discovered = `${UPSTREAM_BASE}${directMatch[0]}`;
+        if (env.MARKET_CACHE) {
+          await env.MARKET_CACHE.put("dict:items:url", discovered, { expirationTtl: 21600 });
+        }
+        return discovered;
+      }
+      const virtualMatch = VIRTUAL_ITEMS_JS_RE.exec(html);
+      if (virtualMatch) {
+        const jsRes = await fetch(`${UPSTREAM_BASE}${virtualMatch[0]}`, {
+          headers: { "User-Agent": "PUMS-Market-Companion/1.0" },
+        });
+        if (jsRes.ok) {
+          const jsText = await jsRes.text();
+          const fileMatch = ITEMS_FILE_IN_JS_RE.exec(jsText);
+          if (fileMatch) {
+            const discovered = `${UPSTREAM_BASE}/assets/${fileMatch[0]}`;
+            if (env.MARKET_CACHE) {
+              await env.MARKET_CACHE.put("dict:items:url", discovered, { expirationTtl: 21600 });
+            }
+            return discovered;
+          }
+        }
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  const fallbackPath = env.GAMEINFO_ITEMS_PATH || "/assets/gameinfo-items-DFB6Qaax.json";
+  return fallbackPath.startsWith("http") ? fallbackPath : `${UPSTREAM_BASE}${fallbackPath}`;
+}
+
+export async function handleDictProxy(
+  name: string,
+  request: Request,
+  env: PagesEnv,
+  ctx: WaitUntilContext,
+): Promise<Response> {
+  if (request.method !== "GET") {
+    return jsonResponse({ error: "Method not allowed" }, 405);
+  }
+
+  const kvKey = `dict:payload:${name}`;
+  if (env.MARKET_CACHE) {
+    const cached = await env.MARKET_CACHE.get(kvKey, "text");
+    if (cached) {
+      return new Response(cached, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "public, max-age=3600, s-maxage=86400",
+          "X-Proxy-Cache": "KV-HIT",
+        },
+      });
+    }
+  }
+
+  const cache = (caches as unknown as { default?: Cache }).default;
+  const cacheKey = new Request(new URL(`/api/dict/${name}`, request.url).toString(), {
+    method: "GET",
+  });
+  if (cache) {
+    const hit = await cache.match(cacheKey);
+    if (hit) return hit;
+  }
+
+  let targetUrl: string;
+  if (name === "name-locale") {
+    targetUrl = `${UPSTREAM_BASE}/gameinfo/name-locale.json`;
+  } else if (name === "items") {
+    targetUrl = await discoverGameinfoItemsUrl(env);
+  } else {
+    return jsonResponse({ error: "Unknown dictionary" }, 404);
+  }
+
+  const res = await fetch(targetUrl, {
+    headers: {
+      Accept: "application/json",
+      "User-Agent": "PUMS-Market-Companion/1.0",
+    },
+  });
+  if (!res.ok) {
+    return jsonResponse({ error: "Failed to fetch upstream dictionary" }, 502);
+  }
+  const text = await res.text();
+  // Validate JSON before caching
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    if (name === "items" && !Array.isArray(parsed.items)) {
+      return jsonResponse({ error: "Invalid items dictionary payload" }, 502);
+    }
+  } catch {
+    return jsonResponse({ error: "Malformed dictionary JSON" }, 502);
+  }
+
+  const response = new Response(text, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "public, max-age=3600, s-maxage=86400",
+      "X-Proxy-Cache": "MISS",
+    },
+  });
+
+  if (env.MARKET_CACHE) {
+    ctx.waitUntil(env.MARKET_CACHE.put(kvKey, text, { expirationTtl: 86400 }));
+  }
+  if (cache) {
+    ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  }
+
+  return response;
+}

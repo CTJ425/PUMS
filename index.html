@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("color-scheme");
+          var scheme = saved === "light" || saved === "dark" ? saved : "light dark";
+          var meta = document.querySelector('meta[name="color-scheme"]');
+          if (meta) meta.content = scheme;
+        } catch (e) {}
+      })();
+    </script>
+    <title>楓之谷交易所行情看板 | Rebirth Maple Market</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

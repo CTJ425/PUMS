@@ -1,0 +1,8 @@
+# Copy to .dev.vars for local wrangler pages dev (never commit .dev.vars)
+SUPABASE_URL="https://aimgibjqcsplqqcuzafs.supabase.co"
+# Get Service Role / Secret key from Supabase Dashboard -> Settings -> API
+SUPABASE_SERVICE_ROLE_KEY=""
+# Shared passcode for creating/updating/deleting watchlist entries via UI
+WATCHLIST_WRITE_KEY=""
+# Optional fallback path if upstream HTML asset discovery ever fails
+# GAMEINFO_ITEMS_PATH="/assets/gameinfo-items-DFB6Qaax.json"
