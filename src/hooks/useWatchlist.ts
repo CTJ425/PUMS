@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { WatchlistItem } from "../../shared/types.ts";
 import {
   addWatchlistItem,
@@ -14,20 +14,27 @@ export function useWatchlist() {
   const [configured, setConfigured] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [writeKeyModalOpen, setWriteKeyModalOpen] = useState(false);
   const [hasWriteKey, setHasWriteKey] = useState(() => Boolean(getStoredWatchlistKey()));
+  const reloadSeqRef = useRef(0);
 
   const reload = useCallback(async () => {
+    const seq = ++reloadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const res = await fetchWatchlist();
+      if (seq !== reloadSeqRef.current) return;
       setConfigured(res.configured);
       setItems(res.items);
     } catch (err) {
+      if (seq !== reloadSeqRef.current) return;
       setError(err instanceof Error ? err.message : "無法載入追蹤清單");
     } finally {
-      setLoading(false);
+      if (seq === reloadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -40,6 +47,9 @@ export function useWatchlist() {
     if (status === 401 || status === 403) {
       setStoredWatchlistKey("");
       setHasWriteKey(false);
+      setAuthError(
+        status === 403 ? "密鑰驗證失敗，請確認密碼是否正確。" : "請先設定管理密鑰後再操作。",
+      );
       setWriteKeyModalOpen(true);
       return true;
     }
@@ -49,15 +59,23 @@ export function useWatchlist() {
   const saveWriteKey = useCallback((key: string) => {
     setStoredWatchlistKey(key);
     setHasWriteKey(Boolean(key.trim()));
+    setAuthError(null);
     setWriteKeyModalOpen(false);
+  }, []);
+
+  const setWriteKeyDialogOpen = useCallback((open: boolean) => {
+    if (!open) setAuthError(null);
+    setWriteKeyModalOpen(open);
   }, []);
 
   const addItem = useCallback(
     async (payload: Parameters<typeof addWatchlistItem>[0]): Promise<boolean> => {
       if (!getStoredWatchlistKey()) {
+        setAuthError(null);
         setWriteKeyModalOpen(true);
         return false;
       }
+      setError(null);
       try {
         await addWatchlistItem(payload);
         await reload();
@@ -75,9 +93,11 @@ export function useWatchlist() {
   const setTargetPrice = useCallback(
     async (id: string, targetPrice: number | null): Promise<boolean> => {
       if (!getStoredWatchlistKey()) {
+        setAuthError(null);
         setWriteKeyModalOpen(true);
         return false;
       }
+      setError(null);
       try {
         await updateWatchlistItem(id, { target_price: targetPrice });
         await reload();
@@ -95,9 +115,11 @@ export function useWatchlist() {
   const removeItem = useCallback(
     async (id: string): Promise<boolean> => {
       if (!getStoredWatchlistKey()) {
+        setAuthError(null);
         setWriteKeyModalOpen(true);
         return false;
       }
+      setError(null);
       try {
         await deleteWatchlistItem(id);
         setItems((prev) => prev.filter((item) => item.id !== id));
@@ -117,9 +139,10 @@ export function useWatchlist() {
     configured,
     loading,
     error,
+    authError,
     hasWriteKey,
     writeKeyModalOpen,
-    setWriteKeyModalOpen,
+    setWriteKeyModalOpen: setWriteKeyDialogOpen,
     saveWriteKey,
     reload,
     addItem,

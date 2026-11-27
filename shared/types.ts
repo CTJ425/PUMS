@@ -156,6 +156,7 @@ export interface PriceSnapshotSummary {
 export interface BenchmarkEntry {
   avgPrice30d: number | null;
   sampleDays: number;
+  rateLimited?: boolean;
 }
 
 export interface BenchmarksResponse {

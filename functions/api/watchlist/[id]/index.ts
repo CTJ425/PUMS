@@ -7,6 +7,7 @@ import {
 } from "../../_lib/supabase.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_TARGET_PRICE = 9_000_000_000_000;
 
 export const onRequestPatch: PagesFunction<PagesEnv> = async ({
   params,
@@ -37,12 +38,14 @@ export const onRequestPatch: PagesFunction<PagesEnv> = async ({
   if ("target_price" in body) {
     if (
       body.target_price !== null &&
-      (!Number.isFinite(body.target_price) || Number(body.target_price) < 0)
+      (typeof body.target_price !== "number" ||
+        !Number.isSafeInteger(body.target_price) ||
+        body.target_price < 0 ||
+        body.target_price > MAX_TARGET_PRICE)
     ) {
-      return jsonResponse({ error: "target_price must be null or >= 0" }, 400);
+      return jsonResponse({ error: "target_price must be null or a safe integer >= 0" }, 400);
     }
-    patch.target_price =
-      body.target_price === null ? null : Math.trunc(Number(body.target_price));
+    patch.target_price = body.target_price;
   }
   if (typeof body.is_active === "boolean") {
     patch.is_active = body.is_active;
@@ -61,7 +64,7 @@ export const onRequestPatch: PagesFunction<PagesEnv> = async ({
     },
   );
   if (!res.ok) {
-    return jsonResponse({ error: res.errorText ?? "Update failed" }, 502);
+    return jsonResponse({ error: "Update failed" }, 502);
   }
   if (!res.data || res.data.length === 0) {
     return jsonResponse({ error: "Watchlist item not found" }, 404);
@@ -93,7 +96,7 @@ export const onRequestDelete: PagesFunction<PagesEnv> = async ({
     { method: "DELETE" },
   );
   if (!res.ok) {
-    return jsonResponse({ error: res.errorText ?? "Delete failed" }, 502);
+    return jsonResponse({ error: "Delete failed" }, 502);
   }
   return jsonResponse({ deleted: true, id }, 200);
 };

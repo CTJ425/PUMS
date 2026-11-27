@@ -62,13 +62,22 @@ export async function supabaseFetch<T>(
     headers.set("Content-Type", "application/json");
   }
 
-  const res = await fetch(`${baseUrl}/rest/v1/${pathAndQuery}`, {
-    ...init,
-    headers,
-  });
-  const text = await res.text();
+  let res: Response;
+  let text = "";
+  try {
+    res = await fetch(`${baseUrl}/rest/v1/${pathAndQuery}`, {
+      ...init,
+      headers,
+    });
+    text = await res.text();
+  } catch (err) {
+    console.error("[supabase] fetch error:", err);
+    return { ok: false, status: 502, data: null, errorText: "Database connection failed." };
+  }
+
   if (!res.ok) {
-    return { ok: false, status: res.status, data: null, errorText: text };
+    console.error(`[supabase] REST ${res.status} on ${pathAndQuery.split("?")[0]}: ${text.slice(0, 300)}`);
+    return { ok: false, status: res.status, data: null, errorText: "Database request failed." };
   }
   if (!text) {
     return { ok: true, status: res.status, data: null };
@@ -76,6 +85,6 @@ export async function supabaseFetch<T>(
   try {
     return { ok: true, status: res.status, data: JSON.parse(text) as T };
   } catch {
-    return { ok: false, status: 502, data: null, errorText: "Invalid Supabase JSON response" };
+    return { ok: false, status: 502, data: null, errorText: "Invalid database response." };
   }
 }

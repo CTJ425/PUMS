@@ -20,7 +20,7 @@ export interface CronEnv {
 const UPSTREAM_BASE = "https://rebirth-maple.com/api/marketplace";
 const MAX_ITEMS_PER_RUN = 20;
 const REQUEST_SPACING_MS = 400;
-const RETENTION_DAYS = 14;
+const RETENTION_DAYS = 30;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -29,7 +29,12 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<{
   status: number;
   data: T | null;
 }> {
-  const res = await fetch(url, init);
+  let res: Response;
+  try {
+    res = await fetch(url, init);
+  } catch {
+    return { ok: false, status: 502, data: null };
+  }
   if (!res.ok) return { ok: false, status: res.status, data: null };
   try {
     return { ok: true, status: res.status, data: (await res.json()) as T };
@@ -129,12 +134,18 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
       { headers: { Accept: "application/json", "User-Agent": "PUMS-Cron/1.0" } },
     );
 
-    // Circuit breaker on WAF block or rate limit
-    if (listRes.status === 403 || listRes.status === 429) {
+    // Circuit breaker on WAF block, rate limit, or maintenance overload
+    if (listRes.status === 403 || listRes.status === 429 || listRes.status === 503) {
       console.warn(`[cron] Stopping early on upstream status ${listRes.status}`);
       break;
     }
-    if (!listRes.ok || listRes.data?.code !== "SUCCESS") continue;
+    if (!listRes.ok || listRes.data?.code !== "SUCCESS") {
+      // Advance permanent 4xx items in the sync queue so invalid entries don't starve later items
+      if (listRes.status >= 400 && listRes.status < 500) {
+        syncedIds.push(item.id);
+      }
+      continue;
+    }
 
     const rawListings = listRes.data.data.items ?? [];
     const filtered = rawListings

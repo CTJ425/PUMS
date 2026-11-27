@@ -8,14 +8,14 @@ interface AvgSpreadBadgeProps {
 
 /**
  * Displays how the current minimum listing price compares against the 30-day historical
- * daily-median average right inside list rows.
+ * weighted daily average right inside list rows.
  */
 export function AvgSpreadBadge({ currentPrice, benchmark }: AvgSpreadBadgeProps) {
   if (!benchmark) {
     return (
       <div
         aria-hidden="true"
-        className="h-7 w-20 animate-pulse rounded-md"
+        className="h-7 w-20 shrink-0 animate-pulse rounded-md"
         style={{ backgroundColor: "var(--bg-subtle)" }}
       />
     );
@@ -24,15 +24,25 @@ export function AvgSpreadBadge({ currentPrice, benchmark }: AvgSpreadBadgeProps)
   if (benchmark.avgPrice30d == null) {
     return (
       <div
-        className="tabular-nums rounded-md border px-2 py-1 text-center text-[10px] font-medium"
+        className="tabular-nums shrink-0 rounded-md border px-2 py-1 text-center text-[10px] font-medium"
         style={{
           borderColor: "var(--border)",
           backgroundColor: "var(--bg-canvas)",
           color: "var(--text-secondary)",
         }}
+        title={benchmark.rateLimited ? "上游查詢暫時限流，請稍後重試" : "近 30 天暫無歷史均價資料"}
       >
-        <div>無歷史</div>
-        <div>均價</div>
+        {benchmark.rateLimited ? (
+          <>
+            <div>暫時</div>
+            <div>略過</div>
+          </>
+        ) : (
+          <>
+            <div>無歷史</div>
+            <div>均價</div>
+          </>
+        )}
       </div>
     );
   }
@@ -45,7 +55,7 @@ export function AvgSpreadBadge({ currentPrice, benchmark }: AvgSpreadBadgeProps)
 
   return (
     <div
-      className="tabular-nums rounded-md px-2 py-1 text-center leading-tight"
+      className="tabular-nums shrink-0 rounded-md px-2 py-1 text-center leading-tight"
       style={{
         backgroundColor: isDown
           ? "var(--positive-soft)"

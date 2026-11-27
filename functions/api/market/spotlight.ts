@@ -15,6 +15,7 @@ import {
   type SpotlightVariant,
 } from "../../../shared/spotlight.ts";
 import type { GroupedItem, PagedResponse } from "../../../shared/types.ts";
+import { runWithConcurrency } from "../_lib/concurrency.ts";
 import {
   UPSTREAM_BASE,
   fetchUpstreamJson,
@@ -26,7 +27,8 @@ import {
 const CACHE_TTL_SECONDS = 180;
 const GROUPED_PAGE_SIZE = 50;
 const OPTIONS_PAGE_SIZE = 100;
-const OPTIONS_CONCURRENCY = 2;
+const OPTIONS_CONCURRENCY = 1;
+const OPTIONS_GAP_MS = 200;
 
 interface GroupedQuerySpec {
   itemCategory: string;
@@ -72,25 +74,6 @@ function buildGroupedQueries(
   return queries;
 }
 
-async function runWithConcurrency<T>(
-  tasks: Array<() => Promise<T>>,
-  concurrency: number,
-): Promise<T[]> {
-  const results: T[] = new Array(tasks.length);
-  let cursor = 0;
-
-  async function worker() {
-    while (cursor < tasks.length) {
-      const current = cursor++;
-      results[current] = await tasks[current]();
-    }
-  }
-
-  const workers = Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker());
-  await Promise.all(workers);
-  return results;
-}
-
 export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, waitUntil }) => {
   const ctx: WaitUntilContext = { waitUntil };
   const reqUrl = new URL(request.url);
@@ -113,7 +96,9 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
   const slot: SpotlightSlot = rawSlot;
   const statOp: SpotlightStatOp = rawStatOp;
   const statPct = clampStatPct(rawStatPct ?? ARMOUR_MAIN_STAT_PCT_MIN);
-  const kvKey = `spotlight:v2:${job}:${slot}:${statOp}:${statPct}`;
+  const cacheScope =
+    slot === "weapon" ? `${job}:weapon` : `${job}:${slot}:${statOp}:${statPct}`;
+  const kvKey = `spotlight:v2:${cacheScope}`;
 
   if (env.MARKET_CACHE) {
     const cachedText = await env.MARKET_CACHE.get(kvKey, "text");
@@ -130,13 +115,11 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
   }
 
   const cache = (caches as unknown as { default?: Cache }).default;
-  const cacheKey = new Request(
-    new URL(
-      `/api/market/spotlight?job=${job}&slot=${slot}&statOp=${statOp}&statPct=${statPct}`,
-      request.url,
-    ).toString(),
-    { method: "GET" },
-  );
+  const cachePath =
+    slot === "weapon"
+      ? `/api/market/spotlight?job=${job}&slot=weapon`
+      : `/api/market/spotlight?job=${job}&slot=${slot}&statOp=${statOp}&statPct=${statPct}`;
+  const cacheKey = new Request(new URL(cachePath, request.url).toString(), { method: "GET" });
   if (cache) {
     const hit = await cache.match(cacheKey);
     if (hit) return hit;
@@ -156,11 +139,14 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
     const upstreamUrl = `${UPSTREAM_BASE}/api/marketplace/items/grouped?${qs.toString()}`;
     const res = await fetchUpstreamJson(upstreamUrl);
 
-    if (res.status === 403 || res.status === 429) {
+    if (res.status === 403 || res.status === 429 || res.status === 503) {
       rateLimitedStatus = res.status;
       break;
     }
-    if (!res.ok || !res.parsed) continue;
+    if (!res.ok || !res.parsed) {
+      rateLimitedStatus = res.status || 502;
+      continue;
+    }
 
     const payload = res.parsed.data as PagedResponse<GroupedItem>;
     for (const item of payload.items ?? []) {
@@ -181,7 +167,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
   if (rateLimitedStatus != null && candidateMap.size === 0) {
     return jsonResponse(
       {
-        error: "Upstream marketplace rate limited spotlight query",
+        error: "官方交易所查詢較頻繁，請稍候幾秒後點擊「重新掃描」。",
         upstreamStatus: rateLimitedStatus,
       },
       rateLimitedStatus === 429 ? 429 : 502,
@@ -216,15 +202,15 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
           }
           const url = `${UPSTREAM_BASE}/api/marketplace/items/grouped/options?${qs.toString()}`;
           const res = await fetchUpstreamJson(url);
-          if (res.status === 403 || res.status === 429) {
+          if (res.status === 403 || res.status === 429 || res.status === 503 || !res.ok || !res.parsed) {
             aborted = true;
             return [] as GroupedItem[];
           }
-          if (!res.ok || !res.parsed) return [] as GroupedItem[];
           const page = res.parsed.data as PagedResponse<GroupedItem>;
           return page.items ?? [];
         }),
         OPTIONS_CONCURRENCY,
+        OPTIONS_GAP_MS,
       );
 
   const variantMap = new Map<string, SpotlightVariant>();
@@ -294,7 +280,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
     status: 200,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": `public, max-age=${CACHE_TTL_SECONDS}`,
+      "Cache-Control": aborted ? "no-store" : `public, max-age=${CACHE_TTL_SECONDS}`,
       "X-Proxy-Cache": "MISS",
     },
   });
@@ -302,11 +288,13 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
   if (!aborted) {
     if (env.MARKET_CACHE) {
       ctx.waitUntil(
-        env.MARKET_CACHE.put(kvKey, jsonText, { expirationTtl: CACHE_TTL_SECONDS }),
+        env.MARKET_CACHE.put(kvKey, jsonText, { expirationTtl: CACHE_TTL_SECONDS }).catch(
+          () => {},
+        ),
       );
     }
     if (cache) {
-      ctx.waitUntil(cache.put(cacheKey, response.clone()));
+      ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));
     }
   }
 

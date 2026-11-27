@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BookmarkCheck, BookmarkPlus, X } from "lucide-react";
 import { getCategoryLabelZhTw } from "../../shared/categories.ts";
 import { matchesTargetExtra, normalizeExtra } from "../../shared/extraKeys.ts";
 import { canonicalizeItemKey } from "../../shared/itemKey.ts";
+import { computePeriodAvgMedian, toEpochMs } from "../../shared/marketMath.ts";
 import type { SelectedOptionFilter } from "../../shared/optionCodes.ts";
 import type {
   ExtraRecord,
@@ -56,22 +57,6 @@ interface ItemInspectorProps {
   }) => Promise<boolean>;
 }
 
-const KST_OFFSET_MS = 9 * 3600 * 1000;
-
-function toEpochMs(isoOrEpoch: string | number | null | undefined): number {
-  if (!isoOrEpoch) return 0;
-  const isNumeric =
-    typeof isoOrEpoch === "number" ||
-    (typeof isoOrEpoch === "string" && /^\d+$/.test(isoOrEpoch));
-  let ts = isNumeric ? Number(isoOrEpoch) : Date.parse(String(isoOrEpoch));
-  if (!Number.isFinite(ts)) return 0;
-  const now = Date.now();
-  if (isNumeric && ts - now > 60_000 && ts - now <= 10 * 3600 * 1000) {
-    ts -= KST_OFFSET_MS;
-  }
-  return ts;
-}
-
 export function ItemInspector({
   target,
   optionFilters,
@@ -80,11 +65,37 @@ export function ItemInspector({
   onClose,
   onAddWatchlist,
 }: ItemInspectorProps) {
+  const targetKey = useMemo(() => {
+    if (!target) return "";
+    return canonicalizeItemKey(
+      target.itemMainType,
+      target.itemSubType,
+      target.itemCode,
+      normalizeExtra(target.initialExtra ?? null),
+    );
+  }, [target]);
+
   const [variants, setVariants] = useState<GroupedItem[]>([]);
-  const [selectedExtra, setSelectedExtra] = useState<ExtraRecord | null>(null);
+  const [selectedExtraState, setSelectedExtraState] = useState<{
+    key: string;
+    extra: ExtraRecord | null;
+  }>({ key: "", extra: null });
+  const selectedExtra =
+    selectedExtraState.key === targetKey
+      ? selectedExtraState.extra
+      : (target?.initialExtra ?? null);
+  const setSelectedExtra = useCallback(
+    (extra: ExtraRecord | null) => {
+      setSelectedExtraState({ key: targetKey, extra });
+    },
+    [targetKey],
+  );
+
   const [sellerSortMode, setSellerSortMode] = useState<"PRICE_ASC" | "LATEST">("PRICE_ASC");
   const [listings, setListings] = useState<SellerListing[]>([]);
   const [listingsLoading, setListingsLoading] = useState(false);
+  const [loadingMoreListings, setLoadingMoreListings] = useState(false);
+  const [listingsError, setListingsError] = useState<string | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [hasNext, setHasNext] = useState(false);
 
@@ -94,6 +105,18 @@ export function ItemInspector({
   const [snapshots, setSnapshots] = useState<PriceSnapshotSummary[]>([]);
   const [targetInput, setTargetInput] = useState("");
   const [savingWatch, setSavingWatch] = useState(false);
+  const [isModalDrawer, setIsModalDrawer] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 1199px)").matches : false,
+  );
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const mql = window.matchMedia("(max-width: 1199px)");
+    const onChange = (e: MediaQueryListEvent) => setIsModalDrawer(e.matches);
+    setIsModalDrawer(mql.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
 
   useEffect(() => {
     if (!target) return;
@@ -110,11 +133,14 @@ export function ItemInspector({
       setListings([]);
       setTimeseries(null);
       setSnapshots([]);
+      setTargetInput("");
+      setListingsError(null);
       return;
     }
     const controller = new AbortController();
-    setSelectedExtra(target.initialExtra ?? null);
     setSellerSortMode("PRICE_ASC");
+    setTargetInput("");
+    setListingsError(null);
     setVariants([]);
     setListings([]);
     setTimeseries(null);
@@ -135,7 +161,7 @@ export function ItemInspector({
         const sorted = res.items.toSorted((a, b) => a.minPrice - b.minPrice);
         setVariants(sorted);
         if (!target.initialExtra && sorted.length === 1 && sorted[0].itemOption) {
-          setSelectedExtra(sorted[0].itemOption);
+          setSelectedExtraState({ key: targetKey, extra: sorted[0].itemOption });
         }
       })
       .catch(() => {
@@ -143,14 +169,17 @@ export function ItemInspector({
       });
 
     return () => controller.abort();
-  }, [target, optionFilters]);
+  }, [target, targetKey, optionFilters]);
 
   const normalizedExtra = useMemo(() => normalizeExtra(selectedExtra), [selectedExtra]);
 
   useEffect(() => {
     if (!target) return;
+    loadMoreAbortRef.current?.abort();
+    setLoadingMoreListings(false);
     const controller = new AbortController();
     setListingsLoading(true);
+    setListingsError(null);
     void fetchSellerListings(
       {
         itemCode: target.itemCode,
@@ -173,14 +202,19 @@ export function ItemInspector({
         setHasNext(res.hasNext);
         setNextCursor(res.nextCursor);
       })
-      .catch(() => {
-        if (!controller.signal.aborted) setListings([]);
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setListings([]);
+        setListingsError(err instanceof Error ? err.message : "載入賣家明細失敗");
       })
       .finally(() => {
         if (!controller.signal.aborted) setListingsLoading(false);
       });
 
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      loadMoreAbortRef.current?.abort();
+    };
   }, [target, selectedExtra, normalizedExtra]);
 
   useEffect(() => {
@@ -230,15 +264,27 @@ export function ItemInspector({
       setSnapshots([]);
       return;
     }
+    let cancelled = false;
     const historyDays = days === 90 ? 30 : days;
     void fetchWatchlistHistory(matchedWatchItem.id, historyDays)
-      .then((res) => setSnapshots(res.snapshots))
-      .catch(() => setSnapshots([]));
+      .then((res) => {
+        if (!cancelled) setSnapshots(res.snapshots);
+      })
+      .catch(() => {
+        if (!cancelled) setSnapshots([]);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [matchedWatchItem, days]);
 
   const sortedListings = useMemo(() => {
     if (sellerSortMode === "LATEST") {
-      return listings.toSorted((a, b) => toEpochMs(b.createdAt) - toEpochMs(a.createdAt));
+      return listings.toSorted((a, b) => {
+        const va = toEpochMs(a.createdAt);
+        const vb = toEpochMs(b.createdAt);
+        return (Number.isFinite(vb) ? vb : 0) - (Number.isFinite(va) ? va : 0);
+      });
     }
     return listings.toSorted((a, b) => a.price - b.price);
   }, [listings, sellerSortMode]);
@@ -256,17 +302,10 @@ export function ItemInspector({
     (!selectedExtra && target.initialMinPrice != null ? target.initialMinPrice : null);
   const lowestPrice = effectiveLowestPrice;
 
-  // Strict period average of daily medians for the currently inspected roll/item
+  // Strict period weighted average shared 1:1 with /api/market/benchmarks (Option A parity)
   const points = timeseries?.points ?? [];
-  const validDailyMedians = points
-    .map((p) => p.medianPrice)
-    .filter((v) => Number.isFinite(v) && v > 0);
-  const periodAvgMedian =
-    validDailyMedians.length > 0
-      ? Math.round(
-          validDailyMedians.reduce((sum, v) => sum + v, 0) / validDailyMedians.length,
-        )
-      : null;
+  const periodStats = computePeriodAvgMedian(points);
+  const periodAvgMedian = periodStats.avgPrice;
 
   const spread = formatSpreadPercent(lowestPrice, periodAvgMedian);
   const periodMin = points.length > 0 ? Math.min(...points.map((p) => p.minPrice)) : null;
@@ -277,24 +316,43 @@ export function ItemInspector({
     (variants.length === 1 && Object.keys(normalizeExtra(variants[0].itemOption)).length > 0);
 
   const loadMoreListings = async () => {
-    if (!nextCursor || !hasNext) return;
-    const res = await fetchSellerListings({
-      itemCode: target.itemCode,
-      itemMainType: target.itemMainType,
-      itemSubType: target.itemSubType,
-      status: "LISTED",
-      sort: "PRICE_ASC",
-      cursor: nextCursor,
-      size: 40,
-      extra: selectedExtra,
-    });
-    const filtered =
-      Object.keys(normalizedExtra).length > 0
-        ? res.items.filter((l) => matchesTargetExtra(l.extra, normalizedExtra))
-        : res.items;
-    setListings((prev) => [...prev, ...filtered]);
-    setHasNext(res.hasNext);
-    setNextCursor(res.nextCursor);
+    if (!nextCursor || !hasNext || loadingMoreListings) return;
+    loadMoreAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreAbortRef.current = controller;
+    setLoadingMoreListings(true);
+    setListingsError(null);
+    try {
+      const res = await fetchSellerListings(
+        {
+          itemCode: target.itemCode,
+          itemMainType: target.itemMainType,
+          itemSubType: target.itemSubType,
+          status: "LISTED",
+          sort: "PRICE_ASC",
+          cursor: nextCursor,
+          size: 40,
+          extra: selectedExtra,
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      const filtered =
+        Object.keys(normalizedExtra).length > 0
+          ? res.items.filter((l) => matchesTargetExtra(l.extra, normalizedExtra))
+          : res.items;
+      setListings((prev) => [...prev, ...filtered]);
+      setHasNext(res.hasNext);
+      setNextCursor(res.nextCursor);
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setListingsError(err instanceof Error ? err.message : "載入更多賣家失敗");
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setLoadingMoreListings(false);
+      }
+    }
   };
 
   const handleTrackSubmit = async (e: React.FormEvent) => {
@@ -333,6 +391,8 @@ export function ItemInspector({
       />
       <aside
         data-testid="item-inspector"
+        role={isModalDrawer ? "dialog" : undefined}
+        aria-modal={isModalDrawer ? "true" : undefined}
         aria-label={`${zhTwName} 商品明細與行情`}
         className="inspector-panel"
       >
@@ -407,7 +467,7 @@ export function ItemInspector({
               className="inline-flex shrink-0 items-center gap-1 px-3 py-1.5 text-xs font-semibold transition-opacity disabled:opacity-60"
               style={{
                 backgroundColor: matchedWatchItem ? "var(--positive)" : "var(--accent-cta)",
-                color: "#FFFFFF",
+                color: "var(--accent-ink)",
               }}
             >
               {matchedWatchItem ? (
@@ -665,6 +725,19 @@ export function ItemInspector({
             </div>
 
             <div className="space-y-2">
+              {listingsError && (
+                <div
+                  role="alert"
+                  className="rounded-lg border px-2.5 py-1.5 text-xs font-medium"
+                  style={{
+                    borderColor: "var(--negative)",
+                    backgroundColor: "var(--negative-soft)",
+                    color: "var(--negative)",
+                  }}
+                >
+                  {listingsError}
+                </div>
+              )}
               {listingsLoading ? (
                 <div
                   className="h-24 animate-pulse rounded-lg"
@@ -706,7 +779,7 @@ export function ItemInspector({
                               className="rounded px-1.5 py-0.5 text-[10px] font-bold"
                               style={{
                                 backgroundColor: "var(--accent-cta)",
-                                color: "#FFFFFF",
+                                color: "var(--accent-ink)",
                               }}
                             >
                               最低價
@@ -739,14 +812,15 @@ export function ItemInspector({
             {hasNext && (
               <button
                 type="button"
+                disabled={loadingMoreListings}
                 onClick={() => void loadMoreListings()}
-                className="w-full rounded-lg border py-1.5 text-xs font-medium transition-colors hover:bg-[var(--bg-subtle)]"
+                className="w-full rounded-lg border py-1.5 text-xs font-medium transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-60"
                 style={{
                   borderColor: "var(--border)",
                   color: "var(--text-secondary)",
                 }}
               >
-                載入更多在售賣家
+                {loadingMoreListings ? "載入中…" : "載入更多在售賣家"}
               </button>
             )}
           </section>

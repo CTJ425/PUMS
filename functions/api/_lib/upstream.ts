@@ -104,6 +104,8 @@ export function jsonResponse(body: unknown, status = 200, cacheSeconds = 0): Res
   return new Response(JSON.stringify(body), { status, headers });
 }
 
+const MAX_PROXY_PARAM_LENGTH = 256;
+
 function buildCanonicalUpstreamUrl(
   route: RouteRule,
   incomingSearch: URLSearchParams,
@@ -111,7 +113,8 @@ function buildCanonicalUpstreamUrl(
   const clean = new URLSearchParams();
   const entries = [...incomingSearch.entries()].sort(([a], [b]) => a.localeCompare(b));
   for (const [key, rawVal] of entries) {
-    const val = rawVal.trim();
+    if (key.length > 32) continue;
+    const val = rawVal.trim().slice(0, MAX_PROXY_PARAM_LENGTH);
     if (!val) continue;
     const isExtra =
       (route.upstreamPath.endsWith("/itemOption") ||
@@ -143,15 +146,9 @@ export async function fetchUpstreamJson(url: string): Promise<{
   text: string;
   parsed: UpstreamEnvelope<unknown> | null;
 }> {
-  let res = await fetch(url, {
-    method: "GET",
-    headers: {
-      Accept: "application/json",
-      "User-Agent": "PUMS-Market-Companion/1.0",
-    },
-  });
-  if (res.status === 429 || res.status === 503) {
-    await new Promise((r) => setTimeout(r, 650));
+  let res: Response;
+  let text = "";
+  try {
     res = await fetch(url, {
       method: "GET",
       headers: {
@@ -159,8 +156,10 @@ export async function fetchUpstreamJson(url: string): Promise<{
         "User-Agent": "PUMS-Market-Companion/1.0",
       },
     });
+    text = await res.text();
+  } catch {
+    return { ok: false, status: 502, text: "", parsed: null };
   }
-  const text = await res.text();
   const contentType = res.headers.get("content-type") ?? "";
   if (!res.ok || !contentType.toLowerCase().includes("application/json")) {
     return { ok: false, status: res.status, text, parsed: null };
@@ -241,11 +240,11 @@ export async function handleMarketProxy(
     ctx.waitUntil(
       env.MARKET_CACHE.put(kvKey, upstream.text, {
         expirationTtl: Math.max(60, route.ttlSeconds),
-      }),
+      }).catch(() => {}),
     );
   }
   if (cache) {
-    ctx.waitUntil(cache.put(cacheKey, response.clone()));
+    ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));
   }
   return response;
 }
@@ -344,7 +343,8 @@ export async function handleImageProxy(
     },
   });
   const contentType = res.headers.get("content-type") ?? "";
-  if (!res.ok || !contentType.toLowerCase().startsWith("image/")) {
+  const lowerCt = contentType.toLowerCase();
+  if (!res.ok || !lowerCt.startsWith("image/") || lowerCt.includes("svg")) {
     return jsonResponse({ error: "Image not found" }, 404);
   }
 
@@ -352,13 +352,14 @@ export async function handleImageProxy(
     status: 200,
     headers: {
       "Content-Type": contentType,
+      "X-Content-Type-Options": "nosniff",
       "Cache-Control": "public, max-age=604800, immutable",
       "X-Proxy-Cache": "MISS",
     },
   });
 
   if (cache) {
-    ctx.waitUntil(cache.put(cacheKey, response.clone()));
+    ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));
   }
   return response;
 }
@@ -416,6 +417,9 @@ export async function handleDictProxy(
     },
   });
   if (!res.ok) {
+    if (name === "items" && env.MARKET_CACHE && (res.status === 404 || res.status >= 500)) {
+      ctx.waitUntil(env.MARKET_CACHE.delete("dict:items:url").catch(() => {}));
+    }
     return jsonResponse({ error: "Failed to fetch upstream dictionary" }, 502);
   }
   const text = await res.text();
@@ -439,10 +443,10 @@ export async function handleDictProxy(
   });
 
   if (env.MARKET_CACHE) {
-    ctx.waitUntil(env.MARKET_CACHE.put(kvKey, text, { expirationTtl: 86400 }));
+    ctx.waitUntil(env.MARKET_CACHE.put(kvKey, text, { expirationTtl: 86400 }).catch(() => {}));
   }
   if (cache) {
-    ctx.waitUntil(cache.put(cacheKey, response.clone()));
+    ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));
   }
 
   return response;

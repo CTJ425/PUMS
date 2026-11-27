@@ -30,7 +30,7 @@ import {
   type SpotlightVariant,
 } from "../../shared/spotlight.ts";
 import { fetchJobSpotlight } from "../lib/api.ts";
-import { useBenchmarks } from "../hooks/useBenchmarks.ts";
+import { benchmarkKeyOf, useBenchmarks } from "../hooks/useBenchmarks.ts";
 import type { BilingualDictionary } from "../lib/dictionary.ts";
 import { formatMesoCompact, formatMesoExact, formatRelativeTime } from "../lib/format.ts";
 import { AvgSpreadBadge } from "./AvgSpreadBadge.tsx";
@@ -46,7 +46,7 @@ interface JobSpotlightPanelProps {
   slot: SpotlightSlot;
   statOp: SpotlightStatOp;
   statPct: number;
-  watchlistCodeSet: ReadonlySet<string>;
+  watchlistKeySet: ReadonlySet<string>;
   onJobChange: (job: SpotlightJobId) => void;
   onSlotChange: (slot: SpotlightSlot) => void;
   onStatOpChange: (op: SpotlightStatOp) => void;
@@ -80,7 +80,7 @@ export function JobSpotlightPanel({
   slot,
   statOp,
   statPct,
-  watchlistCodeSet,
+  watchlistKeySet,
   onJobChange,
   onSlotChange,
   onStatOpChange,
@@ -98,6 +98,7 @@ export function JobSpotlightPanel({
   const [sortDir, setSortDir] = useState<SpotlightSortDir>("ascending");
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const requestSeqRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     setPctInput(String(statPct));
@@ -110,18 +111,35 @@ export function JobSpotlightPanel({
       targetOp: SpotlightStatOp,
       targetPct: number,
     ) => {
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
       const seq = ++requestSeqRef.current;
       setLoading(true);
       setError(null);
       try {
-        const res = await fetchJobSpotlight(targetJob, targetSlot, targetOp, targetPct);
-        if (seq !== requestSeqRef.current) return;
+        const res = await fetchJobSpotlight(
+          targetJob,
+          targetSlot,
+          targetOp,
+          targetPct,
+          controller.signal,
+        );
+        if (seq !== requestSeqRef.current || controller.signal.aborted) return;
         setData(res);
       } catch (err) {
-        if (seq !== requestSeqRef.current) return;
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === "AbortError") ||
+          seq !== requestSeqRef.current
+        ) {
+          return;
+        }
         setError(err instanceof Error ? err.message : "無法載入職業重點裝備");
       } finally {
-        if (seq === requestSeqRef.current) setLoading(false);
+        if (seq === requestSeqRef.current && !controller.signal.aborted) {
+          setLoading(false);
+        }
       }
     },
     [],
@@ -129,6 +147,9 @@ export function JobSpotlightPanel({
 
   useEffect(() => {
     void loadSpotlight(job, slot, statOp, statPct);
+    return () => {
+      abortControllerRef.current?.abort();
+    };
   }, [job, slot, statOp, statPct, loadSpotlight]);
 
   useEffect(() => {
@@ -213,6 +234,7 @@ export function JobSpotlightPanel({
         itemCode: v.itemCode,
         itemMainType: v.mainType,
         itemSubType: v.subType,
+        extra: v.extra,
       })),
     [visibleVariants],
   );
@@ -504,6 +526,20 @@ export function JobSpotlightPanel({
         </div>
       )}
 
+      {activeData?.truncated && (
+        <div
+          className="rounded-lg border px-3 py-2 text-xs font-medium"
+          style={{
+            borderColor: "var(--border-strong)",
+            color: "var(--text-secondary)",
+            backgroundColor: "var(--bg-surface)",
+          }}
+          role="status"
+        >
+          提醒：符合條件裝備較多（已優先掃描前 {activeData.candidatesScanned} 款最低價款式），較高價款式可能未全部列入，建議調整主屬%條件縮小範圍。
+        </div>
+      )}
+
       {/* Single-Column Wide Card Stack */}
       {isWaitingForCurrent && visibleVariants.length === 0 ? (
         <div className="space-y-2.5" aria-busy="true">
@@ -518,7 +554,7 @@ export function JobSpotlightPanel({
             />
           ))}
         </div>
-      ) : visibleVariants.length === 0 ? (
+      ) : visibleVariants.length === 0 && !error ? (
         <div
           className="rounded-[10px] border py-12 text-center text-sm"
           style={{
@@ -529,7 +565,7 @@ export function JobSpotlightPanel({
         >
           目前在售商品中暫無符合「{jobCfg.labelZh}・{ruleText}」的裝備。
         </div>
-      ) : (
+      ) : visibleVariants.length === 0 ? null : (
         <div
           className="space-y-2.5 transition-opacity"
           style={{ opacity: loading ? 0.6 : 1 }}
@@ -538,7 +574,13 @@ export function JobSpotlightPanel({
             const zhTw = dict.getZhTwName(variant.nameKo);
             const subtitle = dict.getDisplaySubtitle(variant.nameKo, variant.itemCode);
             const iconUrl = dict.getItemIconUrl(variant.nameKo, variant.itemCode);
-            const isTracked = watchlistCodeSet.has(variant.itemCode);
+            const isTracked = watchlistKeySet.has(variant.variantId);
+            const benchKey = benchmarkKeyOf({
+              itemCode: variant.itemCode,
+              itemMainType: variant.mainType,
+              itemSubType: variant.subType,
+              extra: variant.extra,
+            });
             const meta = parseEquipmentMetadata(variant.extra);
             const craftedDetail = summarizeCraftedGems(meta.makerGemCodes, dict);
 
@@ -720,7 +762,7 @@ export function JobSpotlightPanel({
                 </button>
 
                 {/* Right Price, 30d Avg Diff, Stock & Track CTA */}
-                <div className="flex shrink-0 items-center gap-3">
+                <div className="flex w-full shrink-0 flex-wrap items-center justify-between gap-2 sm:w-auto sm:flex-nowrap sm:justify-end sm:gap-3">
                   <div className="tabular-nums text-right leading-tight">
                     <div
                       className="text-base font-bold"
@@ -740,7 +782,7 @@ export function JobSpotlightPanel({
 
                   <AvgSpreadBadge
                     currentPrice={variant.minPrice}
-                    benchmark={benchmarkMap.get(variant.itemCode)}
+                    benchmark={benchmarkMap.get(benchKey)}
                   />
 
                   <span

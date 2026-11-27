@@ -46,7 +46,7 @@ export function MobileBottomNav({
               onClick={() => onSelectTab(tab.id)}
               className="flex min-h-[52px] flex-col items-center justify-center gap-0.5 px-2 py-1.5 text-[11px] font-semibold transition-colors"
               style={{
-                color: active ? "var(--accent)" : "var(--text-secondary)",
+                color: active ? "var(--accent-text)" : "var(--text-secondary)",
                 backgroundColor: active
                   ? "color-mix(in srgb, var(--accent) 8%, transparent)"
                   : "transparent",
@@ -56,9 +56,9 @@ export function MobileBottomNav({
                 <Icon size={18} aria-hidden="true" />
                 {tab.badge != null && tab.badge > 0 && (
                   <span
-                    className="tabular-nums ml-1 rounded-full px-1.5 py-0.2 text-[10px] font-bold"
+                    className="tabular-nums ml-1 rounded-full px-1.5 py-0.5 text-[10px] leading-none font-bold"
                     style={{
-                      backgroundColor: "var(--accent)",
+                      backgroundColor: "var(--accent-cta)",
                       color: "var(--accent-ink)",
                     }}
                   >

@@ -5,8 +5,9 @@ import { normalizeExtra } from "../../shared/extraKeys.ts";
 import {
   OPTION_DEF_MAP,
   parseOptionQuery,
-  serializeOptionQuery,
+  serializeOptionUrlQuery,
 } from "../../shared/optionCodes.ts";
+import { clearBenchmarkCache } from "../hooks/useBenchmarks.ts";
 import {
   ARMOUR_MAIN_STAT_PCT_MIN,
   clampStatPct,
@@ -31,8 +32,20 @@ import { useMarketSearch } from "../hooks/useMarketSearch.ts";
 import { useWatchlist } from "../hooks/useWatchlist.ts";
 
 export function MarketPage() {
-  const { dict, dictReady } = useDictionary();
-  const market = useMarketSearch(dict);
+  const { dict, dictReady, dictError } = useDictionary();
+  const initialSearch = useMemo(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      return {
+        category: sp.get("cat") || null,
+        query: sp.get("q") || "",
+        options: parseOptionQuery(sp.get("opt")),
+      };
+    } catch {
+      return { category: null, query: "", options: [] };
+    }
+  }, []);
+  const market = useMarketSearch(dict, initialSearch);
   const watchlist = useWatchlist();
 
   const [advOpen, setAdvOpen] = useState(false);
@@ -116,17 +129,6 @@ export function MarketPage() {
   }, [watchlistOpen]);
 
   useEffect(() => {
-    const sp = new URLSearchParams(window.location.search);
-    const q = sp.get("q");
-    const cat = sp.get("cat");
-    const opt = sp.get("opt");
-    if (cat) market.selectCategory(cat);
-    if (q) market.updateQueryText(q);
-    if (opt) market.setOptionFilters(parseOptionQuery(opt));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => {
     const sp = new URLSearchParams();
     if (viewMode === "spotlight") {
       sp.set("view", "spotlight");
@@ -139,7 +141,7 @@ export function MarketPage() {
     } else {
       if (market.queryText.trim()) sp.set("q", market.queryText.trim());
       if (market.selectedCategory) sp.set("cat", market.selectedCategory);
-      const serialized = serializeOptionQuery(market.optionFilters);
+      const serialized = serializeOptionUrlQuery(market.optionFilters);
       if (serialized) sp.set("opt", serialized);
     }
     const nextUrl = `${window.location.pathname}${sp.toString() ? `?${sp.toString()}` : ""}`;
@@ -191,8 +193,8 @@ export function MarketPage() {
     return map;
   }, [market.sortedItems, watchlist.items]);
 
-  const watchlistCodeSet = useMemo(
-    () => new Set(watchlist.items.map((w) => w.item_code)),
+  const watchlistKeySet = useMemo(
+    () => new Set(watchlist.items.map((w) => w.item_key)),
     [watchlist.items],
   );
 
@@ -334,23 +336,39 @@ export function MarketPage() {
 
       {/* 3-Column Workbench */}
       <div className="mx-auto flex max-w-[1680px] flex-col items-start gap-4 px-4 py-4 pb-20 lg:flex-row lg:px-5 lg:pb-10">
-        {viewMode === "market" && mobileTab !== "watchlist" && (
-          <CategorySidebar
-            categories={market.categories}
-            selectedCategory={market.selectedCategory}
-            onSelectCategory={(cat) => {
-              if (cat !== market.selectedCategory) setInspectTarget(null);
-              market.selectCategory(cat);
-              setViewMode("market");
-            }}
-            supportsOptionFilters={market.categoryParams.supportsOptionFilters}
-            optionFilters={market.optionFilters}
-            onChangeOptionFilters={market.setOptionFilters}
-            onOpenOptionsDialog={() => setAdvOpen(true)}
-          />
+        {viewMode === "market" && (
+          <div className={mobileTab === "watchlist" ? "hidden w-full lg:block lg:w-auto" : "w-full lg:w-auto"}>
+            <CategorySidebar
+              categories={market.categories}
+              selectedCategory={market.selectedCategory}
+              onSelectCategory={(cat) => {
+                if (cat !== market.selectedCategory) setInspectTarget(null);
+                market.selectCategory(cat);
+                setViewMode("market");
+              }}
+              supportsOptionFilters={market.categoryParams.supportsOptionFilters}
+              optionFilters={market.optionFilters}
+              onChangeOptionFilters={market.setOptionFilters}
+              onOpenOptionsDialog={() => setAdvOpen(true)}
+            />
+          </div>
         )}
 
         <main className="min-w-0 w-full flex-1 space-y-3">
+          {(watchlist.error || dictError) && (
+            <div
+              className="rounded-lg border px-3 py-2 text-xs font-medium"
+              style={{
+                borderColor: "var(--negative)",
+                color: "var(--negative)",
+                backgroundColor: "var(--bg-surface)",
+              }}
+              role="alert"
+            >
+              {watchlist.error || dictError}
+            </div>
+          )}
+
           {mobileTab === "watchlist" && (
             <div
               className="rounded-[10px] border p-3.5 lg:hidden"
@@ -389,7 +407,7 @@ export function MarketPage() {
                 slot={spotlightSlot}
                 statOp={statOp}
                 statPct={statPct}
-                watchlistCodeSet={watchlistCodeSet}
+                watchlistKeySet={watchlistKeySet}
                 onJobChange={setSpotlightJob}
                 onSlotChange={setSpotlightSlot}
                 onStatOpChange={setStatOp}
@@ -419,7 +437,7 @@ export function MarketPage() {
               />
             ) : (
               <>
-                {(market.error || watchlist.error) && (
+                {market.error && (
                   <div
                     className="rounded-lg border px-3 py-2 text-xs font-medium"
                     style={{
@@ -429,7 +447,7 @@ export function MarketPage() {
                     }}
                     role="alert"
                   >
-                    {market.error || watchlist.error}
+                    {market.error}
                   </div>
                 )}
 
@@ -441,10 +459,13 @@ export function MarketPage() {
                   requiresSubtype={market.categoryParams.requiresSubtype}
                   isLeafCategorySelected={isLeafCategorySelected}
                   selectedItemCode={inspectTarget?.itemCode ?? null}
-                  watchlistCodeSet={watchlistCodeSet}
+                  watchlistKeySet={watchlistKeySet}
                   filterChips={filterChips}
                   onClearAllFilters={clearAllFilters}
-                  onRefresh={() => void market.reload()}
+                  onRefresh={() => {
+                    clearBenchmarkCache();
+                    void market.reload();
+                  }}
                   sortCol={market.sortCol}
                   sortDir={market.sortDir}
                   onChangeSort={market.setSort}
@@ -500,7 +521,7 @@ export function MarketPage() {
       {/* Watchlist Drawer opened via Header "追蹤中" pill */}
       {watchlistOpen && (
         <div
-          className="fixed inset-0 z-40 flex justify-end bg-black/30"
+          className="fixed inset-0 z-50 flex justify-end bg-black/30"
           role="dialog"
           aria-modal="true"
           aria-label="我的追蹤清單"
@@ -560,6 +581,7 @@ export function MarketPage() {
 
       <WatchlistKeyDialog
         open={watchlist.writeKeyModalOpen}
+        errorMessage={watchlist.authError}
         onClose={() => watchlist.setWriteKeyModalOpen(false)}
         onSave={watchlist.saveWriteKey}
       />

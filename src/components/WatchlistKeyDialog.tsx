@@ -4,12 +4,14 @@ import { getStoredWatchlistKey } from "../lib/api.ts";
 
 interface WatchlistKeyDialogProps {
   open: boolean;
+  errorMessage?: string | null;
   onClose: () => void;
   onSave: (key: string) => void;
 }
 
 export function WatchlistKeyDialog({
   open,
+  errorMessage,
   onClose,
   onSave,
 }: WatchlistKeyDialogProps) {
@@ -62,9 +64,23 @@ export function WatchlistKeyDialog({
           瀏覽商品與查看走勢不需要任何金鑰；只有新增、修改目標價或刪除共用追蹤清單時，才需要輸入擁有者的編輯密碼驗證身分。
         </p>
 
+        {errorMessage && (
+          <div
+            role="alert"
+            className="rounded-lg border px-3 py-1.5 text-xs font-medium"
+            style={{
+              borderColor: "var(--negative)",
+              backgroundColor: "var(--negative-soft)",
+              color: "var(--negative)",
+            }}
+          >
+            {errorMessage}
+          </div>
+        )}
+
         <input
           type="password"
-          autoComplete="off"
+          autoComplete="current-password"
           value={val}
           onChange={(e) => setVal(e.target.value)}
           placeholder="輸入編輯金鑰（留空並儲存可清除本機紀錄）"

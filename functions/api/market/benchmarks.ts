@@ -1,4 +1,8 @@
+import { canonicalizeItemKey } from "../../../shared/itemKey.ts";
+import { normalizeExtra, buildTimeseriesExtraParams } from "../../../shared/extraKeys.ts";
+import { computePeriodAvgMedian } from "../../../shared/marketMath.ts";
 import type { BenchmarkEntry, TimeseriesResponse } from "../../../shared/types.ts";
+import { runWithConcurrency } from "../_lib/concurrency.ts";
 import {
   UPSTREAM_BASE,
   fetchUpstreamJson,
@@ -11,96 +15,136 @@ const KV_TTL_SECONDS = 600;
 const EDGE_CACHE_SECONDS = 300;
 const MAX_ITEMS_PER_REQUEST = 10;
 const UPSTREAM_CONCURRENCY = 1;
-const UPSTREAM_GAP_MS = 90;
+const UPSTREAM_GAP_MS = 110;
+const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
-interface RequestedItem {
+interface RequestedItemInput {
+  itemMainType?: unknown;
+  itemSubType?: unknown;
+  itemCode?: unknown;
+  extra?: unknown;
+}
+
+interface ValidatedRequestedItem {
+  canonicalKey: string;
+  kvKey: string;
   itemMainType: string;
   itemSubType: string | null;
   itemCode: string;
+  normalizedExtra: Record<string, string>;
 }
 
-function parseItemsParam(raw: string | null): RequestedItem[] {
-  if (!raw) return [];
-  const seen = new Set<string>();
-  const result: RequestedItem[] = [];
+async function sha256Hex(input: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
 
-  for (const token of raw.split(",")) {
-    const parts = token.trim().split(":");
-    if (parts.length < 3) continue;
-    const [itemMainType, rawSub, itemCode] = parts;
-    if (!itemMainType || !itemCode) continue;
-    const itemSubType = rawSub && rawSub !== "_" ? rawSub : null;
-    if (seen.has(itemCode)) continue;
-    seen.add(itemCode);
-    result.push({ itemMainType, itemSubType, itemCode });
+async function parseRequestItems(rawItems: unknown): Promise<ValidatedRequestedItem[]> {
+  if (!Array.isArray(rawItems)) return [];
+  const seen = new Set<string>();
+  const result: ValidatedRequestedItem[] = [];
+
+  for (const entry of rawItems as RequestedItemInput[]) {
+    if (!entry || typeof entry !== "object") continue;
+    const itemMainType = typeof entry.itemMainType === "string" ? entry.itemMainType.trim() : "";
+    const itemCode = typeof entry.itemCode === "string" ? entry.itemCode.trim() : "";
+    const rawSub = entry.itemSubType;
+    const itemSubType =
+      typeof rawSub === "string" && rawSub.trim() && rawSub.trim() !== "_"
+        ? rawSub.trim()
+        : null;
+
+    if (!SAFE_ID_RE.test(itemMainType) || !SAFE_ID_RE.test(itemCode)) continue;
+    if (itemSubType !== null && !SAFE_ID_RE.test(itemSubType)) continue;
+
+    const rawExtra =
+      entry.extra && typeof entry.extra === "object" && !Array.isArray(entry.extra)
+        ? (entry.extra as Record<string, unknown>)
+        : null;
+    const normalizedExtra = normalizeExtra(rawExtra);
+    const canonicalKey = canonicalizeItemKey(itemMainType, itemSubType, itemCode, normalizedExtra);
+
+    if (seen.has(canonicalKey)) continue;
+    seen.add(canonicalKey);
+
+    const hash = await sha256Hex(canonicalKey);
+    result.push({
+      canonicalKey,
+      kvKey: `bench:v2:30d:${hash}`,
+      itemMainType,
+      itemSubType,
+      itemCode,
+      normalizedExtra,
+    });
     if (result.length >= MAX_ITEMS_PER_REQUEST) break;
   }
+
   return result;
 }
 
-async function runWithConcurrency<T>(
-  tasks: Array<() => Promise<T>>,
-  concurrency: number,
-): Promise<T[]> {
-  const results: T[] = new Array(tasks.length);
-  let cursor = 0;
-
-  async function worker() {
-    while (cursor < tasks.length) {
-      const idx = cursor++;
-      results[idx] = await tasks[idx]();
-    }
-  }
-
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker()),
-  );
-  return results;
-}
-
 function summarizeTimeseries(ts: TimeseriesResponse | null): BenchmarkEntry {
-  if (!ts || !Array.isArray(ts.points) || ts.points.length === 0) {
-    return { avgPrice30d: null, sampleDays: 0 };
-  }
-  const medians = ts.points
-    .map((p) => p.medianPrice)
-    .filter((v) => Number.isFinite(v) && v > 0);
-  if (medians.length === 0) {
-    return { avgPrice30d: null, sampleDays: 0 };
-  }
-  const avg = Math.round(medians.reduce((sum, v) => sum + v, 0) / medians.length);
-  return { avgPrice30d: avg, sampleDays: medians.length };
+  const summary = computePeriodAvgMedian(ts?.points);
+  return {
+    avgPrice30d: summary.avgPrice,
+    sampleDays: summary.sampleDays,
+  };
 }
 
-export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, waitUntil }) => {
+function isUsableCacheEntry(cached: BenchmarkEntry | null): cached is BenchmarkEntry {
+  return Boolean(
+    cached &&
+      typeof cached === "object" &&
+      "avgPrice30d" in cached &&
+      !cached.rateLimited,
+  );
+}
+
+export const onRequestGet: PagesFunction<PagesEnv> = () =>
+  jsonResponse({ error: "Method not allowed. Use POST with JSON { items }." }, 405);
+
+export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, waitUntil }) => {
   const ctx: WaitUntilContext = { waitUntil };
   const reqUrl = new URL(request.url);
-  const requested = parseItemsParam(reqUrl.searchParams.get("items"));
 
+  let body: { items?: unknown };
+  try {
+    body = (await request.json()) as { items?: unknown };
+  } catch {
+    return jsonResponse({ error: "Invalid JSON body" }, 400);
+  }
+
+  if (!Array.isArray(body?.items)) {
+    return jsonResponse({ error: "items must be an array" }, 400);
+  }
+
+  const requested = await parseRequestItems(body.items);
   if (requested.length === 0) {
-    return jsonResponse({ benchmarks: {} }, 200, 60);
+    return jsonResponse({ benchmarks: {} }, 200, EDGE_CACHE_SECONDS);
   }
 
   const edgeCache = (caches as unknown as { default?: Cache }).default;
   const benchmarks: Record<string, BenchmarkEntry> = {};
-  const misses: RequestedItem[] = [];
+  const misses: ValidatedRequestedItem[] = [];
 
-  // 1. Check KV or Cloudflare Edge Cache per itemCode (600s TTL)
+  // 1. Check KV / Edge Cache per canonical variant key (including extra attributes)
   const cacheChecks = await Promise.all(
     requested.map(async (item) => {
-      const kvKey = `bench:v1:30d:${item.itemMainType}:${item.itemCode}`;
       if (env.MARKET_CACHE) {
-        const cached = (await env.MARKET_CACHE.get(kvKey, "json")) as BenchmarkEntry | null;
-        if (cached && typeof cached === "object" && "avgPrice30d" in cached) {
+        const cached = (await env.MARKET_CACHE.get(item.kvKey, "json").catch(
+          () => null,
+        )) as BenchmarkEntry | null;
+        if (isUsableCacheEntry(cached)) {
           return { item, cached };
         }
       }
       if (edgeCache) {
-        const cacheReq = new Request(new URL(`/cache/${kvKey}`, reqUrl.origin).toString());
+        const cacheReq = new Request(new URL(`/cache/${item.kvKey}`, reqUrl.origin).toString());
         const hit = await edgeCache.match(cacheReq);
         if (hit) {
           const cached = (await hit.json().catch(() => null)) as BenchmarkEntry | null;
-          if (cached && typeof cached === "object" && "avgPrice30d" in cached) {
+          if (isUsableCacheEntry(cached)) {
             return { item, cached };
           }
         }
@@ -111,69 +155,90 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
 
   for (const { item, cached } of cacheChecks) {
     if (cached) {
-      benchmarks[item.itemCode] = cached;
+      benchmarks[item.canonicalKey] = cached;
     } else {
       misses.push(item);
     }
   }
 
-  // 2. Fetch upstream 30-day timeseries for misses only (paced to avoid upstream 429/503)
+  // 2. Fetch upstream 30-day timeseries for exact canonical extra on cache misses
+  let anyTransientFailure = false;
   if (misses.length > 0) {
     let rateLimited = false;
     await runWithConcurrency(
-      misses.map((item, idx) => async () => {
-        if (rateLimited) return;
-        if (idx > 0) {
-          await new Promise((r) => setTimeout(r, UPSTREAM_GAP_MS));
+      misses.map((item) => async () => {
+        if (rateLimited) {
+          benchmarks[item.canonicalKey] = {
+            avgPrice30d: null,
+            sampleDays: 0,
+            rateLimited: true,
+          };
+          return;
         }
+
         const qs = new URLSearchParams({
           itemCode: item.itemCode,
           itemMainType: item.itemMainType,
           days: "30",
         });
         if (item.itemSubType) qs.set("itemSubType", item.itemSubType);
+        for (const [k, v] of Object.entries(buildTimeseriesExtraParams(item.normalizedExtra))) {
+          qs.set(k, v);
+        }
+
         const url = `${UPSTREAM_BASE}/api/marketplace/items/stats/timeseries?${qs.toString()}`;
         const res = await fetchUpstreamJson(url);
 
-        if (res.status === 403 || res.status === 429 || res.status === 503) {
+        if (res.status === 403 || res.status === 429 || res.status === 503 || res.status >= 500) {
           rateLimited = true;
+          anyTransientFailure = true;
+          benchmarks[item.canonicalKey] = {
+            avgPrice30d: null,
+            sampleDays: 0,
+            rateLimited: true,
+          };
           return;
         }
+
         if (!res.ok || !res.parsed || res.parsed.code !== "SUCCESS") {
-          benchmarks[item.itemCode] = { avgPrice30d: null, sampleDays: 0 };
+          // Permanent client/not-found or empty response: cache null entry briefly or no-store?
+          anyTransientFailure = true;
+          benchmarks[item.canonicalKey] = { avgPrice30d: null, sampleDays: 0 };
           return;
         }
 
         const entry = summarizeTimeseries(res.parsed.data as TimeseriesResponse);
-        benchmarks[item.itemCode] = entry;
+        benchmarks[item.canonicalKey] = entry;
 
-        const kvKey = `bench:v1:30d:${item.itemMainType}:${item.itemCode}`;
         const bodyText = JSON.stringify(entry);
         if (env.MARKET_CACHE) {
           ctx.waitUntil(
-            env.MARKET_CACHE.put(kvKey, bodyText, {
+            env.MARKET_CACHE.put(item.kvKey, bodyText, {
               expirationTtl: KV_TTL_SECONDS,
-            }),
+            }).catch(() => {}),
           );
         }
         if (edgeCache) {
-          const cacheReq = new Request(new URL(`/cache/${kvKey}`, reqUrl.origin).toString());
+          const cacheReq = new Request(new URL(`/cache/${item.kvKey}`, reqUrl.origin).toString());
           ctx.waitUntil(
-            edgeCache.put(
-              cacheReq,
-              new Response(bodyText, {
-                headers: {
-                  "Content-Type": "application/json; charset=utf-8",
-                  "Cache-Control": `public, max-age=${KV_TTL_SECONDS}`,
-                },
-              }),
-            ),
+            edgeCache
+              .put(
+                cacheReq,
+                new Response(bodyText, {
+                  headers: {
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Cache-Control": `public, max-age=${KV_TTL_SECONDS}`,
+                  },
+                }),
+              )
+              .catch(() => {}),
           );
         }
       }),
       UPSTREAM_CONCURRENCY,
+      UPSTREAM_GAP_MS,
     );
   }
 
-  return jsonResponse({ benchmarks }, 200, EDGE_CACHE_SECONDS);
+  return jsonResponse({ benchmarks }, 200, anyTransientFailure ? 0 : EDGE_CACHE_SECONDS);
 };

@@ -4,6 +4,8 @@ import {
   mergeCategoryTree,
   resolveCategoryApiParams,
 } from "../../shared/categories.ts";
+import { canonicalizeItemKey } from "../../shared/itemKey.ts";
+import { toEpochMs } from "../../shared/marketMath.ts";
 import type { SelectedOptionFilter } from "../../shared/optionCodes.ts";
 import type { CategoryNode, GroupedItem, MarketStatus } from "../../shared/types.ts";
 import { fetchCategories, fetchGroupedItems, fetchMarketStatus } from "../lib/api.ts";
@@ -25,14 +27,27 @@ function isAbortError(err: unknown): boolean {
   );
 }
 
-export function useMarketSearch(dict: BilingualDictionary) {
+export interface InitialMarketSearchState {
+  category?: string | null;
+  query?: string;
+  options?: SelectedOptionFilter[];
+}
+
+export function useMarketSearch(
+  dict: BilingualDictionary,
+  initial?: InitialMarketSearchState,
+) {
   const [status, setStatus] = useState<MarketStatus | null>(null);
   const [categories, setCategories] = useState<CategoryNode[]>(FALLBACK_CATEGORY_TREE);
-  const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
-  const [queryText, setQueryText] = useState("");
+  const [selectedCategory, setSelectedCategory] = useState<string | null>(
+    () => initial?.category ?? null,
+  );
+  const [queryText, setQueryText] = useState(() => initial?.query ?? "");
   const [pickedKoName, setPickedKoName] = useState<string | null>(null);
   const [submittedMultiSearch, setSubmittedMultiSearch] = useState(false);
-  const [optionFilters, setOptionFilters] = useState<SelectedOptionFilter[]>([]);
+  const [optionFilters, setOptionFilters] = useState<SelectedOptionFilter[]>(
+    () => initial?.options ?? [],
+  );
   const pageSize = 20;
 
   const [items, setItems] = useState<GroupedItem[]>([]);
@@ -46,6 +61,7 @@ export function useMarketSearch(dict: BilingualDictionary) {
   const [sortCol, setSortCol] = useState<TableSortColumn>("minPrice");
   const [sortDir, setSortDir] = useState<SortDirection>("ascending");
   const activeControllerRef = useRef<AbortController | null>(null);
+  const loadMoreControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     void fetchMarketStatus().then(setStatus).catch(() => {});
@@ -87,6 +103,8 @@ export function useMarketSearch(dict: BilingualDictionary) {
   const loadInitial = useCallback(
     async (externalSignal?: AbortSignal) => {
       activeControllerRef.current?.abort();
+      loadMoreControllerRef.current?.abort();
+      setLoadingMore(false);
       const controller = new AbortController();
       activeControllerRef.current = controller;
 
@@ -210,30 +228,62 @@ export function useMarketSearch(dict: BilingualDictionary) {
   useEffect(() => {
     const controller = new AbortController();
     void loadInitial(controller.signal);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      loadMoreControllerRef.current?.abort();
+    };
   }, [loadInitial]);
 
   const loadMore = useCallback(async () => {
     if (!hasNext || !nextCursor || loadingMore) return;
+    loadMoreControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreControllerRef.current = controller;
     setLoadingMore(true);
     try {
-      const res = await fetchGroupedItems({
-        itemCategory: categoryParams.itemCategory,
-        itemMainType: categoryParams.itemMainType,
-        itemSubType: categoryParams.itemSubType,
-        itemName: searchResolution.mode === "direct" ? searchResolution.apiName : undefined,
-        cursor: nextCursor,
-        size: pageSize,
-        options: effectiveOptions,
+      const res = await fetchGroupedItems(
+        {
+          itemCategory: categoryParams.itemCategory,
+          itemMainType: categoryParams.itemMainType,
+          itemSubType: categoryParams.itemSubType,
+          itemName: searchResolution.mode === "direct" ? searchResolution.apiName : undefined,
+          cursor: nextCursor,
+          size: pageSize,
+          options: effectiveOptions,
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      setItems((prev) => {
+        const seen = new Set(
+          prev.map((it) =>
+            canonicalizeItemKey(it.itemMainType, it.itemSubType, it.itemCode, it.itemOption),
+          ),
+        );
+        const merged = [...prev];
+        for (const it of res.items) {
+          const key = canonicalizeItemKey(
+            it.itemMainType,
+            it.itemSubType,
+            it.itemCode,
+            it.itemOption,
+          );
+          if (!seen.has(key)) {
+            seen.add(key);
+            merged.push(it);
+          }
+        }
+        return merged;
       });
-      setItems((prev) => [...prev, ...res.items]);
       setHasNext(res.hasNext);
       setNextCursor(res.nextCursor);
     } catch (err) {
-      if (isAbortError(err)) return;
+      if (isAbortError(err) || controller.signal.aborted) return;
       setError(err instanceof Error ? err.message : "載入更多失敗");
     } finally {
-      setLoadingMore(false);
+      if (!controller.signal.aborted) {
+        setLoadingMore(false);
+      }
     }
   }, [categoryParams, effectiveOptions, hasNext, loadingMore, nextCursor, pageSize, searchResolution]);
 
@@ -241,7 +291,11 @@ export function useMarketSearch(dict: BilingualDictionary) {
     const factor = sortDir === "ascending" ? 1 : -1;
     return items.toSorted((a, b) => {
       if (sortCol === "latestCreatedAt") {
-        return factor * (Number(a.latestCreatedAt) - Number(b.latestCreatedAt));
+        const ta = toEpochMs(a.latestCreatedAt);
+        const tb = toEpochMs(b.latestCreatedAt);
+        const va = Number.isFinite(ta) ? ta : 0;
+        const vb = Number.isFinite(tb) ? tb : 0;
+        return factor * (va - vb);
       }
       return factor * (a[sortCol] - b[sortCol]);
     });
@@ -251,6 +305,9 @@ export function useMarketSearch(dict: BilingualDictionary) {
     setSelectedCategory(val);
     setOptionFilters([]);
     setSubmittedMultiSearch(false);
+    setItems([]);
+    setHasNext(false);
+    setNextCursor(null);
   }, []);
 
   const updateQueryText = useCallback((val: string) => {

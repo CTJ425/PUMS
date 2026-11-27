@@ -1,7 +1,9 @@
+import { useMemo } from "react";
 import { Bookmark, BookmarkCheck, RefreshCw } from "lucide-react";
 import { getCategoryLabelZhTw } from "../../shared/categories.ts";
+import { canonicalizeItemKey } from "../../shared/itemKey.ts";
 import type { GroupedItem } from "../../shared/types.ts";
-import { useBenchmarks } from "../hooks/useBenchmarks.ts";
+import { benchmarkKeyOf, useBenchmarks } from "../hooks/useBenchmarks.ts";
 import type { SortDirection, TableSortColumn } from "../hooks/useMarketSearch.ts";
 import type { BilingualDictionary } from "../lib/dictionary.ts";
 import { formatMesoCompact, formatMesoExact } from "../lib/format.ts";
@@ -23,7 +25,7 @@ interface MarketCardListProps {
   requiresSubtype: boolean;
   isLeafCategorySelected: boolean;
   selectedItemCode: string | null;
-  watchlistCodeSet: ReadonlySet<string>;
+  watchlistKeySet: ReadonlySet<string>;
   filterChips: FilterChipItem[];
   onClearAllFilters: () => void;
   onRefresh: () => void;
@@ -44,7 +46,7 @@ export function MarketCardList({
   requiresSubtype,
   isLeafCategorySelected,
   selectedItemCode,
-  watchlistCodeSet,
+  watchlistKeySet,
   filterChips,
   onClearAllFilters,
   onRefresh,
@@ -57,7 +59,17 @@ export function MarketCardList({
   dict,
 }: MarketCardListProps) {
   const sortSelectValue = `${sortCol}:${sortDir}`;
-  const benchmarkMap = useBenchmarks(items);
+  const benchmarkTargets = useMemo(
+    () =>
+      items.map((it) => ({
+        itemCode: it.itemCode,
+        itemMainType: it.itemMainType,
+        itemSubType: it.itemSubType,
+        extra: it.itemOption,
+      })),
+    [items],
+  );
+  const benchmarkMap = useBenchmarks(benchmarkTargets);
 
   return (
     <div className="space-y-3">
@@ -209,8 +221,20 @@ export function MarketCardList({
             const zhTw = dict.getZhTwName(item.itemName);
             const subtitle = dict.getDisplaySubtitle(item.itemName, item.itemCode);
             const iconUrl = dict.getItemIconUrl(item.itemName, item.itemCode);
+            const itemKey = canonicalizeItemKey(
+              item.itemMainType,
+              item.itemSubType,
+              item.itemCode,
+              item.itemOption,
+            );
             const isSelected = selectedItemCode === item.itemCode;
-            const isTracked = watchlistCodeSet.has(item.itemCode);
+            const isTracked = watchlistKeySet.has(itemKey);
+            const benchKey = benchmarkKeyOf({
+              itemCode: item.itemCode,
+              itemMainType: item.itemMainType,
+              itemSubType: item.itemSubType,
+              extra: item.itemOption,
+            });
             const catFallback = isLeafCategorySelected
               ? null
               : item.itemSubType
@@ -264,7 +288,7 @@ export function MarketCardList({
                   </div>
 
                   {/* Right Info inside primary button: Dual-line Price + 30d Avg Diff + Stock */}
-                  <div className="flex shrink-0 items-center gap-3">
+                  <div className="flex w-full shrink-0 flex-wrap items-center justify-end gap-2 sm:w-auto sm:flex-nowrap sm:gap-3">
                     <div className="tabular-nums text-right leading-tight">
                       <div
                         className="text-base font-bold"
@@ -284,7 +308,7 @@ export function MarketCardList({
 
                     <AvgSpreadBadge
                       currentPrice={item.minPrice}
-                      benchmark={benchmarkMap.get(item.itemCode)}
+                      benchmark={benchmarkMap.get(benchKey)}
                     />
 
                     <span

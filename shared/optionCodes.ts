@@ -182,6 +182,16 @@ export function formatOptionTriplet(filter: SelectedOptionFilter): string {
   return `${filter.code}:${filter.min ?? ""}:${filter.max ?? ""}`;
 }
 
+/** Serialize selected filters for URL `?opt=` without expanding 20105 into 4 individual stat codes. */
+export function serializeOptionUrlQuery(filters: SelectedOptionFilter[]): string | undefined {
+  const valid = filters.filter(isValidOptionFilter).slice(0, MAX_OPTION_FILTERS);
+  if (valid.length === 0) return undefined;
+  return valid
+    .toSorted((a, b) => a.code - b.code)
+    .map(formatOptionTriplet)
+    .join(",");
+}
+
 export function serializeOptionQuery(filters: SelectedOptionFilter[]): string | undefined {
   const valid = filters.filter(isValidOptionFilter).slice(0, MAX_OPTION_FILTERS);
   if (valid.length === 0) return undefined;

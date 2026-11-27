@@ -8,14 +8,22 @@ import {
   verifyWatchlistWriteKey,
 } from "../_lib/supabase.ts";
 
+const MAX_WATCHLIST_ITEMS = 20;
+const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_TARGET_PRICE = 9_000_000_000_000;
+
 interface CreateWatchlistPayload {
-  item_code: string;
-  item_main_type: string;
-  item_sub_type?: string | null;
-  item_name_ko: string;
-  item_name_zhtw?: string | null;
-  extra_filter?: Record<string, unknown> | null;
-  target_price?: number | null;
+  item_code?: unknown;
+  item_main_type?: unknown;
+  item_sub_type?: unknown;
+  item_name_ko?: unknown;
+  item_name_zhtw?: unknown;
+  extra_filter?: unknown;
+  target_price?: unknown;
+}
+
+function escapePostgrestInToken(val: string): string {
+  return `"${val.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
 export const onRequestGet: PagesFunction<PagesEnv> = async ({ env }) => {
@@ -36,11 +44,14 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ env }) => {
     return jsonResponse({ configured: true, items: [] }, 200);
   }
 
-  const keysFilter = items.map((i) => `"${i.item_key.replace(/"/g, '\\"')}"`).join(",");
+  const keysFilter = items.map((i) => escapePostgrestInToken(i.item_key)).join(",");
   const snapRes = await supabaseFetch<PriceSnapshotSummary[]>(
     env,
-    `price_snapshots?select=id,item_key,bucket_ts,on_sale_count,has_more_listings,min_price,max_price,captured_at&item_key=in.(${encodeURIComponent(keysFilter)})&order=captured_at.desc&limit=${Math.min(200, items.length * 3)}`,
+    `price_snapshots?select=id,item_key,bucket_ts,on_sale_count,has_more_listings,min_price,max_price,captured_at&item_key=in.(${encodeURIComponent(keysFilter)})&order=captured_at.desc&limit=${Math.min(1000, Math.max(50, items.length * 10))}`,
   );
+  if (!snapRes.ok) {
+    return jsonResponse({ error: "Failed to read price snapshots" }, 502);
+  }
 
   const latestByKey = new Map<string, PriceSnapshotSummary>();
   for (const snap of snapRes.data ?? []) {
@@ -72,37 +83,88 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
     return jsonResponse({ error: "Invalid JSON body" }, 400);
   }
 
-  if (!body.item_code || !body.item_main_type || !body.item_name_ko) {
+  const itemCode = typeof body?.item_code === "string" ? body.item_code.trim() : "";
+  const itemMainType = typeof body?.item_main_type === "string" ? body.item_main_type.trim() : "";
+  const itemSubType =
+    typeof body?.item_sub_type === "string" && body.item_sub_type.trim()
+      ? body.item_sub_type.trim()
+      : null;
+  const itemNameKo = typeof body?.item_name_ko === "string" ? body.item_name_ko.trim() : "";
+  const itemNameZhTw =
+    typeof body?.item_name_zhtw === "string" && body.item_name_zhtw.trim()
+      ? body.item_name_zhtw.trim()
+      : null;
+
+  if (!SAFE_ID_RE.test(itemCode) || !SAFE_ID_RE.test(itemMainType) || !itemNameKo) {
     return jsonResponse(
-      { error: "item_code, item_main_type, and item_name_ko are required" },
+      { error: "Valid item_code, item_main_type, and item_name_ko are required" },
+      400,
+    );
+  }
+  if (itemSubType !== null && !SAFE_ID_RE.test(itemSubType)) {
+    return jsonResponse({ error: "Invalid item_sub_type" }, 400);
+  }
+  if (itemNameKo.length > 160 || (itemNameZhTw && itemNameZhTw.length > 160)) {
+    return jsonResponse({ error: "Item name exceeds maximum length" }, 400);
+  }
+
+  if (
+    body.target_price != null &&
+    (typeof body.target_price !== "number" ||
+      !Number.isSafeInteger(body.target_price) ||
+      body.target_price < 0 ||
+      body.target_price > MAX_TARGET_PRICE)
+  ) {
+    return jsonResponse(
+      { error: "target_price must be a non-negative integer within safe range" },
       400,
     );
   }
 
   if (
-    body.target_price != null &&
-    (!Number.isFinite(body.target_price) || body.target_price < 0)
+    body.extra_filter != null &&
+    (typeof body.extra_filter !== "object" || Array.isArray(body.extra_filter))
   ) {
-    return jsonResponse({ error: "target_price must be a non-negative integer" }, 400);
+    return jsonResponse({ error: "extra_filter must be a key-value object" }, 400);
   }
 
-  const extraFilter = normalizeExtra(body.extra_filter ?? undefined);
-  const itemKey = canonicalizeItemKey(
-    body.item_main_type,
-    body.item_sub_type ?? null,
-    body.item_code,
-    extraFilter,
+  const rawExtraObj = (body.extra_filter ?? undefined) as Record<string, unknown> | undefined;
+  if (rawExtraObj && Object.keys(rawExtraObj).length > 32) {
+    return jsonResponse({ error: "extra_filter exceeds key limit" }, 400);
+  }
+
+  const extraFilter = normalizeExtra(rawExtraObj);
+  if (JSON.stringify(extraFilter).length > 4096) {
+    return jsonResponse({ error: "extra_filter exceeds maximum serialized size" }, 400);
+  }
+
+  const itemKey = canonicalizeItemKey(itemMainType, itemSubType, itemCode, extraFilter);
+
+  const existingRes = await supabaseFetch<Array<Pick<WatchlistItem, "item_key">>>(
+    env,
+    "watchlist_items?select=item_key&is_active=eq.true",
   );
+  if (!existingRes.ok) {
+    return jsonResponse({ error: "Failed to check watchlist capacity" }, 502);
+  }
+  const activeItems = existingRes.data ?? [];
+  const alreadyPresent = activeItems.some((entry) => entry.item_key === itemKey);
+  if (!alreadyPresent && activeItems.length >= MAX_WATCHLIST_ITEMS) {
+    return jsonResponse(
+      { error: `Watchlist limit reached (${MAX_WATCHLIST_ITEMS} items max)` },
+      409,
+    );
+  }
 
   const row = {
     item_key: itemKey,
-    item_code: body.item_code.trim(),
-    item_main_type: body.item_main_type.trim(),
-    item_sub_type: body.item_sub_type?.trim() || null,
-    item_name_ko: body.item_name_ko.trim(),
-    item_name_zhtw: body.item_name_zhtw?.trim() || null,
+    item_code: itemCode,
+    item_main_type: itemMainType,
+    item_sub_type: itemSubType,
+    item_name_ko: itemNameKo,
+    item_name_zhtw: itemNameZhTw,
     extra_filter: extraFilter,
-    target_price: body.target_price != null ? Math.trunc(body.target_price) : null,
+    target_price: body.target_price != null ? body.target_price : null,
     is_active: true,
   };
 
@@ -116,7 +178,7 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
     },
   );
   if (!upsertRes.ok) {
-    return jsonResponse({ error: upsertRes.errorText ?? "Failed to save watchlist item" }, 502);
+    return jsonResponse({ error: "Failed to save watchlist item" }, 502);
   }
   return jsonResponse({ item: upsertRes.data?.[0] ?? row }, 201);
 };

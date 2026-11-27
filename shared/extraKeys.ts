@@ -159,7 +159,7 @@ export function normalizeExtra(raw: ExtraRecord | null | undefined): Record<stri
   const result: Record<string, string> = {};
   for (const [k, v] of Object.entries(raw)) {
     if (v == null) continue;
-    const lower = k.toLowerCase();
+    const lower = normalizeExtraKeyAlias(k);
     if (lower === EXTRA_KEY.ENHANCE && (v === "0" || v === 0 || v === "")) {
       continue;
     }

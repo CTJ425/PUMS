@@ -3,6 +3,7 @@ import {
   buildTimeseriesExtraParams,
   normalizeExtra,
 } from "../../shared/extraKeys.ts";
+import { canonicalizeItemKey } from "../../shared/itemKey.ts";
 import { serializeOptionQuery, type SelectedOptionFilter } from "../../shared/optionCodes.ts";
 import type {
   SpotlightJobId,
@@ -269,6 +270,7 @@ export async function fetchJobSpotlight(
   slot: SpotlightSlot,
   statOp: SpotlightStatOp = "gte",
   statPct = 15,
+  signal?: AbortSignal,
 ): Promise<SpotlightResponse> {
   const qs = new URLSearchParams({
     job,
@@ -276,7 +278,10 @@ export async function fetchJobSpotlight(
     statOp,
     statPct: String(statPct),
   });
-  return fetchJson<SpotlightResponse>(`/api/market/spotlight?${qs.toString()}`);
+  return fetchJson<SpotlightResponse>(
+    `/api/market/spotlight?${qs.toString()}`,
+    signal ? { signal } : undefined,
+  );
 }
 
 export async function fetchMarketBenchmarks(
@@ -284,17 +289,29 @@ export async function fetchMarketBenchmarks(
     itemCode: string;
     itemMainType: string;
     itemSubType?: string | null;
+    extra?: Record<string, unknown> | null;
   }>,
   signal?: AbortSignal,
 ): Promise<Record<string, BenchmarkEntry>> {
   if (items.length === 0) return {};
-  const tokens = items.map(
-    (it) => `${it.itemMainType}:${it.itemSubType || "_"}:${it.itemCode}`,
-  );
-  const qs = new URLSearchParams({ items: tokens.join(",") });
-  const res = await fetchJson<BenchmarksResponse>(
-    `/api/market/benchmarks?${qs.toString()}`,
-    signal ? { signal } : undefined,
-  );
-  return res.benchmarks ?? {};
+  const payload = items.map((it) => ({
+    itemMainType: it.itemMainType,
+    itemSubType: it.itemSubType ?? null,
+    itemCode: it.itemCode,
+    extra: normalizeExtra(it.extra ?? undefined),
+  }));
+  const res = await fetchJson<BenchmarksResponse>("/api/market/benchmarks", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items: payload }),
+    ...(signal ? { signal } : {}),
+  });
+  // Re-index server map cleanly if needed, preserving canonical keys
+  const out: Record<string, BenchmarkEntry> = {};
+  for (const it of payload) {
+    const key = canonicalizeItemKey(it.itemMainType, it.itemSubType, it.itemCode, it.extra);
+    const entry = res.benchmarks?.[key];
+    if (entry) out[key] = entry;
+  }
+  return out;
 }

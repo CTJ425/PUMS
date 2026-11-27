@@ -5,7 +5,9 @@ import {
   isValidOptionFilter,
   parseOptionQuery,
   serializeOptionQuery,
+  serializeOptionUrlQuery,
 } from "../optionCodes.ts";
+import { computePeriodAvgMedian, toEpochMs } from "../marketMath.ts";
 import {
   buildItemOptionExtraParams,
   buildTimeseriesExtraParams,
@@ -183,5 +185,41 @@ describe("parseEquipmentMetadata", () => {
     expect(cleanCape.upgradeRemaining).toBe(5);
     expect(cleanCape.scrollApplied).toBeNull();
     expect(cleanCape.isCrafted).toBe(false);
+  });
+});
+
+describe("shared parity & math helpers (v0.1.0)", () => {
+  it("normalizes c5/c14 extra aliases into canonical c4/c13", () => {
+    expect(normalizeExtra({ c5: "20", c14: "5" })).toEqual({ c4: "20", c13: "5" });
+  });
+
+  it("round-trips 20105 in URL serialization without expanding into 4 codes", () => {
+    const filters = [
+      { code: 20105, min: 9 },
+      { code: 20301, min: 1, max: 1 },
+    ];
+    const urlStr = serializeOptionUrlQuery(filters);
+    expect(urlStr).toBe("20105:9:,20301:1:1");
+    expect(parseOptionQuery(urlStr)).toEqual(filters);
+  });
+
+  it("computes identical weighted average & median across valid timeseries buckets", () => {
+    const stats = computePeriodAvgMedian([
+      { bucketDate: "2026-11-01", sampleCount: 3, totalQuantity: 3, averagePrice: 1000, medianPrice: 900, minPrice: 800, maxPrice: 1200 },
+      { bucketDate: "2026-11-02", sampleCount: 1, totalQuantity: 1, averagePrice: 2000, medianPrice: 1900, minPrice: 1800, maxPrice: 2200 },
+      { bucketDate: "2026-11-03", sampleCount: 0, totalQuantity: 0, averagePrice: 0, medianPrice: 0, minPrice: 0, maxPrice: 0 },
+    ]);
+    expect(stats).toEqual({
+      avgPrice: 1250,
+      medianPrice: 1400,
+      sampleDays: 2,
+    });
+  });
+
+  it("converts KST-shifted numeric epoch to UTC epoch ms", () => {
+    const now = Date.now();
+    const kstTwoMinAgo = now + 9 * 3600 * 1000 - 120_000;
+    const utcMs = toEpochMs(String(kstTwoMinAgo));
+    expect(Math.abs(utcMs - (now - 120_000))).toBeLessThan(2000);
   });
 });

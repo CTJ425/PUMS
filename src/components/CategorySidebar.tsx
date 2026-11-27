@@ -61,7 +61,8 @@ export function CategorySidebar({
   const [slot2Code, setSlot2Code] = useState<number>(ALL_STAT_PERCENT_CODE);
   const [slot1Draft, setSlot1Draft] = useState<DraftRange>({ min: "", max: "" });
   const [slot2Draft, setSlot2Draft] = useState<DraftRange>({ min: "", max: "" });
-  const debounceRef = useRef<number | null>(null);
+  const debounceSlot1Ref = useRef<number | null>(null);
+  const debounceSlot2Ref = useRef<number | null>(null);
 
   // Auto-expand ancestors only if a deep category was selected via URL/external action
   useEffect(() => {
@@ -95,7 +96,8 @@ export function CategorySidebar({
 
   useEffect(() => {
     return () => {
-      if (debounceRef.current != null) window.clearTimeout(debounceRef.current);
+      if (debounceSlot1Ref.current != null) window.clearTimeout(debounceSlot1Ref.current);
+      if (debounceSlot2Ref.current != null) window.clearTimeout(debounceSlot2Ref.current);
     };
   }, []);
 
@@ -124,17 +126,25 @@ export function CategorySidebar({
     [onChangeOptionFilters],
   );
 
-  const scheduleCommit = (code: number, nextDraft: DraftRange) => {
-    if (debounceRef.current != null) window.clearTimeout(debounceRef.current);
-    debounceRef.current = window.setTimeout(() => {
+  const scheduleCommit = (slotIdx: 1 | 2, code: number, nextDraft: DraftRange) => {
+    const ref = slotIdx === 1 ? debounceSlot1Ref : debounceSlot2Ref;
+    if (ref.current != null) window.clearTimeout(ref.current);
+    ref.current = window.setTimeout(() => {
+      ref.current = null;
       commitSlotRange(code, nextDraft);
     }, 450);
   };
 
-  const commitImmediately = (code: number, nextDraft: DraftRange, replaceCode?: number) => {
-    if (debounceRef.current != null) {
-      window.clearTimeout(debounceRef.current);
-      debounceRef.current = null;
+  const commitImmediately = (
+    slotIdx: 1 | 2,
+    code: number,
+    nextDraft: DraftRange,
+    replaceCode?: number,
+  ) => {
+    const ref = slotIdx === 1 ? debounceSlot1Ref : debounceSlot2Ref;
+    if (ref.current != null) {
+      window.clearTimeout(ref.current);
+      ref.current = null;
     }
     commitSlotRange(code, nextDraft, replaceCode);
   };
@@ -218,7 +228,7 @@ export function CategorySidebar({
           const nextCode = Number(e.target.value);
           if (nextCode === otherCode) return;
           setCode(nextCode);
-          commitImmediately(nextCode, draft, code);
+          commitImmediately(slotIdx, nextCode, draft, code);
         }}
         className="w-full rounded-md border px-2 py-1 text-xs font-medium"
         style={{
@@ -242,14 +252,14 @@ export function CategorySidebar({
           onChange={(e) => {
             const next = { ...draft, min: e.target.value };
             setDraft(next);
-            scheduleCommit(code, next);
+            scheduleCommit(slotIdx, code, next);
           }}
-          onBlur={() => commitImmediately(code, draft)}
+          onBlur={() => commitImmediately(slotIdx, code, draft)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === "Enter") {
               e.preventDefault();
-              commitImmediately(code, draft);
+              commitImmediately(slotIdx, code, draft);
             }
           }}
           placeholder="最小"
@@ -271,14 +281,14 @@ export function CategorySidebar({
           onChange={(e) => {
             const next = { ...draft, max: e.target.value };
             setDraft(next);
-            scheduleCommit(code, next);
+            scheduleCommit(slotIdx, code, next);
           }}
-          onBlur={() => commitImmediately(code, draft)}
+          onBlur={() => commitImmediately(slotIdx, code, draft)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === "Enter") {
               e.preventDefault();
-              commitImmediately(code, draft);
+              commitImmediately(slotIdx, code, draft);
             }
           }}
           placeholder="最大"

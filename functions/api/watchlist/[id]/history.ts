@@ -26,7 +26,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({
     `watchlist_items?select=item_key&id=eq.${encodeURIComponent(id)}&limit=1`,
   );
   if (!itemRes.ok) {
-    return jsonResponse({ error: itemRes.errorText ?? "Failed to locate item" }, 502);
+    return jsonResponse({ error: "Failed to locate item" }, 502);
   }
   const itemKey = itemRes.data?.[0]?.item_key;
   if (!itemKey) {
@@ -36,10 +36,10 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({
   const since = new Date(Date.now() - days * 86400 * 1000).toISOString();
   const snapRes = await supabaseFetch<PriceSnapshotSummary[]>(
     env,
-    `price_snapshots?select=id,item_key,bucket_ts,on_sale_count,has_more_listings,min_price,max_price,captured_at&item_key=eq.${encodeURIComponent(itemKey)}&captured_at=gte.${encodeURIComponent(since)}&order=captured_at.desc&limit=1000`,
+    `price_snapshots?select=id,item_key,bucket_ts,on_sale_count,has_more_listings,min_price,max_price,captured_at&item_key=eq.${encodeURIComponent(itemKey)}&captured_at=gte.${encodeURIComponent(since)}&order=captured_at.desc&limit=5000`,
   );
   if (!snapRes.ok) {
-    return jsonResponse({ error: snapRes.errorText ?? "Failed to read snapshots" }, 502);
+    return jsonResponse({ error: "Failed to read snapshots" }, 502);
   }
 
   const snapshots = [...(snapRes.data ?? [])].reverse();

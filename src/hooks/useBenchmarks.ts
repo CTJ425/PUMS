@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
+import { normalizeExtra } from "../../shared/extraKeys.ts";
+import { canonicalizeItemKey } from "../../shared/itemKey.ts";
 import type { BenchmarkEntry } from "../../shared/types.ts";
 import { fetchMarketBenchmarks } from "../lib/api.ts";
 
@@ -6,108 +8,237 @@ export interface BenchmarkTargetItem {
   itemCode: string;
   itemMainType: string;
   itemSubType?: string | null;
+  extra?: Record<string, unknown> | null;
 }
 
 const BATCH_SIZE = 5;
-const INITIAL_DELAY_MS = 300;
-const INTER_BATCH_DELAY_MS = 450;
+const INITIAL_DELAY_MS = 180;
+const INTER_BATCH_DELAY_MS = 420;
 const RETRY_DELAY_MS = 1600;
 const MAX_RETRIES = 2;
 
-/**
- * Lazily batch-fetches and caches 30-day historical daily-median averages for visible rows
- * with gentle sequential pacing and retry on transient upstream throttling.
- */
-export function useBenchmarks(items: ReadonlyArray<BenchmarkTargetItem>) {
-  const [cache, setCache] = useState<Map<string, BenchmarkEntry>>(() => new Map());
-  const retryCountsRef = useRef<Map<string, number>>(new Map());
-  const [retryTick, setRetryTick] = useState(0);
+export function benchmarkKeyOf(item: BenchmarkTargetItem): string {
+  return canonicalizeItemKey(
+    item.itemMainType,
+    item.itemSubType ?? null,
+    item.itemCode,
+    normalizeExtra(item.extra ?? undefined),
+  );
+}
 
-  const missingKey = useMemo(() => {
-    const missing: BenchmarkTargetItem[] = [];
-    const seen = new Set<string>();
-    for (const item of items) {
-      if (!item.itemCode || seen.has(item.itemCode) || cache.has(item.itemCode)) continue;
-      if ((retryCountsRef.current.get(item.itemCode) ?? 0) > MAX_RETRIES) continue;
-      seen.add(item.itemCode);
-      missing.push(item);
+// ---------------------------------------------------------------------------
+// Module-level store & serialized single-flight queue (shared across views)
+// ---------------------------------------------------------------------------
+let storeSnapshot = new Map<string, BenchmarkEntry>();
+const pendingQueue = new Map<string, BenchmarkTargetItem>();
+const inFlight = new Set<string>();
+const retryCounts = new Map<string, number>();
+const listeners = new Set<() => void>();
+
+let pumpScheduled = false;
+let pumpRunning = false;
+let pumpTimer: number | null = null;
+let retryTimer: number | null = null;
+let generation = 0;
+
+function notifyListeners() {
+  for (const listener of listeners) listener();
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function getSnapshot(): Map<string, BenchmarkEntry> {
+  return storeSnapshot;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function scheduleRetry(items: Array<{ key: string; item: BenchmarkTargetItem }>) {
+  if (items.length === 0) return;
+  const runGen = generation;
+  if (retryTimer != null) {
+    window.clearTimeout(retryTimer);
+  }
+  retryTimer = window.setTimeout(() => {
+    retryTimer = null;
+    if (runGen !== generation) return;
+    for (const { key, item } of items) {
+      const existing = storeSnapshot.get(key);
+      if ((!existing || existing.rateLimited) && !inFlight.has(key)) {
+        pendingQueue.set(key, item);
+      }
     }
-    return JSON.stringify(missing.slice(0, 30));
-  }, [items, cache, retryTick]);
+    schedulePump(50);
+  }, RETRY_DELAY_MS);
+}
 
-  useEffect(() => {
-    const missing = JSON.parse(missingKey) as BenchmarkTargetItem[];
-    if (missing.length === 0) return;
+async function pumpQueue() {
+  if (pumpRunning) return;
+  pumpRunning = true;
+  const retryBuffer: Array<{ key: string; item: BenchmarkTargetItem }> = [];
 
-    const controller = new AbortController();
-    let retryTimer: number | null = null;
+  try {
+    while (pendingQueue.size > 0) {
+      const runGen = generation;
+      const batchKeys: string[] = [];
+      const batchItems: BenchmarkTargetItem[] = [];
 
-    const waitMs = (ms: number) =>
-      new Promise<void>((resolve) => {
-        const timer = window.setTimeout(resolve, ms);
-        controller.signal.addEventListener("abort", () => {
-          window.clearTimeout(timer);
-          resolve();
-        }, { once: true });
-      });
+      for (const [key, item] of pendingQueue) {
+        pendingQueue.delete(key);
+        const existing = storeSnapshot.get(key);
+        if (existing && !existing.rateLimited) continue;
+        inFlight.add(key);
+        batchKeys.push(key);
+        batchItems.push(item);
+        if (batchItems.length >= BATCH_SIZE) break;
+      }
 
-    void (async () => {
-      await waitMs(INITIAL_DELAY_MS);
-      let hadUnresolved = false;
+      if (batchItems.length === 0) continue;
 
-      for (let i = 0; i < missing.length; i += BATCH_SIZE) {
-        if (controller.signal.aborted) return;
-        const slice = missing.slice(i, i + BATCH_SIZE);
-        try {
-          const result = await fetchMarketBenchmarks(slice, controller.signal);
-          if (controller.signal.aborted) return;
+      try {
+        const result = await fetchMarketBenchmarks(batchItems);
+        if (runGen !== generation) {
+          for (const k of batchKeys) inFlight.delete(k);
+          continue;
+        }
 
-          const resolvedEntries: Array<[string, BenchmarkEntry]> = [];
-          for (const reqItem of slice) {
-            const entry = result[reqItem.itemCode];
-            if (entry) {
-              resolvedEntries.push([reqItem.itemCode, entry]);
+        const next = new Map(storeSnapshot);
+        let mutated = false;
+
+        for (let i = 0; i < batchKeys.length; i++) {
+          const key = batchKeys[i];
+          const item = batchItems[i];
+          inFlight.delete(key);
+
+          const entry = result[key];
+          if (entry && !entry.rateLimited) {
+            next.set(key, entry);
+            retryCounts.delete(key);
+            mutated = true;
+          } else {
+            const attempts = (retryCounts.get(key) ?? 0) + 1;
+            retryCounts.set(key, attempts);
+            if (attempts <= MAX_RETRIES) {
+              retryBuffer.push({ key, item });
             } else {
-              const attempts = (retryCountsRef.current.get(reqItem.itemCode) ?? 0) + 1;
-              retryCountsRef.current.set(reqItem.itemCode, attempts);
-              if (attempts <= MAX_RETRIES) {
-                hadUnresolved = true;
-              } else {
-                // Max retries reached — mark unavailable cleanly without permanent infinite retries
-                resolvedEntries.push([reqItem.itemCode, { avgPrice30d: null, sampleDays: 0 }]);
-              }
+              next.set(key, {
+                avgPrice30d: null,
+                sampleDays: 0,
+                rateLimited: Boolean(entry?.rateLimited),
+              });
+              mutated = true;
             }
           }
+        }
 
-          if (resolvedEntries.length > 0) {
-            setCache((prev) => {
-              const next = new Map(prev);
-              for (const [k, v] of resolvedEntries) next.set(k, v);
-              return next;
-            });
+        if (mutated) {
+          storeSnapshot = next;
+          notifyListeners();
+        }
+      } catch {
+        for (const k of batchKeys) inFlight.delete(k);
+        if (runGen !== generation) continue;
+
+        const next = new Map(storeSnapshot);
+        let mutated = false;
+        for (let i = 0; i < batchKeys.length; i++) {
+          const key = batchKeys[i];
+          const item = batchItems[i];
+          const attempts = (retryCounts.get(key) ?? 0) + 1;
+          retryCounts.set(key, attempts);
+          if (attempts <= MAX_RETRIES) {
+            retryBuffer.push({ key, item });
+          } else {
+            next.set(key, { avgPrice30d: null, sampleDays: 0, rateLimited: true });
+            mutated = true;
           }
-        } catch {
-          if (controller.signal.aborted) return;
-          hadUnresolved = true;
-          break;
         }
-        if (i + BATCH_SIZE < missing.length) {
-          await waitMs(INTER_BATCH_DELAY_MS);
+        if (mutated) {
+          storeSnapshot = next;
+          notifyListeners();
         }
       }
 
-      if (hadUnresolved && !controller.signal.aborted) {
-        retryTimer = window.setTimeout(() => {
-          if (!controller.signal.aborted) setRetryTick((t) => t + 1);
-        }, RETRY_DELAY_MS);
+      if (pendingQueue.size > 0) {
+        await sleep(INTER_BATCH_DELAY_MS);
       }
-    })();
+    }
+  } finally {
+    pumpRunning = false;
+    if (pendingQueue.size > 0) {
+      schedulePump(INTER_BATCH_DELAY_MS);
+    } else if (retryBuffer.length > 0) {
+      scheduleRetry(retryBuffer);
+    }
+  }
+}
 
-    return () => {
-      controller.abort();
-      if (retryTimer != null) window.clearTimeout(retryTimer);
-    };
-  }, [missingKey]);
+function schedulePump(delayMs = INITIAL_DELAY_MS) {
+  if (pumpRunning || pumpScheduled || pendingQueue.size === 0) return;
+  pumpScheduled = true;
+  if (pumpTimer != null) window.clearTimeout(pumpTimer);
+  pumpTimer = window.setTimeout(() => {
+    pumpScheduled = false;
+    pumpTimer = null;
+    void pumpQueue();
+  }, delayMs);
+}
+
+/** Reset shared client benchmark cache (called on explicit manual refresh). */
+export function clearBenchmarkCache() {
+  generation += 1;
+  pendingQueue.clear();
+  inFlight.clear();
+  retryCounts.clear();
+  if (pumpTimer != null) {
+    window.clearTimeout(pumpTimer);
+    pumpTimer = null;
+  }
+  if (retryTimer != null) {
+    window.clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  pumpScheduled = false;
+  storeSnapshot = new Map();
+  notifyListeners();
+}
+
+/**
+ * Lazily batch-fetches and shares 30-day exact-variant historical averages via a
+ * single-flight serialized queue (Option A parity with ItemInspector).
+ */
+export function useBenchmarks(items: ReadonlyArray<BenchmarkTargetItem>) {
+  const cache = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  useEffect(() => {
+    let added = false;
+    for (const item of items) {
+      if (!item.itemCode || !item.itemMainType) continue;
+      const key = benchmarkKeyOf(item);
+      const cached = storeSnapshot.get(key);
+      if (cached && !cached.rateLimited) continue;
+      if (inFlight.has(key) || pendingQueue.has(key)) continue;
+      if ((retryCounts.get(key) ?? 0) > MAX_RETRIES) continue;
+
+      pendingQueue.set(key, {
+        itemCode: item.itemCode,
+        itemMainType: item.itemMainType,
+        itemSubType: item.itemSubType ?? null,
+        extra: item.extra ?? null,
+      });
+      added = true;
+    }
+    if (added) {
+      schedulePump(INITIAL_DELAY_MS);
+    }
+  }, [items, cache]);
 
   return cache;
 }
