@@ -1,9 +1,11 @@
 import { Bookmark, BookmarkCheck, RefreshCw } from "lucide-react";
 import { getCategoryLabelZhTw } from "../../shared/categories.ts";
 import type { GroupedItem } from "../../shared/types.ts";
+import { useBenchmarks } from "../hooks/useBenchmarks.ts";
 import type { SortDirection, TableSortColumn } from "../hooks/useMarketSearch.ts";
 import type { BilingualDictionary } from "../lib/dictionary.ts";
 import { formatMesoCompact, formatMesoExact } from "../lib/format.ts";
+import { AvgSpreadBadge } from "./AvgSpreadBadge.tsx";
 import { ItemThumb } from "./ItemThumb.tsx";
 import { StatBadges } from "./StatBadges.tsx";
 
@@ -55,6 +57,7 @@ export function MarketCardList({
   dict,
 }: MarketCardListProps) {
   const sortSelectValue = `${sortCol}:${sortDir}`;
+  const benchmarkMap = useBenchmarks(items);
 
   return (
     <div className="space-y-3">
@@ -260,8 +263,8 @@ export function MarketCardList({
                     </div>
                   </div>
 
-                  {/* Right Info inside primary button: Dual-line Price + Stock */}
-                  <div className="flex shrink-0 items-center gap-3.5">
+                  {/* Right Info inside primary button: Dual-line Price + 30d Avg Diff + Stock */}
+                  <div className="flex shrink-0 items-center gap-3">
                     <div className="tabular-nums text-right leading-tight">
                       <div
                         className="text-base font-bold"
@@ -278,6 +281,11 @@ export function MarketCardList({
                         </div>
                       )}
                     </div>
+
+                    <AvgSpreadBadge
+                      currentPrice={item.minPrice}
+                      benchmark={benchmarkMap.get(item.itemCode)}
+                    />
 
                     <span
                       className="tabular-nums whitespace-nowrap text-xs font-medium"

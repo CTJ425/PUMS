@@ -30,8 +30,10 @@ import {
   type SpotlightVariant,
 } from "../../shared/spotlight.ts";
 import { fetchJobSpotlight } from "../lib/api.ts";
+import { useBenchmarks } from "../hooks/useBenchmarks.ts";
 import type { BilingualDictionary } from "../lib/dictionary.ts";
 import { formatMesoCompact, formatMesoExact, formatRelativeTime } from "../lib/format.ts";
+import { AvgSpreadBadge } from "./AvgSpreadBadge.tsx";
 import { ItemThumb } from "./ItemThumb.tsx";
 
 export type SpotlightSortCol = "minPrice" | "numericMetric" | "onSaleCount";
@@ -204,6 +206,17 @@ export function JobSpotlightPanel({
       return (a.minPrice - b.minPrice) * factor || b.onSaleCount - a.onSaleCount;
     });
   }, [activeData, job, slot, pirateStatFilter, sortCol, sortDir]);
+
+  const benchmarkTargets = useMemo(
+    () =>
+      visibleVariants.map((v) => ({
+        itemCode: v.itemCode,
+        itemMainType: v.mainType,
+        itemSubType: v.subType,
+      })),
+    [visibleVariants],
+  );
+  const benchmarkMap = useBenchmarks(benchmarkTargets);
 
   const sortOptions: Array<{ col: SpotlightSortCol; label: string }> = [
     { col: "minPrice", label: "最低單價" },
@@ -545,9 +558,9 @@ export function JobSpotlightPanel({
                   className="flex w-full min-w-0 flex-1 items-start gap-3 overflow-hidden text-left"
                 >
                   <ItemThumb src={iconUrl} alt={zhTw} />
-                  <div className="min-w-0 flex-1 space-y-2">
-                    {/* Header line: Item Name + Potential Tier + Rule Summary + Positive Status Badges */}
-                    <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    {/* Row 1: 物品名稱 */}
+                    <div className="flex flex-wrap items-baseline gap-2">
                       <span
                         className="text-[15px] font-bold leading-snug"
                         style={{ color: "var(--text-primary)" }}
@@ -562,6 +575,10 @@ export function JobSpotlightPanel({
                           {subtitle}
                         </span>
                       )}
+                    </div>
+
+                    {/* Row 2: 潛能狀態(罕見等) ・ 總%數/強化重點 ・ 可用捲 ・ 加工 (・已衝) */}
+                    <div className="flex flex-wrap items-center gap-1.5">
                       {variant.gradeLabel && (
                         <span
                           className="rounded border px-1.5 py-0.5 text-[11px] font-semibold"
@@ -587,19 +604,28 @@ export function JobSpotlightPanel({
                           : `${variant.metricLabel} ${variant.metricValue}`}
                       </span>
 
-                      {/* Positive-only Status Pills: Scroll Slots / Scrolled / Crafted */}
-                      {meta.upgradeRemaining != null && meta.upgradeRemaining > 0 && (
+                      {meta.upgradeRemaining != null && (
                         <span
                           className="tabular-nums rounded border px-1.5 py-0.5 text-[11px] font-semibold"
                           style={{
-                            borderColor: "color-mix(in srgb, #0284c7 35%, transparent)",
-                            backgroundColor: "color-mix(in srgb, #0284c7 10%, transparent)",
-                            color: "var(--text-primary)",
+                            borderColor:
+                              meta.upgradeRemaining > 0
+                                ? "color-mix(in srgb, #0284c7 35%, transparent)"
+                                : "var(--border)",
+                            backgroundColor:
+                              meta.upgradeRemaining > 0
+                                ? "color-mix(in srgb, #0284c7 10%, transparent)"
+                                : "var(--bg-canvas)",
+                            color:
+                              meta.upgradeRemaining > 0
+                                ? "var(--text-primary)"
+                                : "var(--text-secondary)",
                           }}
                         >
                           可用 {meta.upgradeRemaining} 卷
                         </span>
                       )}
+
                       {meta.scrollApplied != null && meta.scrollApplied > 0 ? (
                         <span
                           className="tabular-nums rounded border px-1.5 py-0.5 text-[11px] font-semibold"
@@ -626,6 +652,7 @@ export function JobSpotlightPanel({
                           </span>
                         )
                       )}
+
                       {meta.isCrafted && (
                         <span
                           className="rounded border px-1.5 py-0.5 text-[11px] font-semibold"
@@ -640,7 +667,7 @@ export function JobSpotlightPanel({
                       )}
                     </div>
 
-                    {/* Potential Lines */}
+                    {/* Row 3: 潛能數值 */}
                     {variant.potentials.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1 text-xs">
                         <span
@@ -665,7 +692,7 @@ export function JobSpotlightPanel({
                       </div>
                     )}
 
-                    {/* Equipment Non-Zero Capabilities 小字卡 */}
+                    {/* Row 4: 能力 */}
                     {meta.stats.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1 text-xs">
                         <span
@@ -692,8 +719,8 @@ export function JobSpotlightPanel({
                   </div>
                 </button>
 
-                {/* Right Price, Stock & Track CTA */}
-                <div className="flex shrink-0 items-center gap-3 sm:gap-4">
+                {/* Right Price, 30d Avg Diff, Stock & Track CTA */}
+                <div className="flex shrink-0 items-center gap-3">
                   <div className="tabular-nums text-right leading-tight">
                     <div
                       className="text-base font-bold"
@@ -710,6 +737,11 @@ export function JobSpotlightPanel({
                       </div>
                     )}
                   </div>
+
+                  <AvgSpreadBadge
+                    currentPrice={variant.minPrice}
+                    benchmark={benchmarkMap.get(variant.itemCode)}
+                  />
 
                   <span
                     className="tabular-nums whitespace-nowrap text-xs font-medium"

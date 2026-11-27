@@ -11,6 +11,8 @@ import type {
   SpotlightStatOp,
 } from "../../shared/spotlight.ts";
 import type {
+  BenchmarkEntry,
+  BenchmarksResponse,
   CategoriesResponse,
   ExtraRecord,
   GameInfoItemsFile,
@@ -275,4 +277,24 @@ export async function fetchJobSpotlight(
     statPct: String(statPct),
   });
   return fetchJson<SpotlightResponse>(`/api/market/spotlight?${qs.toString()}`);
+}
+
+export async function fetchMarketBenchmarks(
+  items: ReadonlyArray<{
+    itemCode: string;
+    itemMainType: string;
+    itemSubType?: string | null;
+  }>,
+  signal?: AbortSignal,
+): Promise<Record<string, BenchmarkEntry>> {
+  if (items.length === 0) return {};
+  const tokens = items.map(
+    (it) => `${it.itemMainType}:${it.itemSubType || "_"}:${it.itemCode}`,
+  );
+  const qs = new URLSearchParams({ items: tokens.join(",") });
+  const res = await fetchJson<BenchmarksResponse>(
+    `/api/market/benchmarks?${qs.toString()}`,
+    signal ? { signal } : undefined,
+  );
+  return res.benchmarks ?? {};
 }

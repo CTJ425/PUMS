@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Plus, SlidersHorizontal } from "lucide-react";
-import { getCategoryLabelZhTw } from "../../shared/categories.ts";
+import { findCategoryPath, getCategoryLabelZhTw } from "../../shared/categories.ts";
 import {
   ALL_STAT_PERCENT_CODE,
   MAX_OPTION_FILTERS,
@@ -56,12 +56,26 @@ export function CategorySidebar({
   onChangeOptionFilters,
   onOpenOptionsDialog,
 }: CategorySidebarProps) {
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set(["EQUIPMENT", "WEAPON"]));
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const [slot1Code, setSlot1Code] = useState<number>(10011);
   const [slot2Code, setSlot2Code] = useState<number>(ALL_STAT_PERCENT_CODE);
   const [slot1Draft, setSlot1Draft] = useState<DraftRange>({ min: "", max: "" });
   const [slot2Draft, setSlot2Draft] = useState<DraftRange>({ min: "", max: "" });
   const debounceRef = useRef<number | null>(null);
+
+  // Auto-expand ancestors only if a deep category was selected via URL/external action
+  useEffect(() => {
+    if (!selectedCategory) return;
+    const trail = findCategoryPath(categories, selectedCategory);
+    if (!trail || trail.length <= 1) return;
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      for (let i = 0; i < trail.length - 1; i++) {
+        next.add(trail[i].value);
+      }
+      return next;
+    });
+  }, [categories, selectedCategory]);
 
   const gradeFilter = optionFilters.find((f) => f.code === POTENTIAL_GRADE_CODE);
 

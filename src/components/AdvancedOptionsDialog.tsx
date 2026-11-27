@@ -131,9 +131,9 @@ export function AdvancedOptionsDialog({
         onClose();
       }}
     >
-      <div className="flex max-h-[85dvh] flex-col">
+      <div className="flex h-[min(85dvh,700px)] w-[min(92vw,44rem)] flex-col overflow-hidden">
         <div
-          className="flex items-center justify-between border-b px-4 py-3"
+          className="flex shrink-0 items-center justify-between border-b px-4 py-3"
           style={{ borderColor: "var(--border)" }}
         >
           <h2 id="adv-options-title" className="text-base font-bold">
@@ -152,7 +152,7 @@ export function AdvancedOptionsDialog({
 
         {/* Keyword search bar across all 67 official options */}
         <div
-          className="border-b px-4 py-2.5"
+          className="shrink-0 border-b px-4 py-2.5"
           style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
         >
           <div className="relative">
@@ -191,7 +191,7 @@ export function AdvancedOptionsDialog({
 
         {!searchQuery.trim() && (
           <div
-            className="flex flex-nowrap gap-1 overflow-x-auto border-b px-4 pt-2"
+            className="flex shrink-0 flex-nowrap gap-1 overflow-x-auto border-b px-4 pt-2"
             style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-subtle)" }}
             role="tablist"
             aria-label="條件分組"
@@ -209,10 +209,7 @@ export function AdvancedOptionsDialog({
                   role="tab"
                   tabIndex={active ? 0 : -1}
                   aria-selected={active}
-                  onClick={(e) => {
-                    setActiveGroup(g.key);
-                    e.currentTarget.scrollIntoView({ block: "nearest", inline: "nearest" });
-                  }}
+                  onClick={() => setActiveGroup(g.key)}
                   onKeyDown={(e) => {
                     if (
                       e.key !== "ArrowRight" &&
@@ -235,7 +232,6 @@ export function AdvancedOptionsDialog({
                     setActiveGroup(nextGroup);
                     const nextBtn = document.getElementById(`adv-tab-${nextGroup}`);
                     nextBtn?.focus();
-                    nextBtn?.scrollIntoView({ block: "nearest", inline: "nearest" });
                   }}
                   className="shrink-0 px-3 py-2 text-xs font-semibold transition-colors"
                   style={{
@@ -254,8 +250,9 @@ export function AdvancedOptionsDialog({
           role={searchQuery.trim() ? "region" : "tabpanel"}
           aria-labelledby={searchQuery.trim() ? undefined : `adv-tab-${activeGroup}`}
           aria-label={searchQuery.trim() ? "能力搜尋結果" : undefined}
-          className="grid flex-1 grid-cols-1 gap-2 overflow-y-auto p-4 sm:grid-cols-2"
+          className="min-h-0 flex-1 overflow-y-auto p-4"
         >
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           {visibleDefs.length === 0 ? (
             <p className="col-span-full py-6 text-center text-xs" style={{ color: "var(--text-secondary)" }}>
               找不到符合「{searchQuery}」的能力項目。
@@ -271,7 +268,7 @@ export function AdvancedOptionsDialog({
               return (
                 <div
                   key={def.code}
-                  className="flex flex-col justify-between gap-2 rounded-lg border p-2.5 text-xs"
+                  className="flex min-w-0 flex-col justify-between gap-2 rounded-lg border p-2.5 text-xs"
                   style={{
                     borderColor: current ? "var(--accent)" : "var(--border)",
                     backgroundColor: "var(--bg-canvas)",
@@ -353,7 +350,7 @@ export function AdvancedOptionsDialog({
                             upsertFilter(def.code, { code: def.code, min, max });
                           }
                         }}
-                        className="tabular-nums w-full rounded border px-2 py-1"
+                        className="tabular-nums min-w-0 flex-1 rounded border px-2 py-1"
                         style={{
                           borderColor: "var(--border)",
                           backgroundColor: "var(--bg-surface)",
@@ -378,7 +375,7 @@ export function AdvancedOptionsDialog({
                             upsertFilter(def.code, { code: def.code, min, max });
                           }
                         }}
-                        className="tabular-nums w-full rounded border px-2 py-1"
+                        className="tabular-nums min-w-0 flex-1 rounded border px-2 py-1"
                         style={{
                           borderColor: "var(--border)",
                           backgroundColor: "var(--bg-surface)",
@@ -396,10 +393,11 @@ export function AdvancedOptionsDialog({
               );
             })
           )}
+          </div>
         </div>
 
         <div
-          className="flex flex-wrap items-center justify-between gap-2 border-t px-4 py-3"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t px-4 py-3"
           style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
         >
           <span className="text-xs" style={{ color: "var(--negative)" }}>

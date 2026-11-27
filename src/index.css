@@ -176,7 +176,11 @@ body {
 }
 
 /* Native <dialog> modal scroll containment (modern-web-guidance) */
+dialog[open],
 dialog:modal {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
   max-width: min(92vw, 48rem);
   max-height: 88dvh;
   margin: auto;

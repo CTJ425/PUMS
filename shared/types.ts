@@ -152,3 +152,12 @@ export interface PriceSnapshotSummary {
   max_price: number | null;
   captured_at: string;
 }
+
+export interface BenchmarkEntry {
+  avgPrice30d: number | null;
+  sampleDays: number;
+}
+
+export interface BenchmarksResponse {
+  benchmarks: Record<string, BenchmarkEntry>;
+}
