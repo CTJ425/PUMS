@@ -293,12 +293,75 @@ async function discoverGameinfoItemsUrl(env: PagesEnv): Promise<string> {
   return fallbackPath.startsWith("http") ? fallbackPath : `${UPSTREAM_BASE}${fallbackPath}`;
 }
 
+export async function handleImageProxy(
+  request: Request,
+  ctx: WaitUntilContext,
+): Promise<Response> {
+  if (request.method !== "GET") {
+    return jsonResponse({ error: "Method not allowed" }, 405);
+  }
+  const reqUrl = new URL(request.url);
+  const file = reqUrl.searchParams.get("file")?.trim() ?? "";
+  if (
+    !file ||
+    file.length > 180 ||
+    file.includes("/") ||
+    file.includes("\\") ||
+    file.includes("..") ||
+    file.includes("?") ||
+    file.includes("#") ||
+    file.includes("\0") ||
+    !/\.(png|webp|jpe?g)$/i.test(file)
+  ) {
+    return jsonResponse({ error: "Invalid image filename" }, 400);
+  }
+
+  const cache = (caches as unknown as { default?: Cache }).default;
+  const cacheKey = new Request(
+    new URL(`/api/dict/image?file=${encodeURIComponent(file)}`, request.url).toString(),
+    { method: "GET" },
+  );
+  if (cache) {
+    const hit = await cache.match(cacheKey);
+    if (hit) return hit;
+  }
+
+  const upstreamUrl = `${UPSTREAM_BASE}/images/items/${encodeURIComponent(file)}`;
+  const res = await fetch(upstreamUrl, {
+    method: "GET",
+    headers: {
+      "User-Agent": "PUMS-Market-Companion/1.0",
+    },
+  });
+  const contentType = res.headers.get("content-type") ?? "";
+  if (!res.ok || !contentType.toLowerCase().startsWith("image/")) {
+    return jsonResponse({ error: "Image not found" }, 404);
+  }
+
+  const response = new Response(res.body, {
+    status: 200,
+    headers: {
+      "Content-Type": contentType,
+      "Cache-Control": "public, max-age=604800, immutable",
+      "X-Proxy-Cache": "MISS",
+    },
+  });
+
+  if (cache) {
+    ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  }
+  return response;
+}
+
 export async function handleDictProxy(
   name: string,
   request: Request,
   env: PagesEnv,
   ctx: WaitUntilContext,
 ): Promise<Response> {
+  if (name === "image") {
+    return handleImageProxy(request, ctx);
+  }
   if (request.method !== "GET") {
     return jsonResponse({ error: "Method not allowed" }, 405);
   }

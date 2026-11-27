@@ -3,8 +3,6 @@ import type {
   NameLocaleDictionary,
 } from "../../shared/types.ts";
 
-const UPSTREAM_ORIGIN = "https://rebirth-maple.com";
-
 export function normalizeLookupText(text: string): string {
   return text.normalize("NFKC").replace(/\s+/g, "").toLowerCase();
 }
@@ -96,15 +94,13 @@ export class BilingualDictionary {
     const byCode = itemCode ? this.itemByCode.get(itemCode) : undefined;
     const byName = this.itemByKoCompact.get(compactKoKey(koName));
     const imgPath = byCode?.img ?? byName?.img;
+    let fileName = `${koName}.png`;
     if (imgPath) {
-      if (imgPath.startsWith("http")) return imgPath;
-      const encoded = imgPath
-        .split("/")
-        .map((seg) => (seg ? encodeURIComponent(seg) : ""))
-        .join("/");
-      return `${UPSTREAM_ORIGIN}${encoded}`;
+      const cleanPath = imgPath.replace(/^https?:\/\/[^/]+/i, "").replace(/^\/images\/items\//, "");
+      const base = cleanPath.split("/").pop();
+      if (base) fileName = base;
     }
-    return `${UPSTREAM_ORIGIN}/images/items/${encodeURIComponent(koName)}.png`;
+    return `/api/dict/image?file=${encodeURIComponent(fileName)}`;
   }
 
   resolveSearch(rawQuery: string, maxCandidates = 20): {

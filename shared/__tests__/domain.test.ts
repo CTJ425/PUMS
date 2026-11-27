@@ -15,6 +15,7 @@ import {
 } from "../extraKeys.ts";
 import { canonicalizeItemKey, floor15MinBucket } from "../itemKey.ts";
 import { FALLBACK_CATEGORY_TREE, resolveCategoryApiParams } from "../categories.ts";
+import { formatRelativeTime } from "../../src/lib/format.ts";
 
 describe("optionCodes (67 official codes)", () => {
   it("contains exactly 67 official 5-digit codes", () => {
@@ -132,5 +133,21 @@ describe("categories mapping", () => {
       requiresSubtype: false,
       supportsOptionFilters: true,
     });
+  });
+});
+
+describe("formatRelativeTime", () => {
+  it("normalizes KST-shifted upstream epoch-ms timestamps", () => {
+    const now = Date.now();
+    const kstTwoMinsAgo = String(now + 9 * 3600 * 1000 - 2 * 60 * 1000);
+    expect(formatRelativeTime(kstTwoMinsAgo)).toBe("2 分前");
+
+    const kstJustNow = String(now + 9 * 3600 * 1000 - 15 * 1000);
+    expect(formatRelativeTime(kstJustNow)).toBe("剛剛");
+  });
+
+  it("keeps standard UTC ISO timestamps untouched", () => {
+    const fiveMinsAgoIso = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    expect(formatRelativeTime(fiveMinsAgoIso)).toBe("5 分前");
   });
 });

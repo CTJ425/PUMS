@@ -42,20 +42,26 @@ export function formatSpreadPercent(current: number | null | undefined, baseline
   };
 }
 
+const KST_OFFSET_MS = 9 * 3600 * 1000;
+
 export function formatRelativeTime(isoOrEpoch: string | number | null | undefined): string {
   if (!isoOrEpoch) return "—";
-  const ts =
-    typeof isoOrEpoch === "number"
-      ? isoOrEpoch
-      : /^\d+$/.test(isoOrEpoch)
-        ? Number(isoOrEpoch)
-        : Date.parse(isoOrEpoch);
+  const isNumericEpoch =
+    typeof isoOrEpoch === "number" ||
+    (typeof isoOrEpoch === "string" && /^\d+$/.test(isoOrEpoch));
+  let ts = isNumericEpoch ? Number(isoOrEpoch) : Date.parse(String(isoOrEpoch));
   if (!Number.isFinite(ts)) return "—";
-  // Upstream timestamps can be ~2026 epoch ms
-  const diffSec = Math.round((Date.now() - ts) / 1000);
-  if (Math.abs(diffSec) < 60) return "剛剛";
-  if (diffSec > 0 && diffSec < 3600) return `${Math.floor(diffSec / 60)} 分前`;
-  if (diffSec > 0 && diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小時前`;
-  if (diffSec > 0 && diffSec < 86400 * 30) return `${Math.floor(diffSec / 86400)} 天前`;
+
+  // Upstream market epoch-ms fields (latestCreatedAt / createdAt) are shifted by KST (UTC+9)
+  const now = Date.now();
+  if (isNumericEpoch && ts - now > 60_000 && ts - now <= 10 * 3600 * 1000) {
+    ts -= KST_OFFSET_MS;
+  }
+
+  const diffSec = Math.round((now - ts) / 1000);
+  if (diffSec < 60) return "剛剛";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小時前`;
+  if (diffSec < 86400 * 30) return `${Math.floor(diffSec / 86400)} 天前`;
   return new Date(ts).toLocaleDateString("zh-TW");
 }
