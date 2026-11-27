@@ -12,6 +12,7 @@ import {
   decodePotentials,
   matchesTargetExtra,
   normalizeExtra,
+  parseEquipmentMetadata,
 } from "../extraKeys.ts";
 import { canonicalizeItemKey, floor15MinBucket } from "../itemKey.ts";
 import { FALLBACK_CATEGORY_TREE, resolveCategoryApiParams } from "../categories.ts";
@@ -149,5 +150,38 @@ describe("formatRelativeTime", () => {
   it("keeps standard UTC ISO timestamps untouched", () => {
     const fiveMinsAgoIso = new Date(Date.now() - 5 * 60 * 1000).toISOString();
     expect(formatRelativeTime(fiveMinsAgoIso)).toBe("5 分前");
+  });
+});
+
+describe("parseEquipmentMetadata", () => {
+  it("extracts ordered stats, scroll slots, scrolled count, and maker crafting gems", () => {
+    const weaponExtra = {
+      c12: "5",
+      e2: "7",
+      e1: "5",
+      e3: "0",
+      m2: "1",
+      m1: { "1": "nijclcwqgf25w", "2": "nijclcwqgf25w", "3": "nijclcwqgf25w" },
+      b1: "5",
+      c1: "103",
+      c3: "0",
+    };
+    const meta = parseEquipmentMetadata(weaponExtra);
+    expect(meta.stats).toEqual(["物攻 +103", "STR +5", "攻速 5"]);
+    expect(meta.upgradeRemaining).toBe(0);
+    expect(meta.scrollApplied).toBe(5);
+    expect(meta.scrollAttempts).toBe(7);
+    expect(meta.isCrafted).toBe(true);
+    expect(meta.makerGemCodes).toEqual([
+      "nijclcwqgf25w",
+      "nijclcwqgf25w",
+      "nijclcwqgf25w",
+    ]);
+
+    const cleanCape = parseEquipmentMetadata({ c3: "28", c4: "35", e3: "5" });
+    expect(cleanCape.stats).toEqual(["物防 +28", "魔防 +35"]);
+    expect(cleanCape.upgradeRemaining).toBe(5);
+    expect(cleanCape.scrollApplied).toBeNull();
+    expect(cleanCape.isCrafted).toBe(false);
   });
 });

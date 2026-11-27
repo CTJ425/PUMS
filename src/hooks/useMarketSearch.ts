@@ -33,7 +33,7 @@ export function useMarketSearch(dict: BilingualDictionary) {
   const [pickedKoName, setPickedKoName] = useState<string | null>(null);
   const [submittedMultiSearch, setSubmittedMultiSearch] = useState(false);
   const [optionFilters, setOptionFilters] = useState<SelectedOptionFilter[]>([]);
-  const [pageSize, setPageSize] = useState(20);
+  const pageSize = 20;
 
   const [items, setItems] = useState<GroupedItem[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -247,18 +247,6 @@ export function useMarketSearch(dict: BilingualDictionary) {
     });
   }, [items, sortCol, sortDir]);
 
-  const toggleSort = useCallback(
-    (col: TableSortColumn) => {
-      if (col === sortCol) {
-        setSortDir((d) => (d === "ascending" ? "descending" : "ascending"));
-      } else {
-        setSortCol(col);
-        setSortDir("ascending");
-      }
-    },
-    [sortCol],
-  );
-
   const selectCategory = useCallback((val: string | null) => {
     setSelectedCategory(val);
     setOptionFilters([]);
@@ -296,8 +284,6 @@ export function useMarketSearch(dict: BilingualDictionary) {
     searchResolution,
     optionFilters,
     setOptionFilters,
-    pageSize,
-    setPageSize,
     sortedItems,
     hasNext,
     loading,
@@ -305,7 +291,6 @@ export function useMarketSearch(dict: BilingualDictionary) {
     error,
     sortCol,
     sortDir,
-    toggleSort,
     setSort: (col: TableSortColumn, dir: SortDirection) => {
       setSortCol(col);
       setSortDir(dir);

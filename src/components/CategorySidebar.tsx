@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { ChevronDown, ChevronRight, Plus } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, Plus, SlidersHorizontal } from "lucide-react";
 import { getCategoryLabelZhTw } from "../../shared/categories.ts";
 import {
   ALL_STAT_PERCENT_CODE,
@@ -9,86 +9,34 @@ import {
 } from "../../shared/optionCodes.ts";
 import type { CategoryNode } from "../../shared/types.ts";
 
-export type JobShortcutId = "warrior" | "archer" | "magician" | "thief" | "pirate";
-
-export interface JobShortcutConfig {
-  id: JobShortcutId;
-  pillLabel: string;
-  chipLabel: string;
-  color: string;
-  attCode: number;
-  attLabel: string;
-  pctCode: number;
-  pctLabel: string;
-}
-
-export const JOB_SHORTCUTS: readonly JobShortcutConfig[] = [
-  {
-    id: "warrior",
-    pillLabel: "劍士 STR",
-    chipLabel: "劍士 STR",
-    color: "#E84C2B",
-    attCode: 10011,
-    attLabel: "物攻",
-    pctCode: 20101,
-    pctLabel: "STR %",
-  },
-  {
-    id: "archer",
-    pillLabel: "弓箭手 DEX",
-    chipLabel: "弓箭手 DEX",
-    color: "#2E9E47",
-    attCode: 10011,
-    attLabel: "物攻",
-    pctCode: 20102,
-    pctLabel: "DEX %",
-  },
-  {
-    id: "magician",
-    pillLabel: "法師 INT",
-    chipLabel: "法師 INT",
-    color: "#2B8CE8",
-    attCode: 10012,
-    attLabel: "魔攻",
-    pctCode: 20103,
-    pctLabel: "INT %",
-  },
-  {
-    id: "thief",
-    pillLabel: "盜賊 LUK",
-    chipLabel: "盜賊 LUK",
-    color: "#C78A1A",
-    attCode: 10011,
-    attLabel: "物攻",
-    pctCode: 20104,
-    pctLabel: "LUK %",
-  },
-  {
-    id: "pirate",
-    pillLabel: "海盜",
-    chipLabel: "海盜",
-    color: "#7C3AED",
-    attCode: 10011,
-    attLabel: "物攻",
-    pctCode: 20101,
-    pctLabel: "STR/DEX %",
-  },
-] as const;
-
-export const JOB_SHORTCUT_MAP = new Map<JobShortcutId, JobShortcutConfig>(
-  JOB_SHORTCUTS.map((j) => [j.id, j]),
-);
-
 const POTENTIAL_GRADE_CODE = 20301;
-const ALL_ATT_CODES = [10011, 10012] as const;
-const ALL_PCT_CODES = [20101, 20102, 20103, 20104, ALL_STAT_PERCENT_CODE] as const;
+
+const QUICK_METRIC_CHOICES: ReadonlyArray<{ code: number; label: string }> = [
+  { code: 10011, label: "物理攻擊力" },
+  { code: 10012, label: "魔法攻擊力" },
+  { code: ALL_STAT_PERCENT_CODE, label: "潛能全屬性 %" },
+  { code: 20101, label: "潛能 STR %" },
+  { code: 20102, label: "潛能 DEX %" },
+  { code: 20103, label: "潛能 INT %" },
+  { code: 20104, label: "潛能 LUK %" },
+  { code: 20149, label: "BOSS 傷害 %" },
+  { code: 20141, label: "無視防禦率 %" },
+  { code: 10001, label: "基礎 STR" },
+  { code: 10002, label: "基礎 DEX" },
+  { code: 10003, label: "基礎 INT" },
+  { code: 10004, label: "基礎 LUK" },
+  { code: 10035, label: "攻擊速度" },
+];
+
+interface DraftRange {
+  min: string;
+  max: string;
+}
 
 interface CategorySidebarProps {
   categories: CategoryNode[];
   selectedCategory: string | null;
   onSelectCategory: (val: string | null) => void;
-  activeJob: JobShortcutId | null;
-  onSelectJob: (job: JobShortcutId | null) => void;
   supportsOptionFilters: boolean;
   optionFilters: SelectedOptionFilter[];
   onChangeOptionFilters: (
@@ -103,85 +51,78 @@ export function CategorySidebar({
   categories,
   selectedCategory,
   onSelectCategory,
-  activeJob,
-  onSelectJob,
   supportsOptionFilters,
   optionFilters,
   onChangeOptionFilters,
   onOpenOptionsDialog,
 }: CategorySidebarProps) {
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(["EQUIPMENT", "WEAPON"]));
-  const [piratePctCode, setPiratePctCode] = useState<20101 | 20102>(20101);
+  const [slot1Code, setSlot1Code] = useState<number>(10011);
+  const [slot2Code, setSlot2Code] = useState<number>(ALL_STAT_PERCENT_CODE);
+  const [slot1Draft, setSlot1Draft] = useState<DraftRange>({ min: "", max: "" });
+  const [slot2Draft, setSlot2Draft] = useState<DraftRange>({ min: "", max: "" });
+  const debounceRef = useRef<number | null>(null);
 
-  const jobCfg = activeJob ? JOB_SHORTCUT_MAP.get(activeJob) ?? null : null;
-  const attCode = jobCfg?.attCode ?? 10011;
-  const attLabel = jobCfg?.attLabel ?? "物攻";
-  const pctCode =
-    activeJob === "pirate"
-      ? piratePctCode
-      : (jobCfg?.pctCode ?? ALL_STAT_PERCENT_CODE);
-  const pctLabel =
-    activeJob === "pirate"
-      ? "STR/DEX %"
-      : (jobCfg?.pctLabel ?? "主屬 %");
-
-  const attFilter = optionFilters.find((f) => f.code === attCode);
-  const pctFilter = optionFilters.find((f) => f.code === pctCode);
   const gradeFilter = optionFilters.find((f) => f.code === POTENTIAL_GRADE_CODE);
 
-  const updateRangeFilter = (
-    code: number,
-    bound: "min" | "max",
-    raw: string,
-    replaceCodes: readonly number[],
-  ) => {
-    const parsed = raw.trim() === "" ? undefined : Number(raw.trim());
-    const valid = parsed != null && Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
-
-    onChangeOptionFilters((prev) => {
-      const stripSet = new Set<number>(replaceCodes.filter((c) => c !== code));
-      const existing = prev.find((f) => f.code === code);
-      const nextMin = bound === "min" ? valid : existing?.min;
-      const nextMax = bound === "max" ? valid : existing?.max;
-      const base = prev.filter((f) => f.code !== code && !stripSet.has(f.code));
-
-      if (nextMin == null && nextMax == null) {
-        return base;
-      }
-      if (hasAllStatConflict(code, base.map((i) => i.code)) || base.length >= MAX_OPTION_FILTERS) {
-        return prev;
-      }
-      return [...base, { code, min: nextMin, max: nextMax }].toSorted((a, b) => a.code - b.code);
+  // Sync local draft strings whenever external filters change (chips removed, reset, or dialog applied)
+  useEffect(() => {
+    const f1 = optionFilters.find((f) => f.code === slot1Code);
+    setSlot1Draft({
+      min: f1?.min != null ? String(f1.min) : "",
+      max: f1?.max != null ? String(f1.max) : "",
     });
+    const f2 = optionFilters.find((f) => f.code === slot2Code);
+    setSlot2Draft({
+      min: f2?.min != null ? String(f2.min) : "",
+      max: f2?.max != null ? String(f2.max) : "",
+    });
+  }, [optionFilters, slot1Code, slot2Code]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current != null) window.clearTimeout(debounceRef.current);
+    };
+  }, []);
+
+  const commitSlotRange = useCallback(
+    (code: number, draft: DraftRange, replaceCode?: number) => {
+      const parseNum = (s: string) => {
+        const trimmed = s.trim();
+        if (!trimmed) return undefined;
+        const n = Number(trimmed);
+        return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : undefined;
+      };
+      const min = parseNum(draft.min);
+      const max = parseNum(draft.max);
+
+      onChangeOptionFilters((prev) => {
+        const stripSet = new Set<number>([code]);
+        if (replaceCode != null) stripSet.add(replaceCode);
+        const base = prev.filter((item) => !stripSet.has(item.code));
+        if (min == null && max == null) return base;
+        if (hasAllStatConflict(code, base.map((i) => i.code)) || base.length >= MAX_OPTION_FILTERS) {
+          return prev;
+        }
+        return [...base, { code, min, max }].toSorted((a, b) => a.code - b.code);
+      });
+    },
+    [onChangeOptionFilters],
+  );
+
+  const scheduleCommit = (code: number, nextDraft: DraftRange) => {
+    if (debounceRef.current != null) window.clearTimeout(debounceRef.current);
+    debounceRef.current = window.setTimeout(() => {
+      commitSlotRange(code, nextDraft);
+    }, 450);
   };
 
-  const handleJobToggle = (id: JobShortcutId) => {
-    const nextJob = activeJob === id ? null : id;
-    onSelectJob(nextJob);
-
-    if (!nextJob) return;
-    const nextCfg = JOB_SHORTCUT_MAP.get(nextJob)!;
-    const nextPctCode = nextJob === "pirate" ? piratePctCode : nextCfg.pctCode;
-
-    // Migrate active att / main stat % filters cleanly to the newly chosen job's option codes
-    onChangeOptionFilters((prev) => {
-      let migrated = prev;
-      const prevAtt = migrated.find((f) => f.code === 10011 || f.code === 10012);
-      if (prevAtt && prevAtt.code !== nextCfg.attCode) {
-        migrated = migrated
-          .filter((f) => f.code !== 10011 && f.code !== 10012)
-          .concat({ ...prevAtt, code: nextCfg.attCode });
-      }
-      const prevPct = migrated.find((f) =>
-        (ALL_PCT_CODES as readonly number[]).includes(f.code),
-      );
-      if (prevPct && prevPct.code !== nextPctCode) {
-        migrated = migrated
-          .filter((f) => !(ALL_PCT_CODES as readonly number[]).includes(f.code))
-          .concat({ ...prevPct, code: nextPctCode });
-      }
-      return migrated.toSorted((a, b) => a.code - b.code);
-    });
+  const commitImmediately = (code: number, nextDraft: DraftRange, replaceCode?: number) => {
+    if (debounceRef.current != null) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    commitSlotRange(code, nextDraft, replaceCode);
   };
 
   const toggleExpand = (val: string) => {
@@ -247,62 +188,109 @@ export function CategorySidebar({
     );
   };
 
+  const renderQuickSlot = (
+    slotIdx: 1 | 2,
+    code: number,
+    otherCode: number,
+    draft: DraftRange,
+    setCode: (c: number) => void,
+    setDraft: (d: DraftRange) => void,
+  ) => (
+    <div className="space-y-1.5">
+      <select
+        aria-label={`快速屬性條件 ${slotIdx}`}
+        value={code}
+        onChange={(e) => {
+          const nextCode = Number(e.target.value);
+          if (nextCode === otherCode) return;
+          setCode(nextCode);
+          commitImmediately(nextCode, draft, code);
+        }}
+        className="w-full rounded-md border px-2 py-1 text-xs font-medium"
+        style={{
+          borderColor: "var(--border)",
+          backgroundColor: "var(--bg-canvas)",
+          color: "var(--text-primary)",
+        }}
+      >
+        {QUICK_METRIC_CHOICES.filter((m) => m.code !== otherCode).map((m) => (
+          <option key={m.code} value={m.code}>
+            {m.label}
+          </option>
+        ))}
+      </select>
+
+      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-1.5">
+        <input
+          type="number"
+          min={0}
+          value={draft.min}
+          onChange={(e) => {
+            const next = { ...draft, min: e.target.value };
+            setDraft(next);
+            scheduleCommit(code, next);
+          }}
+          onBlur={() => commitImmediately(code, draft)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commitImmediately(code, draft);
+            }
+          }}
+          placeholder="最小"
+          aria-label={`屬性條件 ${slotIdx} 最小值`}
+          className="tabular-nums w-full rounded-md border px-2 py-1 text-center text-xs"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--bg-canvas)",
+            color: "var(--text-primary)",
+          }}
+        />
+        <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+          ~
+        </span>
+        <input
+          type="number"
+          min={0}
+          value={draft.max}
+          onChange={(e) => {
+            const next = { ...draft, max: e.target.value };
+            setDraft(next);
+            scheduleCommit(code, next);
+          }}
+          onBlur={() => commitImmediately(code, draft)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commitImmediately(code, draft);
+            }
+          }}
+          placeholder="最大"
+          aria-label={`屬性條件 ${slotIdx} 最大值`}
+          className="tabular-nums w-full rounded-md border px-2 py-1 text-center text-xs"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--bg-canvas)",
+            color: "var(--text-primary)",
+          }}
+        />
+      </div>
+    </div>
+  );
+
   return (
     <aside
-      aria-label="職業快捷、商品分類與動態屬性篩選"
-      className="w-full rounded-[10px] border lg:max-h-[calc(100dvh-158px)] lg:overflow-y-auto"
+      aria-label="商品分類與屬性篩選"
+      className="w-full shrink-0 rounded-[10px] border lg:sticky lg:top-[112px] lg:flex lg:max-h-[calc(100dvh-128px)] lg:w-[252px] lg:flex-col lg:overflow-hidden"
       style={{
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border)",
       }}
     >
-      {/* Section 1: 職業主屬快捷 */}
-      <section className="border-b p-3.5" style={{ borderColor: "var(--border)" }}>
-        <div className="mb-2.5 flex items-center justify-between">
-          <h2 className="text-xs font-bold tracking-wide" style={{ color: "var(--text-primary)" }}>
-            職業主屬快捷
-          </h2>
-          {activeJob && (
-            <button
-              type="button"
-              onClick={() => onSelectJob(null)}
-              className="text-[11px] font-medium hover:underline"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              清除
-            </button>
-          )}
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {JOB_SHORTCUTS.map((job) => {
-            const selected = activeJob === job.id;
-            return (
-              <button
-                key={job.id}
-                type="button"
-                aria-pressed={selected}
-                onClick={() => handleJobToggle(job.id)}
-                className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition-colors"
-                style={{
-                  backgroundColor: selected ? job.color : "var(--bg-surface)",
-                  borderColor: selected ? job.color : "var(--border)",
-                  color: selected ? "#ffffff" : "var(--text-primary)",
-                }}
-              >
-                <span
-                  className="h-2 w-2 rounded-full"
-                  style={{ backgroundColor: selected ? "#ffffff" : job.color }}
-                  aria-hidden="true"
-                />
-                <span>{job.pillLabel}</span>
-              </button>
-            );
-          })}
-        </div>
-      </section>
-
-      {/* Section 2: 商品分類 */}
-      <section className="border-b p-3.5" style={{ borderColor: "var(--border)" }}>
+      {/* Section 1: Category Tree */}
+      <section className="flex min-h-0 flex-1 flex-col p-3.5">
         <div className="mb-2 flex items-center justify-between">
           <h2 className="text-xs font-bold tracking-wide" style={{ color: "var(--text-primary)" }}>
             商品分類
@@ -314,11 +302,11 @@ export function CategorySidebar({
               className="text-[11px] font-medium hover:underline"
               style={{ color: "var(--text-secondary)" }}
             >
-              全部
+              回到全部
             </button>
           )}
         </div>
-        <ul className="max-h-72 space-y-0.5 overflow-y-auto pr-0.5">
+        <ul className="min-h-0 flex-1 space-y-0.5 overflow-y-auto pr-0.5">
           <li>
             <button
               type="button"
@@ -338,242 +326,85 @@ export function CategorySidebar({
         </ul>
       </section>
 
-      {/* Section 3: 動態屬性條件 */}
-      <section className="p-3.5">
-        <div className="mb-2.5 flex items-center justify-between">
-          <h2 className="text-xs font-bold tracking-wide" style={{ color: "var(--text-primary)" }}>
-            動態屬性條件
-          </h2>
-          <span className="tabular-nums text-[11px]" style={{ color: "var(--text-secondary)" }}>
-            {optionFilters.length}/{MAX_OPTION_FILTERS}
-          </span>
-        </div>
+      {/* Section 2: Dynamic Option Filters (auto-collapsed on non-equipment categories) */}
+      <section
+        className="shrink-0 border-t p-3.5"
+        style={{ borderColor: "var(--border)" }}
+        aria-label="屬性篩選"
+      >
+        {!supportsOptionFilters ? (
+          <div className="flex items-start gap-2 text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+            <SlidersHorizontal size={13} className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span>選擇武器／防具／飾品子分類後，可設定能力與潛能條件。</span>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xs font-bold tracking-wide" style={{ color: "var(--text-primary)" }}>
+                裝備屬性篩選
+              </h2>
+              <span className="tabular-nums text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                {optionFilters.length}/{MAX_OPTION_FILTERS}
+              </span>
+            </div>
 
-        <div className={`space-y-3 ${!supportsOptionFilters ? "opacity-55" : ""}`}>
-          {/* Primary Attack Power */}
-          <div>
-            <div className="mb-1 flex items-center justify-between">
+            {/* Potential Grade Dropdown */}
+            <div className="flex items-center justify-between gap-2">
               <label
-                htmlFor="sidebar-att-min"
-                className="text-xs font-medium"
+                htmlFor="sidebar-pot-grade"
+                className="shrink-0 text-xs font-medium"
                 style={{ color: "var(--text-primary)" }}
               >
-                {attLabel}
+                潛能階級
               </label>
-            </div>
-            <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-1.5">
-              <div>
-                <input
-                  id="sidebar-att-min"
-                  type="number"
-                  min={0}
-                  disabled={!supportsOptionFilters}
-                  value={attFilter?.min ?? ""}
-                  onChange={(e) =>
-                    updateRangeFilter(attCode, "min", e.target.value, ALL_ATT_CODES)
-                  }
-                  placeholder="0"
-                  className="tabular-nums w-full rounded-md border px-2 py-1 text-center text-xs disabled:cursor-not-allowed"
-                  style={{
-                    borderColor: "var(--border)",
-                    backgroundColor: "var(--bg-canvas)",
-                    color: "var(--text-primary)",
-                  }}
-                />
-                <div className="mt-0.5 text-center text-[10px]" style={{ color: "var(--text-secondary)" }}>
-                  最小
-                </div>
-              </div>
-              <span className="pt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-                ~
-              </span>
-              <div>
-                <input
-                  id="sidebar-att-max"
-                  type="number"
-                  min={0}
-                  disabled={!supportsOptionFilters}
-                  value={attFilter?.max ?? ""}
-                  onChange={(e) =>
-                    updateRangeFilter(attCode, "max", e.target.value, ALL_ATT_CODES)
-                  }
-                  placeholder="不限"
-                  aria-label={`${attLabel} 最大值`}
-                  className="tabular-nums w-full rounded-md border px-2 py-1 text-center text-xs disabled:cursor-not-allowed"
-                  style={{
-                    borderColor: "var(--border)",
-                    backgroundColor: "var(--bg-canvas)",
-                    color: "var(--text-primary)",
-                  }}
-                />
-                <div className="mt-0.5 text-center text-[10px]" style={{ color: "var(--text-secondary)" }}>
-                  最大
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Main Stat % */}
-          <div>
-            <div className="mb-1 flex items-center justify-between gap-2">
-              <label
-                htmlFor="sidebar-pct-min"
-                className="text-xs font-medium"
-                style={{ color: "var(--text-primary)" }}
+              <select
+                id="sidebar-pot-grade"
+                value={gradeFilter?.min != null ? String(gradeFilter.min) : ""}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  onChangeOptionFilters((prev) => {
+                    const base = prev.filter((f) => f.code !== POTENTIAL_GRADE_CODE);
+                    if (!raw) return base;
+                    if (base.length >= MAX_OPTION_FILTERS) return prev;
+                    const val = Number(raw);
+                    return [...base, { code: POTENTIAL_GRADE_CODE, min: val, max: val }].toSorted(
+                      (a, b) => a.code - b.code,
+                    );
+                  });
+                }}
+                className="w-32 rounded-md border px-2 py-1 text-xs"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--bg-canvas)",
+                  color: "var(--text-primary)",
+                }}
               >
-                {pctLabel}
-              </label>
-              {activeJob === "pirate" && (
-                <div className="flex rounded border p-0.5 text-[10px]" style={{ borderColor: "var(--border)" }}>
-                  {([
-                    { code: 20101 as const, label: "STR" },
-                    { code: 20102 as const, label: "DEX" },
-                  ]).map((opt) => (
-                    <button
-                      key={opt.code}
-                      type="button"
-                      disabled={!supportsOptionFilters}
-                      onClick={() => {
-                        setPiratePctCode(opt.code);
-                        const curr = optionFilters.find((f) => f.code === 20101 || f.code === 20102);
-                        if (curr) {
-                          onChangeOptionFilters((prev) =>
-                            prev
-                              .filter((f) => f.code !== 20101 && f.code !== 20102)
-                              .concat({ ...curr, code: opt.code })
-                              .toSorted((a, b) => a.code - b.code),
-                          );
-                        }
-                      }}
-                      className="rounded px-1.5 py-0.5 font-semibold"
-                      style={{
-                        backgroundColor:
-                          piratePctCode === opt.code ? "var(--accent-soft)" : "transparent",
-                        color:
-                          piratePctCode === opt.code
-                            ? "var(--accent-text)"
-                            : "var(--text-secondary)",
-                      }}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              )}
+                <option value="">全部階級</option>
+                <option value="3">罕見</option>
+                <option value="2">稀有</option>
+                <option value="1">特殊</option>
+                <option value="0">無潛能</option>
+              </select>
             </div>
-            <div className="grid grid-cols-[1fr_auto_1fr] items-start gap-1.5">
-              <div>
-                <input
-                  id="sidebar-pct-min"
-                  type="number"
-                  min={0}
-                  disabled={!supportsOptionFilters}
-                  value={pctFilter?.min ?? ""}
-                  onChange={(e) =>
-                    updateRangeFilter(pctCode, "min", e.target.value, ALL_PCT_CODES)
-                  }
-                  placeholder="0"
-                  className="tabular-nums w-full rounded-md border px-2 py-1 text-center text-xs disabled:cursor-not-allowed"
-                  style={{
-                    borderColor: "var(--border)",
-                    backgroundColor: "var(--bg-canvas)",
-                    color: "var(--text-primary)",
-                  }}
-                />
-                <div className="mt-0.5 text-center text-[10px]" style={{ color: "var(--text-secondary)" }}>
-                  最小
-                </div>
-              </div>
-              <span className="pt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-                ~
-              </span>
-              <div>
-                <input
-                  id="sidebar-pct-max"
-                  type="number"
-                  min={0}
-                  disabled={!supportsOptionFilters}
-                  value={pctFilter?.max ?? ""}
-                  onChange={(e) =>
-                    updateRangeFilter(pctCode, "max", e.target.value, ALL_PCT_CODES)
-                  }
-                  placeholder="不限"
-                  aria-label={`${pctLabel} 最大值`}
-                  className="tabular-nums w-full rounded-md border px-2 py-1 text-center text-xs disabled:cursor-not-allowed"
-                  style={{
-                    borderColor: "var(--border)",
-                    backgroundColor: "var(--bg-canvas)",
-                    color: "var(--text-primary)",
-                  }}
-                />
-                <div className="mt-0.5 text-center text-[10px]" style={{ color: "var(--text-secondary)" }}>
-                  最大
-                </div>
-              </div>
-            </div>
-          </div>
 
-          {/* Potential Grade Dropdown */}
-          <div className="flex items-center justify-between gap-2">
-            <label
-              htmlFor="sidebar-pot-grade"
-              className="shrink-0 text-xs font-medium"
-              style={{ color: "var(--text-primary)" }}
-            >
-              潛能階級
-            </label>
-            <select
-              id="sidebar-pot-grade"
-              disabled={!supportsOptionFilters}
-              value={gradeFilter?.min != null ? String(gradeFilter.min) : ""}
-              onChange={(e) => {
-                const raw = e.target.value;
-                onChangeOptionFilters((prev) => {
-                  const base = prev.filter((f) => f.code !== POTENTIAL_GRADE_CODE);
-                  if (!raw) return base;
-                  if (base.length >= MAX_OPTION_FILTERS) return prev;
-                  const val = Number(raw);
-                  return [...base, { code: POTENTIAL_GRADE_CODE, min: val, max: val }].toSorted(
-                    (a, b) => a.code - b.code,
-                  );
-                });
-              }}
-              className="w-32 rounded-md border px-2 py-1 text-xs disabled:cursor-not-allowed"
+            {/* Two customizable quick option range filters */}
+            {renderQuickSlot(1, slot1Code, slot2Code, slot1Draft, setSlot1Code, setSlot1Draft)}
+            {renderQuickSlot(2, slot2Code, slot1Code, slot2Draft, setSlot2Code, setSlot2Draft)}
+
+            <button
+              type="button"
+              onClick={onOpenOptionsDialog}
+              className="flex w-full items-center justify-center gap-1 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors hover:bg-[var(--bg-subtle)]"
               style={{
-                borderColor: "var(--border)",
-                backgroundColor: "var(--bg-canvas)",
+                borderColor: "var(--border-strong)",
+                backgroundColor: "var(--bg-surface)",
                 color: "var(--text-primary)",
               }}
             >
-              <option value="">全部階級</option>
-              <option value="3">罕見</option>
-              <option value="2">稀有</option>
-              <option value="1">特殊</option>
-              <option value="0">無潛能</option>
-            </select>
+              <Plus size={13} aria-hidden="true" />
+              <span>進階 67 項能力條件</span>
+            </button>
           </div>
-
-          {/* + 進階 67 項能力條件 */}
-          <button
-            type="button"
-            disabled={!supportsOptionFilters}
-            onClick={onOpenOptionsDialog}
-            className="flex w-full items-center justify-center gap-1 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed"
-            style={{
-              borderColor: supportsOptionFilters ? "var(--border-strong)" : "var(--border)",
-              backgroundColor: "var(--bg-surface)",
-              color: "var(--text-primary)",
-            }}
-          >
-            <Plus size={13} aria-hidden="true" />
-            <span>進階 67 項能力條件</span>
-          </button>
-        </div>
-
-        {!supportsOptionFilters && (
-          <p className="mt-2 text-[11px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            請先選擇武器／防具／飾品分類
-          </p>
         )}
       </section>
     </aside>

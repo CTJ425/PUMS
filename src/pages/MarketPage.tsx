@@ -18,11 +18,7 @@ import {
   type SpotlightStatOp,
 } from "../../shared/spotlight.ts";
 import { AdvancedOptionsDialog } from "../components/AdvancedOptionsDialog.tsx";
-import {
-  CategorySidebar,
-  JOB_SHORTCUT_MAP,
-  type JobShortcutId,
-} from "../components/CategorySidebar.tsx";
+import { CategorySidebar } from "../components/CategorySidebar.tsx";
 import { CommandBar } from "../components/CommandBar.tsx";
 import { ItemInspector, type InspectTarget } from "../components/ItemInspector.tsx";
 import { JobSpotlightPanel } from "../components/JobSpotlightPanel.tsx";
@@ -42,9 +38,6 @@ export function MarketPage() {
   const [advOpen, setAdvOpen] = useState(false);
   const [watchlistOpen, setWatchlistOpen] = useState(false);
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
-  const [activeJob, setActiveJob] = useState<JobShortcutId | null>(null);
-  const [prioritizeBelowAvg, setPrioritizeBelowAvg] = useState(false);
-  const [medianPriceMap, setMedianPriceMap] = useState<Map<string, number>>(() => new Map());
 
   const [viewMode, setViewMode] = useState<"market" | "spotlight">(() => {
     try {
@@ -114,6 +107,15 @@ export function MarketPage() {
   }, [applyColorSchemeMeta]);
 
   useEffect(() => {
+    if (!watchlistOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setWatchlistOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [watchlistOpen]);
+
+  useEffect(() => {
     const sp = new URLSearchParams(window.location.search);
     const q = sp.get("q");
     const cat = sp.get("cat");
@@ -168,15 +170,6 @@ export function MarketPage() {
     });
   }, [applyColorSchemeMeta]);
 
-  const handleMedianLoaded = useCallback((itemCode: string, medianPrice: number) => {
-    setMedianPriceMap((prev) => {
-      if (prev.get(itemCode) === medianPrice) return prev;
-      const next = new Map(prev);
-      next.set(itemCode, medianPrice);
-      return next;
-    });
-  }, []);
-
   const autocompleteItems = useMemo(
     () => (market.queryText.trim() ? dict.searchCandidates(market.queryText, 15) : []),
     [dict, market.queryText],
@@ -203,33 +196,42 @@ export function MarketPage() {
     [watchlist.items],
   );
 
+  const selectedCategoryTrail = useMemo(
+    () =>
+      market.selectedCategory
+        ? findCategoryPath(market.categories, market.selectedCategory)
+        : null,
+    [market.categories, market.selectedCategory],
+  );
+
+  const isLeafCategorySelected = useMemo(() => {
+    if (!selectedCategoryTrail || selectedCategoryTrail.length === 0) return false;
+    const leaf = selectedCategoryTrail[selectedCategoryTrail.length - 1];
+    return !leaf.children || leaf.children.length === 0;
+  }, [selectedCategoryTrail]);
+
   const filterChips = useMemo<FilterChipItem[]>(() => {
     const chips: FilterChipItem[] = [];
-    if (activeJob) {
-      const cfg = JOB_SHORTCUT_MAP.get(activeJob);
-      if (cfg) {
-        chips.push({
-          id: `job-${activeJob}`,
-          label: cfg.chipLabel,
-          onRemove: () => setActiveJob(null),
-        });
-      }
-    }
     if (market.selectedCategory) {
-      const trail = findCategoryPath(market.categories, market.selectedCategory);
-      const leaf = trail?.[trail.length - 1];
+      const leaf = selectedCategoryTrail?.[selectedCategoryTrail.length - 1];
       const catLabel = leaf ? getCategoryLabelZhTw(leaf) : market.selectedCategory;
       chips.push({
         id: `cat-${market.selectedCategory}`,
         label: catLabel,
-        onRemove: () => market.selectCategory(null),
+        onRemove: () => {
+          setInspectTarget(null);
+          market.selectCategory(null);
+        },
       });
     }
     if (market.queryText.trim()) {
       chips.push({
         id: "query-text",
         label: `關鍵字：${market.queryText.trim()}`,
-        onRemove: () => market.updateQueryText(""),
+        onRemove: () => {
+          setInspectTarget(null);
+          market.updateQueryText("");
+        },
       });
     }
     if (market.categoryParams.supportsOptionFilters) {
@@ -253,13 +255,10 @@ export function MarketPage() {
       }
     }
     return chips;
-  }, [
-    activeJob,
-    market,
-  ]);
+  }, [market, selectedCategoryTrail]);
 
   const clearAllFilters = useCallback(() => {
-    setActiveJob(null);
+    setInspectTarget(null);
     market.selectCategory(null);
     market.updateQueryText("");
     market.setOptionFilters([]);
@@ -271,7 +270,9 @@ export function MarketPage() {
         queryText={market.queryText}
         onQueryChange={(val) => {
           market.updateQueryText(val);
-          if (val.trim()) {
+          if (!val.trim()) {
+            setInspectTarget(null);
+          } else {
             if (viewMode === "spotlight") {
               setViewMode("market");
               setInspectTarget(null);
@@ -279,7 +280,10 @@ export function MarketPage() {
             if (mobileTab !== "market") setMobileTab("market");
           }
         }}
-        onClearQuery={() => market.updateQueryText("")}
+        onClearQuery={() => {
+          setInspectTarget(null);
+          market.updateQueryText("");
+        }}
         autocompleteItems={autocompleteItems}
         cachedPrices={cachedPrices}
         onPickAutocomplete={(cand) => {
@@ -308,13 +312,9 @@ export function MarketPage() {
           setMobileTab(mode);
         }}
         dictReady={dictReady}
-        status={market.status}
         watchlistCount={watchlist.items.length}
         watchlistOpen={watchlistOpen}
         onToggleWatchlist={() => setWatchlistOpen((o) => !o)}
-        hasWriteKey={watchlist.hasWriteKey}
-        onOpenWriteKey={() => watchlist.setWriteKeyModalOpen(true)}
-        onOpenOptionsDialog={() => setAdvOpen(true)}
         theme={theme}
         onCycleTheme={cycleTheme}
       />
@@ -325,51 +325,47 @@ export function MarketPage() {
           style={{
             borderColor: "var(--negative)",
             color: "var(--negative)",
-            backgroundColor: "color-mix(in srgb, var(--negative) 10%, transparent)",
+            backgroundColor: "var(--negative-soft)",
           }}
         >
-          官方交易所目前維護中（{market.status.reopenAt ?? "預計稍後恢復"}），Cron 快照暫停寫入以免記錄錯誤低價。
+          官方交易所目前維護中（{market.status.reopenAt ?? "預計稍後恢復"}），定時快照已暫停寫入以免記錄錯誤低價。
         </div>
       )}
 
       {/* 3-Column Workbench */}
       <div className="mx-auto flex max-w-[1680px] flex-col items-start gap-4 px-4 py-4 pb-20 lg:flex-row lg:px-5 lg:pb-10">
         {viewMode === "market" && mobileTab !== "watchlist" && (
-          <div className="w-full shrink-0 space-y-2 lg:sticky lg:top-[112px] lg:w-[252px]">
-            <CategorySidebar
-              categories={market.categories}
-              selectedCategory={market.selectedCategory}
-              onSelectCategory={(cat) => {
-                market.selectCategory(cat);
-                setViewMode("market");
-              }}
-              activeJob={activeJob}
-              onSelectJob={setActiveJob}
-              supportsOptionFilters={market.categoryParams.supportsOptionFilters}
-              optionFilters={market.optionFilters}
-              onChangeOptionFilters={market.setOptionFilters}
-              onOpenOptionsDialog={() => setAdvOpen(true)}
-            />
-            <div
-              data-testid="app-version"
-              aria-label="版本資訊"
-              className="hidden select-none px-1 text-[11px] font-medium tabular-nums lg:block"
-              style={{ color: "var(--text-secondary)" }}
-            >
-              v{__APP_VERSION__} · {__GIT_SHA__}
-            </div>
-          </div>
+          <CategorySidebar
+            categories={market.categories}
+            selectedCategory={market.selectedCategory}
+            onSelectCategory={(cat) => {
+              if (cat !== market.selectedCategory) setInspectTarget(null);
+              market.selectCategory(cat);
+              setViewMode("market");
+            }}
+            supportsOptionFilters={market.categoryParams.supportsOptionFilters}
+            optionFilters={market.optionFilters}
+            onChangeOptionFilters={market.setOptionFilters}
+            onOpenOptionsDialog={() => setAdvOpen(true)}
+          />
         )}
 
         <main className="min-w-0 w-full flex-1 space-y-3">
           {mobileTab === "watchlist" && (
-            <div className="lg:hidden">
+            <div
+              className="rounded-[10px] border p-3.5 lg:hidden"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--bg-surface)",
+              }}
+            >
               <WatchlistSidebar
                 items={watchlist.items}
                 configured={watchlist.configured}
                 loading={watchlist.loading}
+                hasWriteKey={watchlist.hasWriteKey}
                 dict={dict}
-                variant="page"
+                onOpenWriteKey={() => watchlist.setWriteKeyModalOpen(true)}
                 onRefresh={() => void watchlist.reload()}
                 onSelect={(wl) =>
                   setInspectTarget({
@@ -393,6 +389,7 @@ export function MarketPage() {
                 slot={spotlightSlot}
                 statOp={statOp}
                 statPct={statPct}
+                watchlistCodeSet={watchlistCodeSet}
                 onJobChange={setSpotlightJob}
                 onSlotChange={setSpotlightSlot}
                 onStatOpChange={setStatOp}
@@ -404,6 +401,7 @@ export function MarketPage() {
                     itemSubType: variant.subType,
                     itemNameKo: variant.nameKo,
                     initialExtra: variant.extra,
+                    initialMinPrice: variant.minPrice,
                   })
                 }
                 onTrack={(variant) => {
@@ -441,14 +439,12 @@ export function MarketPage() {
                   loadingMore={market.loadingMore}
                   hasNext={market.hasNext}
                   requiresSubtype={market.categoryParams.requiresSubtype}
+                  isLeafCategorySelected={isLeafCategorySelected}
                   selectedItemCode={inspectTarget?.itemCode ?? null}
                   watchlistCodeSet={watchlistCodeSet}
-                  medianPriceMap={medianPriceMap}
                   filterChips={filterChips}
                   onClearAllFilters={clearAllFilters}
                   onRefresh={() => void market.reload()}
-                  prioritizeBelowAvg={prioritizeBelowAvg}
-                  onTogglePrioritizeBelowAvg={() => setPrioritizeBelowAvg((v) => !v)}
                   sortCol={market.sortCol}
                   sortDir={market.sortDir}
                   onChangeSort={market.setSort}
@@ -460,6 +456,7 @@ export function MarketPage() {
                       itemSubType: item.itemSubType,
                       itemNameKo: item.itemName,
                       initialExtra: item.itemOption,
+                      initialMinPrice: item.minPrice,
                     })
                   }
                   onTrack={(item) => {
@@ -482,7 +479,7 @@ export function MarketPage() {
           <div
             data-testid="app-version-mobile"
             aria-label="版本資訊"
-            className="pt-1 text-left text-[11px] font-medium tabular-nums lg:hidden"
+            className="pt-1 text-left text-[11px] font-medium tabular-nums sm:hidden"
             style={{ color: "var(--text-secondary)" }}
           >
             v{__APP_VERSION__} · {__GIT_SHA__}
@@ -496,15 +493,23 @@ export function MarketPage() {
           watchlistItems={watchlist.items}
           dict={dict}
           onClose={() => setInspectTarget(null)}
-          onMedianLoaded={handleMedianLoaded}
           onAddWatchlist={watchlist.addItem}
         />
       </div>
 
       {/* Watchlist Drawer opened via Header "追蹤中" pill */}
       {watchlistOpen && (
-        <div className="fixed inset-0 z-40 flex justify-end bg-black/30">
-          <div className="h-full w-full max-w-sm overflow-y-auto bg-[var(--bg-surface)] shadow-xl">
+        <div
+          className="fixed inset-0 z-40 flex justify-end bg-black/30"
+          role="dialog"
+          aria-modal="true"
+          aria-label="我的追蹤清單"
+          onClick={() => setWatchlistOpen(false)}
+        >
+          <div
+            className="h-full w-full max-w-sm overflow-y-auto bg-[var(--bg-surface)] shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div
               className="flex items-center justify-between border-b px-4 py-3"
               style={{ borderColor: "var(--border)" }}
@@ -519,13 +524,14 @@ export function MarketPage() {
                 <X size={16} aria-hidden="true" />
               </button>
             </div>
-            <div className="p-3">
+            <div className="p-3.5">
               <WatchlistSidebar
                 items={watchlist.items}
                 configured={watchlist.configured}
                 loading={watchlist.loading}
+                hasWriteKey={watchlist.hasWriteKey}
                 dict={dict}
-                variant="page"
+                onOpenWriteKey={() => watchlist.setWriteKeyModalOpen(true)}
                 onRefresh={() => void watchlist.reload()}
                 onSelect={(wl) => {
                   setWatchlistOpen(false);
@@ -569,21 +575,6 @@ export function MarketPage() {
           }
         }}
       />
-
-      {viewMode === "spotlight" && (
-        <div
-          data-testid="app-version"
-          aria-label="版本資訊"
-          className="pointer-events-none fixed bottom-2.5 left-2.5 z-20 hidden select-none rounded border px-2 py-0.5 text-[11px] font-medium tabular-nums lg:block"
-          style={{
-            borderColor: "var(--border)",
-            backgroundColor: "color-mix(in srgb, var(--bg-surface) 92%, transparent)",
-            color: "var(--text-secondary)",
-          }}
-        >
-          v{__APP_VERSION__} · {__GIT_SHA__}
-        </div>
-      )}
     </div>
   );
 }

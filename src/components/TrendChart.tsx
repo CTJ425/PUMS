@@ -43,27 +43,27 @@ export function TrendChart({
     .map((s) => s.min_price)
     .filter((v): v is number => v != null && Number.isFinite(v) && v > 0);
 
-  const allValues = [
-    ...validMedians,
-    ...validSnaps,
-    ...(targetPrice && targetPrice > 0 ? [targetPrice] : []),
-    ...(currentLowestPrice && currentLowestPrice > 0 ? [currentLowestPrice] : []),
-  ];
-
-  if (allValues.length === 0) {
+  if (validMedians.length === 0 && validSnaps.length < 2) {
     return (
       <div
-        className="flex h-36 items-center justify-center rounded-lg border text-xs"
+        className="flex h-24 items-center justify-center rounded-lg border px-3 text-center text-xs"
         style={{
           borderColor: "var(--border)",
           backgroundColor: "var(--bg-canvas)",
           color: "var(--text-secondary)",
         }}
       >
-        選取期間內尚無成交或追蹤紀錄
+        此素質組合在所選期間內尚無足夠歷史成交走勢紀錄
       </div>
     );
   }
+
+  const allValues = [
+    ...validMedians,
+    ...validSnaps,
+    ...(targetPrice && targetPrice > 0 ? [targetPrice] : []),
+    ...(currentLowestPrice && currentLowestPrice > 0 ? [currentLowestPrice] : []),
+  ];
 
   const rawMin = Math.min(...allValues);
   const rawMax = Math.max(...allValues);
@@ -92,11 +92,26 @@ export function TrendChart({
       ? `${medianPath} L${coords[coords.length - 1].x.toFixed(1)},${baselineY.toFixed(1)} L${coords[0].x.toFixed(1)},${baselineY.toFixed(1)} Z`
       : "";
 
+  // Align snapshots chronologically along point timestamps when points exist
   const snapPoints = snapshots.filter((s) => s.min_price != null && s.min_price > 0);
-  const snapCoords = snapPoints.map((s, i) => ({
-    x: snapPoints.length <= 1 ? padX + plotW / 2 : padX + (i / (snapPoints.length - 1)) * plotW,
-    y: yFor(s.min_price!),
-  }));
+  const firstPointTs = points.length > 0 ? Date.parse(points[0].bucketDate) : NaN;
+  const lastPointTs = points.length > 0 ? Date.parse(points[points.length - 1].bucketDate) : NaN;
+  const timeSpan =
+    Number.isFinite(firstPointTs) && Number.isFinite(lastPointTs) && lastPointTs > firstPointTs
+      ? lastPointTs - firstPointTs
+      : null;
+
+  const snapCoords = snapPoints.map((s, i) => {
+    const snapTs = Date.parse(s.captured_at);
+    let x: number;
+    if (timeSpan && Number.isFinite(snapTs)) {
+      const ratio = Math.max(0, Math.min(1, (snapTs - firstPointTs) / timeSpan));
+      x = padX + ratio * plotW;
+    } else {
+      x = snapPoints.length <= 1 ? padX + plotW / 2 : padX + (i / (snapPoints.length - 1)) * plotW;
+    }
+    return { x, y: yFor(s.min_price!) };
+  });
   const snapPath = snapCoords.length > 1 ? buildSmoothLinePath(snapCoords) : "";
 
   const activePoint = hoverIdx != null && points[hoverIdx] ? points[hoverIdx] : null;
@@ -146,12 +161,11 @@ export function TrendChart({
         >
           <defs>
             <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#F97316" stopOpacity="0.24" />
-              <stop offset="100%" stopColor="#F97316" stopOpacity="0.01" />
+              <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.22" />
+              <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.01" />
             </linearGradient>
           </defs>
 
-          {/* Subtle horizontal guides */}
           <line
             x1={padX}
             y1={padY + plotH / 2}
@@ -162,10 +176,8 @@ export function TrendChart({
             strokeWidth="1"
           />
 
-          {/* Area fill beneath median curve */}
           {areaPath && <path d={areaPath} fill={`url(#${gradId})`} />}
 
-          {/* Optional target price line */}
           {targetPrice != null && targetPrice > 0 && (
             <line
               x1={padX}
@@ -178,7 +190,6 @@ export function TrendChart({
             />
           )}
 
-          {/* Current lowest price dashed reference line + label */}
           {lowestY != null && (
             <g>
               <line
@@ -186,7 +197,7 @@ export function TrendChart({
                 y1={lowestY}
                 x2={width - padX}
                 y2={lowestY}
-                stroke="#F97316"
+                stroke="var(--accent)"
                 strokeDasharray="5 3"
                 strokeWidth="1.4"
               />
@@ -204,26 +215,24 @@ export function TrendChart({
                 y={Math.max(14, lowestY - 6)}
                 fontSize="9.5"
                 fontWeight="600"
-                fill="#F97316"
+                fill="var(--accent-text)"
               >
                 目前最低價
               </text>
             </g>
           )}
 
-          {/* Smooth median price line */}
           {medianPath && (
             <path
               d={medianPath}
               fill="none"
-              stroke="#F97316"
+              stroke="var(--accent)"
               strokeWidth="2.2"
               strokeLinecap="round"
               strokeLinejoin="round"
             />
           )}
 
-          {/* Snapshots overlay line if available */}
           {snapPath && (
             <path
               d={snapPath}
@@ -234,7 +243,6 @@ export function TrendChart({
             />
           )}
 
-          {/* Hover vertical guideline */}
           {activeCoord && (
             <line
               x1={activeCoord.x}
@@ -247,7 +255,6 @@ export function TrendChart({
             />
           )}
 
-          {/* Interactive data points */}
           {points.map((p, i) => {
             const x = xForPoint(i);
             const y = yFor(p.medianPrice);
@@ -270,8 +277,8 @@ export function TrendChart({
                   cx={x}
                   cy={y}
                   r={active ? "4.5" : "2.5"}
-                  fill={active ? "#FFFFFF" : "#F97316"}
-                  stroke="#F97316"
+                  fill={active ? "#FFFFFF" : "var(--accent)"}
+                  stroke="var(--accent)"
                   strokeWidth={active ? "2.2" : "0"}
                   pointerEvents="none"
                 >
@@ -284,7 +291,6 @@ export function TrendChart({
           })}
         </svg>
 
-        {/* Dark Floating Hover Tooltip (#1F2937) */}
         {activePoint && (
           <div
             role="status"

@@ -336,6 +336,159 @@ export function decodePotentials(raw: ExtraRecord | null | undefined): DecodedPo
   };
 }
 
+const CAPABILITY_PRIORITY: readonly string[] = [
+  "c1",
+  "c2",
+  "b1",
+  "b2",
+  "b3",
+  "b4",
+  "c15",
+  "c8",
+  "c9",
+  "c10",
+  "c11",
+  "c6",
+  "c7",
+  "c3",
+  "c4",
+  "c12",
+  "b5",
+  "r1",
+  "r2",
+  "r3",
+  "r4",
+  "r5",
+];
+
+const CAPABILITY_PRIORITY_MAP = new Map<string, number>(
+  CAPABILITY_PRIORITY.map((k, idx) => [k, idx]),
+);
+
+export interface EquipmentMetadata {
+  stats: string[];
+  upgradeRemaining: number | null;
+  scrollApplied: number | null;
+  scrollAttempts: number | null;
+  isCrafted: boolean;
+  makerGemCodes: string[];
+  refined: number | null;
+}
+
+function parsePositiveInt(val: unknown): number | null {
+  if (val == null || val === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+}
+
+function parseNonNegInt(val: unknown): number | null {
+  if (val == null || val === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
+}
+
+function parseMakerGems(raw: unknown): string[] {
+  if (raw == null) return [];
+  let parsed: unknown = raw;
+  if (typeof parsed === "string") {
+    const stripped = parsed.startsWith("__json__:") ? parsed.slice(9) : parsed;
+    try {
+      parsed = JSON.parse(stripped);
+    } catch {
+      return [];
+    }
+  }
+  if (!parsed || typeof parsed !== "object") return [];
+  const entries = Array.isArray(parsed)
+    ? parsed
+    : Object.keys(parsed as Record<string, unknown>)
+        .sort((a, b) => Number(a) - Number(b))
+        .map((k) => (parsed as Record<string, unknown>)[k]);
+  return entries.map((v) => String(v ?? "").trim()).filter(Boolean);
+}
+
+/**
+ * Decodes non-zero equipment stats (sorted by combat priority) alongside
+ * scroll slots remaining (e3), enhancement count (e1/e2), and maker crafting state (m1/m2/e5).
+ */
+export function parseEquipmentMetadata(raw: ExtraRecord | null | undefined): EquipmentMetadata {
+  if (!raw) {
+    return {
+      stats: [],
+      upgradeRemaining: null,
+      scrollApplied: null,
+      scrollAttempts: null,
+      isCrafted: false,
+      makerGemCodes: [],
+      refined: null,
+    };
+  }
+
+  const lowered: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    lowered[normalizeExtraKeyAlias(k)] = v;
+  }
+
+  const upgradeRemaining = parseNonNegInt(lowered[EXTRA_KEY.UPGRADE]);
+  const scrollApplied = parsePositiveInt(lowered[EXTRA_KEY.ENHANCE]);
+  const scrollAttempts = parsePositiveInt(lowered[EXTRA_KEY.ENHANCE_TRIES]);
+  const refined = parsePositiveInt(lowered[EXTRA_KEY.REFINED]);
+  const makerGemCodes = parseMakerGems(lowered[EXTRA_KEY.MAKER_GEMS]);
+  const makerApplied = parsePositiveInt(lowered[EXTRA_KEY.MAKER_APPLIED]) != null;
+  const isCrafted = makerApplied || makerGemCodes.length > 0 || refined != null;
+
+  const statSkip = new Set<string>([
+    EXTRA_KEY.POTENTIAL_GRADE,
+    EXTRA_KEY.POTENTIALS,
+    EXTRA_KEY.MAKER_GEMS,
+    EXTRA_KEY.MAKER_APPLIED,
+    EXTRA_KEY.ENHANCE,
+    EXTRA_KEY.ENHANCE_TRIES,
+    EXTRA_KEY.UPGRADE,
+    EXTRA_KEY.CHARGE,
+    EXTRA_KEY.REFINED,
+    EXTRA_KEY.ATT_SPEED_STAGE,
+  ]);
+
+  const statEntries: Array<{ key: string; label: string; value: number }> = [];
+  for (const [alias, v] of Object.entries(lowered)) {
+    if (statSkip.has(alias) || v == null || v === "") continue;
+    const num = Number(v);
+    if (Number.isFinite(num) && num === 0) continue;
+    const label = EXTRA_STAT_LABELS_ZHTW[alias] ?? alias.toUpperCase();
+    statEntries.push({
+      key: alias,
+      label,
+      value: Number.isFinite(num) ? num : 0,
+    });
+  }
+
+  statEntries.sort((a, b) => {
+    const pa = CAPABILITY_PRIORITY_MAP.get(a.key) ?? 999;
+    const pb = CAPABILITY_PRIORITY_MAP.get(b.key) ?? 999;
+    return pa - pb || a.key.localeCompare(b.key);
+  });
+
+  const stats = statEntries.map((entry) => {
+    const rawVal = lowered[entry.key];
+    const num = Number(rawVal);
+    if (Number.isFinite(num) && num > 0 && entry.key !== EXTRA_KEY.ATT_SPEED) {
+      return `${entry.label} +${rawVal}`;
+    }
+    return `${entry.label} ${rawVal}`;
+  });
+
+  return {
+    stats,
+    upgradeRemaining,
+    scrollApplied,
+    scrollAttempts,
+    isCrafted,
+    makerGemCodes,
+    refined,
+  };
+}
+
 export function decodeStatChips(raw: ExtraRecord | null | undefined): string[] {
   if (!raw) return [];
   const norm = normalizeExtra(raw);

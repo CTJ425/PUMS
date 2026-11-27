@@ -99,6 +99,16 @@ export class BilingualDictionary {
     return this.localeByCompactKo.get(compactKoKey(koName)) ?? koName;
   }
 
+  getNameByCode(itemCode: string): string | null {
+    const found = this.itemByCode.get(itemCode);
+    if (!found) return null;
+    const resolved = found.loc?.zhTw || this.getZhTwName(found.name);
+    if (/[가-힣]/.test(resolved)) {
+      return found.loc?.en && !/[가-힣]/.test(found.loc.en) ? found.loc.en : null;
+    }
+    return resolved;
+  }
+
   /** Returns English subtitle when available (never exposes raw Korean Hangul). */
   getDisplaySubtitle(koName: string, itemCode?: string): string | null {
     const byCode = itemCode ? this.itemByCode.get(itemCode)?.loc?.en : undefined;

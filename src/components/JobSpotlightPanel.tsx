@@ -10,13 +10,13 @@ import {
 import {
   ArrowDown,
   ArrowUp,
-  ArrowUpDown,
-  BookmarkPlus,
-  Eye,
+  Bookmark,
+  BookmarkCheck,
   RefreshCw,
   Shield,
   Sword,
 } from "lucide-react";
+import { parseEquipmentMetadata } from "../../shared/extraKeys.ts";
 import {
   SPOTLIGHT_JOBS,
   SPOTLIGHT_JOB_ORDER,
@@ -32,6 +32,7 @@ import {
 import { fetchJobSpotlight } from "../lib/api.ts";
 import type { BilingualDictionary } from "../lib/dictionary.ts";
 import { formatMesoCompact, formatMesoExact, formatRelativeTime } from "../lib/format.ts";
+import { ItemThumb } from "./ItemThumb.tsx";
 
 export type SpotlightSortCol = "minPrice" | "numericMetric" | "onSaleCount";
 export type SpotlightSortDir = "ascending" | "descending";
@@ -43,6 +44,7 @@ interface JobSpotlightPanelProps {
   slot: SpotlightSlot;
   statOp: SpotlightStatOp;
   statPct: number;
+  watchlistCodeSet: ReadonlySet<string>;
   onJobChange: (job: SpotlightJobId) => void;
   onSlotChange: (slot: SpotlightSlot) => void;
   onStatOpChange: (op: SpotlightStatOp) => void;
@@ -52,11 +54,31 @@ interface JobSpotlightPanelProps {
   dict: BilingualDictionary;
 }
 
+function summarizeCraftedGems(
+  codes: string[],
+  dict: BilingualDictionary,
+): string | null {
+  if (codes.length === 0) return null;
+  const counts = new Map<string, number>();
+  for (const code of codes) {
+    const resolved = dict.getNameByCode(code);
+    if (!resolved) continue;
+    counts.set(resolved, (counts.get(resolved) ?? 0) + 1);
+  }
+  if (counts.size === 0) {
+    return `${codes.length} 顆結晶`;
+  }
+  return [...counts.entries()]
+    .map(([name, count]) => (count > 1 ? `${name}×${count}` : name))
+    .join("、");
+}
+
 export function JobSpotlightPanel({
   job,
   slot,
   statOp,
   statPct,
+  watchlistCodeSet,
   onJobChange,
   onSlotChange,
   onStatOpChange,
@@ -138,15 +160,6 @@ export function JobSpotlightPanel({
     }
   };
 
-  const renderSortIcon = (col: SpotlightSortCol) => {
-    if (sortCol !== col) return <ArrowUpDown size={13} aria-hidden="true" />;
-    return sortDir === "ascending" ? (
-      <ArrowUp size={13} aria-hidden="true" />
-    ) : (
-      <ArrowDown size={13} aria-hidden="true" />
-    );
-  };
-
   const commitPctInput = (e?: FormEvent) => {
     e?.preventDefault();
     const clamped = clampStatPct(pctInput, statPct);
@@ -192,472 +205,544 @@ export function JobSpotlightPanel({
     });
   }, [activeData, job, slot, pirateStatFilter, sortCol, sortDir]);
 
+  const sortOptions: Array<{ col: SpotlightSortCol; label: string }> = [
+    { col: "minPrice", label: "最低單價" },
+    { col: "numericMetric", label: "達標強度" },
+    { col: "onSaleCount", label: "在售件數" },
+  ];
+
   return (
-    <section
-      className="space-y-3 rounded border p-3 sm:p-4"
-      style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
-      aria-label="各職業重點裝備排行榜"
-    >
-      {/* Row 1: Job tabs + metadata + rescan */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div role="tablist" aria-label="職業分類" className="flex flex-wrap gap-1.5">
-          {SPOTLIGHT_JOB_ORDER.map((id, idx) => {
-            const cfg = SPOTLIGHT_JOBS[id];
-            const selected = job === id;
-            return (
-              <button
-                key={id}
-                ref={(el) => {
-                  tabRefs.current[idx] = el;
-                }}
-                id={`spotlight-tab-${id}`}
-                role="tab"
-                type="button"
-                aria-selected={selected}
-                aria-controls="spotlight-tabpanel"
-                tabIndex={selected ? 0 : -1}
-                onClick={() => onJobChange(id)}
-                onKeyDown={(e) => handleTabKeyDown(e, idx)}
-                className="rounded border px-3 py-1.5 text-xs font-semibold transition-colors"
-                style={{
-                  borderColor: selected ? "var(--accent)" : "var(--border)",
-                  backgroundColor: selected
-                    ? "color-mix(in srgb, var(--accent) 14%, transparent)"
-                    : "var(--bg-canvas)",
-                  color: selected ? "var(--accent)" : "var(--text-primary)",
-                }}
-              >
-                {cfg.labelZh}
-                <span
-                  className="ml-1.5 text-[11px] font-normal"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  {cfg.stats.map((s) => s.statLabel).join("/")}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
-          {activeData && (
-            <span className="tabular-nums">
-              掃描 {activeData.candidatesScanned} 款・符合 {visibleVariants.length} 件
-              {activeData.fetchedAt ? `・${formatRelativeTime(activeData.fetchedAt)}` : ""}
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={() => void loadSpotlight(job, slot, statOp, statPct)}
-            disabled={loading}
-            className="inline-flex items-center gap-1 rounded border px-2.5 py-1.5 text-xs font-medium"
-            style={{ borderColor: "var(--border)", color: "var(--text-secondary)" }}
-          >
-            <RefreshCw size={12} className={loading ? "animate-spin" : ""} aria-hidden="true" />
-            <span>重新掃描</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Row 2: Slot selector + custom main stat % filter + rule badge */}
+    <section className="space-y-3" aria-label="各職業重點裝備排行榜">
+      {/* Header Control Surface */}
       <div
-        role="tabpanel"
-        id="spotlight-tabpanel"
-        aria-labelledby={`spotlight-tab-${job}`}
-        className="space-y-3"
+        className="space-y-3 rounded-[10px] border p-3.5"
+        style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
       >
-        <div
-          className="flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-2"
-          style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                aria-pressed={slot === "weapon"}
-                onClick={() => onSlotChange("weapon")}
-                className="inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-semibold"
-                style={{
-                  borderColor: slot === "weapon" ? "var(--accent)" : "var(--border)",
-                  backgroundColor:
-                    slot === "weapon"
-                      ? "color-mix(in srgb, var(--accent) 12%, transparent)"
-                      : "var(--bg-surface)",
-                  color: slot === "weapon" ? "var(--accent)" : "var(--text-secondary)",
-                }}
-              >
-                <Sword size={13} aria-hidden="true" />
-                <span>武器重點</span>
-              </button>
-              <button
-                type="button"
-                aria-pressed={slot === "armour_accessory"}
-                onClick={() => onSlotChange("armour_accessory")}
-                className="inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-semibold"
-                style={{
-                  borderColor: slot === "armour_accessory" ? "var(--accent)" : "var(--border)",
-                  backgroundColor:
-                    slot === "armour_accessory"
-                      ? "color-mix(in srgb, var(--accent) 12%, transparent)"
-                      : "var(--bg-surface)",
-                  color: slot === "armour_accessory" ? "var(--accent)" : "var(--text-secondary)",
-                }}
-              >
-                <Shield size={13} aria-hidden="true" />
-                <span>防具與飾品（主屬%）</span>
-              </button>
-            </div>
-
-            {slot === "armour_accessory" && (
-              <div
-                className="flex flex-wrap items-center gap-1.5 border-l pl-2.5"
-                style={{ borderColor: "var(--border)" }}
-              >
-                <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-                  主屬%
-                </span>
-                <div className="flex items-center gap-0.5" role="group" aria-label="比較運算子">
-                  {SPOTLIGHT_STAT_OP_ORDER.map((op) => (
-                    <button
-                      key={op}
-                      type="button"
-                      aria-pressed={statOp === op}
-                      aria-label={`主屬性比較條件 ${SPOTLIGHT_STAT_OP_SYMBOLS[op]}`}
-                      onClick={() => onStatOpChange(op)}
-                      className="min-w-7 rounded border px-2 py-0.5 text-xs font-semibold"
-                      style={{
-                        borderColor: statOp === op ? "var(--accent)" : "var(--border)",
-                        backgroundColor:
-                          statOp === op
-                            ? "color-mix(in srgb, var(--accent) 14%, transparent)"
-                            : "var(--bg-surface)",
-                        color: statOp === op ? "var(--accent)" : "var(--text-primary)",
-                      }}
-                    >
-                      {SPOTLIGHT_STAT_OP_SYMBOLS[op]}
-                    </button>
-                  ))}
-                </div>
-
-                <form onSubmit={commitPctInput} className="inline-flex items-center gap-1">
-                  <input
-                    type="number"
-                    min={1}
-                    max={45}
-                    value={pctInput}
-                    onChange={(e) => setPctInput(e.target.value)}
-                    onBlur={() => commitPctInput()}
-                    aria-label="主屬性百分比數值"
-                    className="tabular-nums w-14 rounded border px-2 py-0.5 text-xs font-semibold"
-                    style={{
-                      borderColor: "var(--border)",
-                      backgroundColor: "var(--bg-surface)",
-                      color: "var(--text-primary)",
-                    }}
-                  />
-                  <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                    %
+        {/* Row 1: Job tabs + metadata + rescan */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div role="tablist" aria-label="職業分類" className="flex flex-wrap gap-1.5">
+            {SPOTLIGHT_JOB_ORDER.map((id, idx) => {
+              const cfg = SPOTLIGHT_JOBS[id];
+              const selected = job === id;
+              return (
+                <button
+                  key={id}
+                  ref={(el) => {
+                    tabRefs.current[idx] = el;
+                  }}
+                  id={`spotlight-tab-${id}`}
+                  role="tab"
+                  type="button"
+                  aria-selected={selected}
+                  aria-controls="spotlight-tabpanel"
+                  tabIndex={selected ? 0 : -1}
+                  onClick={() => onJobChange(id)}
+                  onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                  className="rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors"
+                  style={{
+                    borderColor: selected ? "var(--accent)" : "var(--border)",
+                    backgroundColor: selected ? "var(--accent-soft)" : "var(--bg-canvas)",
+                    color: selected ? "var(--accent-text)" : "var(--text-primary)",
+                  }}
+                >
+                  {cfg.labelZh}
+                  <span
+                    className="ml-1.5 text-[11px] font-normal"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {cfg.stats.map((s) => s.statLabel).join("/")}
                   </span>
-                  <button
-                    type="submit"
-                    className="rounded border px-2 py-0.5 text-xs font-medium"
-                    style={{
-                      borderColor: "var(--border-strong)",
-                      backgroundColor: "var(--bg-surface)",
-                      color: "var(--text-primary)",
-                    }}
-                  >
-                    套用
-                  </button>
-                </form>
+                </button>
+              );
+            })}
+          </div>
 
-                <div className="flex items-center gap-1" role="group" aria-label="快速門檻">
-                  {STAT_PRESETS.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      aria-pressed={statPct === preset}
-                      onClick={() => {
-                        setPctInput(String(preset));
-                        onStatPctChange(preset);
-                      }}
-                      className="tabular-nums rounded border px-2 py-0.5 text-[11px] font-medium"
-                      style={{
-                        borderColor: statPct === preset ? "var(--accent)" : "var(--border)",
-                        color: statPct === preset ? "var(--accent)" : "var(--text-secondary)",
-                        backgroundColor:
-                          statPct === preset
-                            ? "color-mix(in srgb, var(--accent) 10%, transparent)"
-                            : "var(--bg-surface)",
-                      }}
-                    >
-                      {preset}%
-                    </button>
-                  ))}
-                </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+            {activeData && (
+              <span className="tabular-nums">
+                掃描 {activeData.candidatesScanned} 款・符合 {visibleVariants.length} 件
+                {activeData.fetchedAt ? `・${formatRelativeTime(activeData.fetchedAt)}` : ""}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => void loadSpotlight(job, slot, statOp, statPct)}
+              disabled={loading}
+              className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--bg-subtle)]"
+              style={{ borderColor: "var(--border)", color: "var(--text-primary)" }}
+            >
+              <RefreshCw size={12} className={loading ? "animate-spin" : ""} aria-hidden="true" />
+              <span>重新掃描</span>
+            </button>
+          </div>
+        </div>
 
-                {job === "pirate" && (
-                  <div
-                    className="flex items-center gap-1 border-l pl-2"
-                    style={{ borderColor: "var(--border)" }}
-                  >
-                    {(["ALL", "STR", "DEX"] as const).map((st) => (
+        {/* Row 2: Slot selector + custom main stat % filter + sort strip */}
+        <div
+          role="tabpanel"
+          id="spotlight-tabpanel"
+          aria-labelledby={`spotlight-tab-${job}`}
+          className="space-y-2.5"
+        >
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-2"
+            style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-pressed={slot === "weapon"}
+                  onClick={() => onSlotChange("weapon")}
+                  className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold"
+                  style={{
+                    borderColor: slot === "weapon" ? "var(--accent)" : "var(--border)",
+                    backgroundColor: slot === "weapon" ? "var(--accent-soft)" : "var(--bg-surface)",
+                    color: slot === "weapon" ? "var(--accent-text)" : "var(--text-secondary)",
+                  }}
+                >
+                  <Sword size={13} aria-hidden="true" />
+                  <span>武器重點</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={slot === "armour_accessory"}
+                  onClick={() => onSlotChange("armour_accessory")}
+                  className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold"
+                  style={{
+                    borderColor: slot === "armour_accessory" ? "var(--accent)" : "var(--border)",
+                    backgroundColor:
+                      slot === "armour_accessory" ? "var(--accent-soft)" : "var(--bg-surface)",
+                    color:
+                      slot === "armour_accessory" ? "var(--accent-text)" : "var(--text-secondary)",
+                  }}
+                >
+                  <Shield size={13} aria-hidden="true" />
+                  <span>防具與飾品（主屬%）</span>
+                </button>
+              </div>
+
+              {slot === "armour_accessory" && (
+                <div
+                  className="flex flex-wrap items-center gap-1.5 border-l pl-2.5"
+                  style={{ borderColor: "var(--border)" }}
+                >
+                  <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                    主屬%
+                  </span>
+                  <div className="flex items-center gap-0.5" role="group" aria-label="比較運算子">
+                    {SPOTLIGHT_STAT_OP_ORDER.map((op) => (
                       <button
-                        key={st}
+                        key={op}
                         type="button"
-                        aria-pressed={pirateStatFilter === st}
-                        onClick={() => setPirateStatFilter(st)}
-                        className="rounded border px-2 py-0.5 text-[11px] font-medium"
+                        aria-pressed={statOp === op}
+                        aria-label={`主屬性比較條件 ${SPOTLIGHT_STAT_OP_SYMBOLS[op]}`}
+                        onClick={() => onStatOpChange(op)}
+                        className="min-w-7 rounded border px-2 py-0.5 text-xs font-semibold"
                         style={{
-                          borderColor: pirateStatFilter === st ? "var(--accent)" : "var(--border)",
-                          color: pirateStatFilter === st ? "var(--accent)" : "var(--text-secondary)",
+                          borderColor: statOp === op ? "var(--accent)" : "var(--border)",
                           backgroundColor:
-                            pirateStatFilter === st
-                              ? "color-mix(in srgb, var(--accent) 10%, transparent)"
-                              : "var(--bg-surface)",
+                            statOp === op ? "var(--accent-soft)" : "var(--bg-surface)",
+                          color: statOp === op ? "var(--accent-text)" : "var(--text-primary)",
                         }}
                       >
-                        {st === "ALL" ? "全部" : st}
+                        {SPOTLIGHT_STAT_OP_SYMBOLS[op]}
                       </button>
                     ))}
                   </div>
-                )}
-              </div>
-            )}
-          </div>
 
-          <span
-            className="rounded border px-2 py-0.5 text-xs font-medium tabular-nums"
-            style={{
-              borderColor: "var(--border)",
-              backgroundColor: "var(--bg-surface)",
-              color: "var(--text-primary)",
-            }}
-          >
-            條件：{jobCfg.labelZh}・{ruleText}
-          </span>
-        </div>
+                  <form onSubmit={commitPctInput} className="inline-flex items-center gap-1">
+                    <input
+                      type="number"
+                      min={1}
+                      max={45}
+                      value={pctInput}
+                      onChange={(e) => setPctInput(e.target.value)}
+                      onBlur={() => commitPctInput()}
+                      aria-label="主屬性百分比數值"
+                      className="tabular-nums w-14 rounded border px-2 py-0.5 text-xs font-semibold"
+                      style={{
+                        borderColor: "var(--border)",
+                        backgroundColor: "var(--bg-surface)",
+                        color: "var(--text-primary)",
+                      }}
+                    />
+                    <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                      %
+                    </span>
+                  </form>
 
-        {error && (
-          <div
-            className="rounded border px-3 py-2 text-xs font-medium"
-            style={{
-              borderColor: "var(--negative)",
-              color: "var(--negative)",
-              backgroundColor: "var(--bg-canvas)",
-            }}
-            role="alert"
-          >
-            {error}
-          </div>
-        )}
+                  <div className="flex items-center gap-1" role="group" aria-label="快速門檻">
+                    {STAT_PRESETS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        aria-pressed={statPct === preset}
+                        onClick={() => {
+                          setPctInput(String(preset));
+                          onStatPctChange(preset);
+                        }}
+                        className="tabular-nums rounded border px-2 py-0.5 text-[11px] font-medium"
+                        style={{
+                          borderColor: statPct === preset ? "var(--accent)" : "var(--border)",
+                          color: statPct === preset ? "var(--accent-text)" : "var(--text-secondary)",
+                          backgroundColor:
+                            statPct === preset ? "var(--accent-soft)" : "var(--bg-surface)",
+                        }}
+                      >
+                        {preset}%
+                      </button>
+                    ))}
+                  </div>
 
-        <p role="status" className="visually-hidden">
-          已顯示 {jobCfg.labelZh} {slot === "weapon" ? "武器重點" : "防具與飾品"} 共{" "}
-          {visibleVariants.length} 件
-        </p>
-
-        <div
-          tabIndex={0}
-          role="region"
-          aria-label="職業重點裝備低價排行表"
-          className="table-wrapper"
-        >
-          <table className="market-table" role="table">
-            <caption className="visually-hidden">
-              {jobCfg.labelZh} 重點裝備排行榜（點擊表頭可排序）
-            </caption>
-            <thead>
-              <tr role="row">
-                <th scope="col">裝備</th>
-                <th scope="col" aria-sort={sortCol === "numericMetric" ? sortDir : undefined}>
-                  <button type="button" onClick={() => toggleSort("numericMetric")}>
-                    <span>達標重點</span>
-                    {renderSortIcon("numericMetric")}
-                  </button>
-                </th>
-                <th scope="col">潛能明細</th>
-                <th scope="col" aria-sort={sortCol === "minPrice" ? sortDir : undefined}>
-                  <button type="button" onClick={() => toggleSort("minPrice")}>
-                    <span>最低價（單價）</span>
-                    {renderSortIcon("minPrice")}
-                  </button>
-                </th>
-                <th scope="col" aria-sort={sortCol === "onSaleCount" ? sortDir : undefined}>
-                  <button type="button" onClick={() => toggleSort("onSaleCount")}>
-                    <span>在售數</span>
-                    {renderSortIcon("onSaleCount")}
-                  </button>
-                </th>
-                <th scope="col">操作</th>
-              </tr>
-            </thead>
-            <tbody
-              role="rowgroup"
-              style={{ opacity: loading && visibleVariants.length > 0 ? 0.6 : 1 }}
-            >
-              {isWaitingForCurrent && visibleVariants.length === 0 ? (
-                Array.from({ length: 5 }).map((_, idx) => (
-                  <tr key={`sp-skeleton-${idx}`} role="row">
-                    <td colSpan={6}>
-                      <div
-                        className="h-9 w-full animate-pulse rounded"
-                        style={{ backgroundColor: "var(--bg-subtle)" }}
-                      />
-                    </td>
-                  </tr>
-                ))
-              ) : visibleVariants.length === 0 ? (
-                <tr role="row">
-                  <td
-                    colSpan={6}
-                    className="py-10 text-center text-sm"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    目前在售商品中暫無符合「{jobCfg.labelZh}・{ruleText}」的裝備。
-                  </td>
-                </tr>
-              ) : (
-                visibleVariants.map((variant) => {
-                  const zhTw = dict.getZhTwName(variant.nameKo);
-                  const subtitle = dict.getDisplaySubtitle(variant.nameKo, variant.itemCode);
-                  const iconUrl = dict.getItemIconUrl(variant.nameKo, variant.itemCode);
-                  return (
-                    <tr key={variant.variantId} role="row">
-                      <th scope="row" role="rowheader" className="min-w-[148px] text-left font-normal">
+                  {job === "pirate" && (
+                    <div
+                      className="flex items-center gap-1 border-l pl-2"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      {(["ALL", "STR", "DEX"] as const).map((st) => (
                         <button
+                          key={st}
                           type="button"
-                          onClick={() => onInspect(variant)}
-                          className="flex items-center gap-2 text-left"
+                          aria-pressed={pirateStatFilter === st}
+                          onClick={() => setPirateStatFilter(st)}
+                          className="rounded border px-2 py-0.5 text-[11px] font-medium"
+                          style={{
+                            borderColor: pirateStatFilter === st ? "var(--accent)" : "var(--border)",
+                            color:
+                              pirateStatFilter === st
+                                ? "var(--accent-text)"
+                                : "var(--text-secondary)",
+                            backgroundColor:
+                              pirateStatFilter === st ? "var(--accent-soft)" : "var(--bg-surface)",
+                          }}
                         >
-                          <div
-                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded border p-1"
+                          {st === "ALL" ? "全部" : st}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <span
+              className="rounded border px-2 py-0.5 text-xs font-medium tabular-nums"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--bg-surface)",
+                color: "var(--text-primary)",
+              }}
+            >
+              條件：{jobCfg.labelZh}・{ruleText}
+            </span>
+          </div>
+
+          {/* Sort Strip */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="排序欄位">
+              <span className="font-medium" style={{ color: "var(--text-secondary)" }}>
+                排序：
+              </span>
+              {sortOptions.map((opt) => {
+                const active = sortCol === opt.col;
+                return (
+                  <button
+                    key={opt.col}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => toggleSort(opt.col)}
+                    className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 font-semibold transition-colors"
+                    style={{
+                      borderColor: active ? "var(--accent)" : "var(--border)",
+                      backgroundColor: active ? "var(--accent-soft)" : "var(--bg-canvas)",
+                      color: active ? "var(--accent-text)" : "var(--text-primary)",
+                    }}
+                  >
+                    <span>{opt.label}</span>
+                    {active &&
+                      (sortDir === "ascending" ? (
+                        <ArrowUp size={12} aria-hidden="true" />
+                      ) : (
+                        <ArrowDown size={12} aria-hidden="true" />
+                      ))}
+                  </button>
+                );
+              })}
+            </div>
+            <p role="status" className="tabular-nums" style={{ color: "var(--text-secondary)" }}>
+              顯示 {visibleVariants.length} 件重點裝備（點品名開啟明細）
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {error && (
+        <div
+          className="rounded-lg border px-3 py-2 text-xs font-medium"
+          style={{
+            borderColor: "var(--negative)",
+            color: "var(--negative)",
+            backgroundColor: "var(--bg-surface)",
+          }}
+          role="alert"
+        >
+          {error}
+        </div>
+      )}
+
+      {/* Single-Column Wide Card Stack */}
+      {isWaitingForCurrent && visibleVariants.length === 0 ? (
+        <div className="space-y-2.5" aria-busy="true">
+          {Array.from({ length: 5 }).map((_, idx) => (
+            <div
+              key={`sp-skeleton-${idx}`}
+              className="h-28 w-full animate-pulse rounded-[10px] border"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border)",
+              }}
+            />
+          ))}
+        </div>
+      ) : visibleVariants.length === 0 ? (
+        <div
+          className="rounded-[10px] border py-12 text-center text-sm"
+          style={{
+            backgroundColor: "var(--bg-surface)",
+            borderColor: "var(--border)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          目前在售商品中暫無符合「{jobCfg.labelZh}・{ruleText}」的裝備。
+        </div>
+      ) : (
+        <div
+          className="space-y-2.5 transition-opacity"
+          style={{ opacity: loading ? 0.6 : 1 }}
+        >
+          {visibleVariants.map((variant) => {
+            const zhTw = dict.getZhTwName(variant.nameKo);
+            const subtitle = dict.getDisplaySubtitle(variant.nameKo, variant.itemCode);
+            const iconUrl = dict.getItemIconUrl(variant.nameKo, variant.itemCode);
+            const isTracked = watchlistCodeSet.has(variant.itemCode);
+            const meta = parseEquipmentMetadata(variant.extra);
+            const craftedDetail = summarizeCraftedGems(meta.makerGemCodes, dict);
+
+            return (
+              <div
+                key={variant.variantId}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border p-3.5 transition-colors hover:border-[var(--border-strong)] sm:flex-nowrap"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--bg-surface)",
+                }}
+              >
+                {/* Left + Center Clickable Info Zone */}
+                <button
+                  type="button"
+                  onClick={() => onInspect(variant)}
+                  className="flex w-full min-w-0 flex-1 items-start gap-3 overflow-hidden text-left"
+                >
+                  <ItemThumb src={iconUrl} alt={zhTw} />
+                  <div className="min-w-0 flex-1 space-y-2">
+                    {/* Header line: Item Name + Potential Tier + Rule Summary + Positive Status Badges */}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className="text-[15px] font-bold leading-snug"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        {zhTw}
+                      </span>
+                      {subtitle && (
+                        <span
+                          className="text-xs"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {subtitle}
+                        </span>
+                      )}
+                      {variant.gradeLabel && (
+                        <span
+                          className="rounded border px-1.5 py-0.5 text-[11px] font-semibold"
+                          style={{
+                            borderColor: "var(--border-strong)",
+                            backgroundColor: "var(--bg-canvas)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          {variant.gradeLabel}
+                        </span>
+                      )}
+                      <span
+                        className="rounded border px-1.5 py-0.5 text-[11px] font-bold tabular-nums"
+                        style={{
+                          borderColor: "color-mix(in srgb, var(--accent) 40%, transparent)",
+                          backgroundColor: "var(--accent-soft)",
+                          color: "var(--accent-text)",
+                        }}
+                      >
+                        {variant.matchedStats.length > 1
+                          ? variant.ruleSummary
+                          : `${variant.metricLabel} ${variant.metricValue}`}
+                      </span>
+
+                      {/* Positive-only Status Pills: Scroll Slots / Scrolled / Crafted */}
+                      {meta.upgradeRemaining != null && meta.upgradeRemaining > 0 && (
+                        <span
+                          className="tabular-nums rounded border px-1.5 py-0.5 text-[11px] font-semibold"
+                          style={{
+                            borderColor: "color-mix(in srgb, #0284c7 35%, transparent)",
+                            backgroundColor: "color-mix(in srgb, #0284c7 10%, transparent)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          可用 {meta.upgradeRemaining} 卷
+                        </span>
+                      )}
+                      {meta.scrollApplied != null && meta.scrollApplied > 0 ? (
+                        <span
+                          className="tabular-nums rounded border px-1.5 py-0.5 text-[11px] font-semibold"
+                          style={{
+                            borderColor: "color-mix(in srgb, #d97706 40%, transparent)",
+                            backgroundColor: "color-mix(in srgb, #f59e0b 14%, transparent)",
+                            color: "var(--accent-text)",
+                          }}
+                        >
+                          已衝 +{meta.scrollApplied}
+                        </span>
+                      ) : (
+                        meta.scrollAttempts != null &&
+                        meta.scrollAttempts > 0 && (
+                          <span
+                            className="tabular-nums rounded border px-1.5 py-0.5 text-[11px] font-semibold"
+                            style={{
+                              borderColor: "color-mix(in srgb, #d97706 40%, transparent)",
+                              backgroundColor: "color-mix(in srgb, #f59e0b 14%, transparent)",
+                              color: "var(--accent-text)",
+                            }}
+                          >
+                            已衝 {meta.scrollAttempts} 次
+                          </span>
+                        )
+                      )}
+                      {meta.isCrafted && (
+                        <span
+                          className="rounded border px-1.5 py-0.5 text-[11px] font-semibold"
+                          style={{
+                            borderColor: "color-mix(in srgb, #6366f1 38%, transparent)",
+                            backgroundColor: "color-mix(in srgb, #6366f1 12%, transparent)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          {craftedDetail ? `已加工 · ${craftedDetail}` : "已加工"}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Potential Lines */}
+                    {variant.potentials.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 text-xs">
+                        <span
+                          className="mr-0.5 text-[11px] font-semibold"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          潛能：
+                        </span>
+                        {variant.potentials.map((line, i) => (
+                          <span
+                            key={`${variant.variantId}-pot-${i}`}
+                            className="rounded border px-1.5 py-0.5 text-[11px] font-medium tabular-nums"
+                            style={{
+                              borderColor: "color-mix(in srgb, var(--accent) 28%, transparent)",
+                              backgroundColor: "var(--accent-soft)",
+                              color: "var(--accent-text)",
+                            }}
+                          >
+                            {line}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Equipment Non-Zero Capabilities 小字卡 */}
+                    {meta.stats.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1 text-xs">
+                        <span
+                          className="mr-0.5 text-[11px] font-semibold"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          能力：
+                        </span>
+                        {meta.stats.map((stat) => (
+                          <span
+                            key={`${variant.variantId}-${stat}`}
+                            className="rounded border px-1.5 py-0.5 text-[11px] font-medium tabular-nums"
                             style={{
                               borderColor: "var(--border)",
                               backgroundColor: "var(--bg-canvas)",
-                            }}
-                          >
-                            <img
-                              src={iconUrl}
-                              alt={zhTw}
-                              referrerPolicy="no-referrer"
-                              decoding="async"
-                              className="h-full w-full object-contain"
-                            />
-                          </div>
-                          <div className="min-w-0">
-                            <div className="truncate font-semibold">{zhTw}</div>
-                            {subtitle && (
-                              <div
-                                className="truncate text-xs"
-                                style={{ color: "var(--text-secondary)" }}
-                              >
-                                {subtitle}
-                              </div>
-                            )}
-                          </div>
-                        </button>
-                      </th>
-
-                      <td data-label="達標重點" role="cell" className="min-w-[115px]">
-                        <div className="flex flex-wrap items-center gap-1">
-                          {variant.gradeLabel && (
-                            <span
-                              className="whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px] font-semibold"
-                              style={{
-                                borderColor: "var(--border-strong)",
-                                color:
-                                  variant.grade === 3 ? "var(--accent)" : "var(--text-primary)",
-                              }}
-                            >
-                              {variant.gradeLabel}
-                            </span>
-                          )}
-                          <span
-                            className="whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px] font-semibold tabular-nums"
-                            style={{
-                              borderColor: "var(--accent)",
-                              backgroundColor: "color-mix(in srgb, var(--accent) 12%, transparent)",
-                              color: "var(--accent)",
-                            }}
-                          >
-                            {variant.matchedStats.length > 1
-                              ? variant.ruleSummary
-                              : `${variant.metricLabel} ${variant.metricValue}`}
-                          </span>
-                        </div>
-                      </td>
-
-                      <td data-label="潛能明細" role="cell" className="min-w-[125px]">
-                        {variant.potentials.length > 0 ? (
-                          <ul
-                            className="space-y-0.5 whitespace-nowrap text-xs"
-                            style={{ color: "var(--text-secondary)" }}
-                          >
-                            {variant.potentials.map((line, i) => (
-                              <li key={`${variant.variantId}-pot-${i}`}>{line}</li>
-                            ))}
-                          </ul>
-                        ) : (
-                          <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                            —
-                          </span>
-                        )}
-                      </td>
-
-                      <td data-label="最低價" role="cell" className="whitespace-nowrap tabular-nums">
-                        <div className="font-bold" style={{ color: "var(--accent)" }}>
-                          {formatMesoExact(variant.minPrice)}
-                        </div>
-                        {variant.minPrice >= 1e4 && (
-                          <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                            {formatMesoCompact(variant.minPrice)}
-                          </div>
-                        )}
-                      </td>
-
-                      <td data-label="在售數" role="cell" className="whitespace-nowrap tabular-nums">
-                        {variant.onSaleCount}
-                      </td>
-
-                      <td data-label="操作" role="cell" className="whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => onInspect(variant)}
-                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-2 py-1 text-xs font-medium"
-                            style={{
-                              borderColor: "var(--border-strong)",
                               color: "var(--text-primary)",
                             }}
-                            title="檢視最低價賣家與歷史走勢"
                           >
-                            <Eye size={12} aria-hidden="true" />
-                            <span>詳情</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onTrack(variant)}
-                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-2 py-1 text-xs font-medium"
-                            style={{
-                              borderColor: "var(--border)",
-                              color: "var(--text-secondary)",
-                            }}
-                            title="加入 5 分鐘低價追蹤"
-                          >
-                            <BookmarkPlus size={12} aria-hidden="true" />
-                            <span>追蹤</span>
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+                            {stat}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </button>
+
+                {/* Right Price, Stock & Track CTA */}
+                <div className="flex shrink-0 items-center gap-3 sm:gap-4">
+                  <div className="tabular-nums text-right leading-tight">
+                    <div
+                      className="text-base font-bold"
+                      style={{ color: "var(--accent-text)" }}
+                    >
+                      {formatMesoExact(variant.minPrice)}
+                    </div>
+                    {variant.minPrice >= 1e4 && (
+                      <div
+                        className="text-xs font-semibold"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        {formatMesoCompact(variant.minPrice)}
+                      </div>
+                    )}
+                  </div>
+
+                  <span
+                    className="tabular-nums whitespace-nowrap text-xs font-medium"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    在售 {variant.onSaleCount} 件
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => onTrack(variant)}
+                    aria-label={isTracked ? `已在追蹤清單：${zhTw}` : `加入追蹤：${zhTw}`}
+                    title="加入 5 分鐘低價追蹤"
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors hover:bg-[var(--bg-subtle)]"
+                    style={{
+                      borderColor: isTracked ? "var(--accent)" : "var(--border)",
+                      backgroundColor: isTracked ? "var(--accent-soft)" : "var(--bg-surface)",
+                      color: isTracked ? "var(--accent-text)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {isTracked ? (
+                      <BookmarkCheck size={14} aria-hidden="true" />
+                    ) : (
+                      <Bookmark size={14} aria-hidden="true" />
+                    )}
+                    <span>追蹤</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })}
         </div>
-      </div>
+      )}
     </section>
   );
 }

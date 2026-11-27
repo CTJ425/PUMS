@@ -25,6 +25,7 @@ import {
   formatRelativeTime,
   formatSpreadPercent,
 } from "../lib/format.ts";
+import { ItemThumb } from "./ItemThumb.tsx";
 import { PriceRangeRail } from "./PriceRangeRail.tsx";
 import { StatBadges } from "./StatBadges.tsx";
 import { TrendChart } from "./TrendChart.tsx";
@@ -35,6 +36,7 @@ export interface InspectTarget {
   itemSubType: string | null;
   itemNameKo: string;
   initialExtra?: ExtraRecord | null;
+  initialMinPrice?: number | null;
 }
 
 interface ItemInspectorProps {
@@ -43,7 +45,6 @@ interface ItemInspectorProps {
   watchlistItems: WatchlistItem[];
   dict: BilingualDictionary;
   onClose: () => void;
-  onMedianLoaded?: (itemCode: string, medianPrice: number) => void;
   onAddWatchlist: (payload: {
     item_code: string;
     item_main_type: string;
@@ -77,7 +78,6 @@ export function ItemInspector({
   watchlistItems,
   dict,
   onClose,
-  onMedianLoaded,
   onAddWatchlist,
 }: ItemInspectorProps) {
   const [variants, setVariants] = useState<GroupedItem[]>([]);
@@ -90,6 +90,7 @@ export function ItemInspector({
 
   const [days, setDays] = useState<7 | 30 | 90>(30);
   const [timeseries, setTimeseries] = useState<TimeseriesResponse | null>(null);
+  const [timeseriesLoading, setTimeseriesLoading] = useState(false);
   const [snapshots, setSnapshots] = useState<PriceSnapshotSummary[]>([]);
   const [targetInput, setTargetInput] = useState("");
   const [savingWatch, setSavingWatch] = useState(false);
@@ -185,6 +186,7 @@ export function ItemInspector({
   useEffect(() => {
     if (!target) return;
     const controller = new AbortController();
+    setTimeseriesLoading(true);
     void fetchTimeseriesStats(
       {
         itemCode: target.itemCode,
@@ -196,19 +198,17 @@ export function ItemInspector({
       controller.signal,
     )
       .then((res) => {
-        if (controller.signal.aborted) return;
-        setTimeseries(res);
-        const latest = res.points?.[res.points.length - 1];
-        if (latest?.medianPrice && latest.medianPrice > 0) {
-          onMedianLoaded?.(target.itemCode, latest.medianPrice);
-        }
+        if (!controller.signal.aborted) setTimeseries(res);
       })
       .catch(() => {
         if (!controller.signal.aborted) setTimeseries(null);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setTimeseriesLoading(false);
       });
 
     return () => controller.abort();
-  }, [target, days, selectedExtra, onMedianLoaded]);
+  }, [target, days, selectedExtra]);
 
   const currentItemKey = useMemo(() => {
     if (!target) return "";
@@ -247,10 +247,28 @@ export function ItemInspector({
 
   const zhTwName = dict.getZhTwName(target.itemNameKo);
   const iconUrl = dict.getItemIconUrl(target.itemNameKo, target.itemCode);
-  const lowestPrice = listings[0]?.price ?? null;
+  const lowestListing = listings.reduce<SellerListing | null>(
+    (best, cur) => (!best || cur.price < best.price ? cur : best),
+    null,
+  );
+  const effectiveLowestPrice =
+    lowestListing?.price ??
+    (!selectedExtra && target.initialMinPrice != null ? target.initialMinPrice : null);
+  const lowestPrice = effectiveLowestPrice;
+
+  // Strict period average of daily medians for the currently inspected roll/item
   const points = timeseries?.points ?? [];
-  const latestPoint = points[points.length - 1] ?? null;
-  const spread = formatSpreadPercent(lowestPrice, latestPoint?.medianPrice);
+  const validDailyMedians = points
+    .map((p) => p.medianPrice)
+    .filter((v) => Number.isFinite(v) && v > 0);
+  const periodAvgMedian =
+    validDailyMedians.length > 0
+      ? Math.round(
+          validDailyMedians.reduce((sum, v) => sum + v, 0) / validDailyMedians.length,
+        )
+      : null;
+
+  const spread = formatSpreadPercent(lowestPrice, periodAvgMedian);
   const periodMin = points.length > 0 ? Math.min(...points.map((p) => p.minPrice)) : null;
   const periodMax = points.length > 0 ? Math.max(...points.map((p) => p.maxPrice)) : null;
 
@@ -295,6 +313,17 @@ export function ItemInspector({
     setSavingWatch(false);
   };
 
+  const renderSpreadText = () => {
+    if (!spread) return null;
+    if (spread.direction === "down") {
+      return `低於均價 ${spread.label.replace("-", "")}`;
+    }
+    if (spread.direction === "up") {
+      return `高於均價 ${spread.label}`;
+    }
+    return "與均價持平";
+  };
+
   return (
     <>
       <div
@@ -311,20 +340,7 @@ export function ItemInspector({
         <div className="border-b p-3.5" style={{ borderColor: "var(--border)" }}>
           <div className="flex items-start justify-between gap-2.5">
             <div className="flex min-w-0 items-center gap-2.5">
-              <div
-                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border p-1.5"
-                style={{
-                  borderColor: "var(--border)",
-                  backgroundColor: "var(--bg-canvas)",
-                }}
-              >
-                <img
-                  src={iconUrl}
-                  alt={zhTwName}
-                  referrerPolicy="no-referrer"
-                  className="h-full w-full object-contain"
-                />
-              </div>
+              <ItemThumb src={iconUrl} alt={zhTwName} sizeClass="h-11 w-11" />
               <div className="min-w-0">
                 <h2 className="truncate text-base font-bold" style={{ color: "var(--text-primary)" }}>
                   {zhTwName}
@@ -390,7 +406,7 @@ export function ItemInspector({
               disabled={savingWatch}
               className="inline-flex shrink-0 items-center gap-1 px-3 py-1.5 text-xs font-semibold transition-opacity disabled:opacity-60"
               style={{
-                backgroundColor: matchedWatchItem ? "var(--positive)" : "#F97316",
+                backgroundColor: matchedWatchItem ? "var(--positive)" : "var(--accent-cta)",
                 color: "#FFFFFF",
               }}
             >
@@ -406,59 +422,98 @@ export function ItemInspector({
 
         {/* Scrollable Content */}
         <div className="flex-1 space-y-4 overflow-y-auto p-3.5 text-sm">
-          {/* 2. Price Summary Card */}
+          {/* 2. Price Summary Card with Persistent Historical Average Comparison */}
           <div
-            className="rounded-lg border p-3"
+            className="space-y-2.5 rounded-lg border p-3"
             style={{
               borderColor: "var(--border)",
               backgroundColor: "var(--bg-canvas)",
             }}
           >
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div>
-                <div className="text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
-                  目前最低單價
-                </div>
-                <div
-                  className="tabular-nums text-xl font-bold leading-snug"
-                  style={{ color: "#F97316" }}
-                >
-                  {lowestPrice != null ? `${formatMesoExact(lowestPrice)} 楓幣` : "目前無符合上架"}
-                </div>
+            <div>
+              <div className="text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                目前最低單價
               </div>
-              {spread && (
-                <span
-                  className="tabular-nums rounded-md px-2 py-0.5 text-[11px] font-semibold"
-                  style={{
-                    backgroundColor:
-                      spread.direction === "down"
-                        ? "var(--positive-soft)"
-                        : "color-mix(in srgb, var(--negative) 12%, transparent)",
-                    color: spread.direction === "down" ? "var(--positive)" : "var(--negative)",
-                  }}
-                >
-                  較近期日均中位 {spread.label}
+              <div
+                className="tabular-nums text-xl font-bold leading-snug"
+                style={{ color: "var(--accent-text)" }}
+              >
+                {lowestPrice != null
+                  ? `${formatMesoExact(lowestPrice)} 楓幣`
+                  : listingsLoading
+                    ? "讀取最低單價中…"
+                    : "目前無符合上架"}
+              </div>
+            </div>
+
+            {/* Persistent Historical Avg Benchmark (strictly scoped to selected roll + days) */}
+            <div
+              data-testid="historical-avg-box"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs"
+              style={{
+                borderColor: "var(--border)",
+                backgroundColor: "var(--bg-surface)",
+              }}
+            >
+              {timeseriesLoading ? (
+                <span style={{ color: "var(--text-secondary)" }}>
+                  讀取近 {days} 天歷史均價中…
+                </span>
+              ) : periodAvgMedian != null ? (
+                <>
+                  <div className="tabular-nums">
+                    <span style={{ color: "var(--text-secondary)" }}>
+                      近 {days} 天歷史均價{" "}
+                    </span>
+                    <span className="font-bold" style={{ color: "var(--text-primary)" }}>
+                      {formatMesoCompact(periodAvgMedian)}
+                    </span>
+                    {periodAvgMedian >= 1e4 && (
+                      <span
+                        className="ml-1 text-[11px]"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        ({formatMesoExact(periodAvgMedian)})
+                      </span>
+                    )}
+                  </div>
+                  {spread && (
+                    <span
+                      className="tabular-nums rounded-md px-2 py-0.5 text-[11px] font-bold"
+                      style={{
+                        backgroundColor:
+                          spread.direction === "down"
+                            ? "var(--positive-soft)"
+                            : spread.direction === "up"
+                              ? "var(--negative-soft)"
+                              : "var(--bg-subtle)",
+                        color:
+                          spread.direction === "down"
+                            ? "var(--positive-ink)"
+                            : spread.direction === "up"
+                              ? "var(--negative)"
+                              : "var(--text-secondary)",
+                      }}
+                    >
+                      {renderSpreadText()}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span style={{ color: "var(--text-secondary)" }}>
+                  近 {days} 天歷史均價：此素質組合尚無成交紀錄
                 </span>
               )}
             </div>
 
-            {lowestPrice != null && periodMin != null && periodMax != null && (
-              <div className="mt-2.5 space-y-1">
-                <PriceRangeRail
-                  currentMin={lowestPrice}
-                  rangeMin={periodMin}
-                  rangeMax={periodMax}
-                  median={latestPoint?.medianPrice}
-                  targetPrice={matchedWatchItem?.target_price}
-                />
-                <div
-                  className="flex justify-between text-[10px] tabular-nums"
-                  style={{ color: "var(--text-secondary)" }}
-                >
-                  <span>低 {formatMesoCompact(periodMin)}</span>
-                  <span>高 {formatMesoCompact(periodMax)}</span>
-                </div>
-              </div>
+            {lowestPrice != null && periodMin != null && periodMax != null && periodMax > periodMin && (
+              <PriceRangeRail
+                currentMin={lowestPrice}
+                rangeMin={periodMin}
+                rangeMax={periodMax}
+                median={periodAvgMedian}
+                targetPrice={matchedWatchItem?.target_price}
+              />
             )}
           </div>
 
@@ -504,7 +559,7 @@ export function ItemInspector({
             />
           </section>
 
-          {/* 4. Equipment Stat Grouping (horizontal compact cards) */}
+          {/* 4. Equipment Stat Grouping */}
           {showVariantSection && (
             <section className="space-y-2">
               <div className="flex items-center justify-between">
@@ -565,12 +620,19 @@ export function ItemInspector({
             </section>
           )}
 
-          {/* 5. Seller Listings (單價低→高 | 最新上架 segmented toggle) */}
+          {/* 5. Seller Listings */}
           <section className="space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-bold" style={{ color: "var(--text-primary)" }}>
-                在售賣家明細
-              </h3>
+              <div>
+                <h3 className="text-xs font-bold" style={{ color: "var(--text-primary)" }}>
+                  在售賣家明細
+                </h3>
+                {sellerSortMode === "LATEST" && listings.length > 0 && (
+                  <p className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
+                    目前排序僅含最低價前 {listings.length} 筆賣單
+                  </p>
+                )}
+              </div>
               <div
                 className="flex rounded-lg p-0.5"
                 style={{ backgroundColor: "var(--bg-subtle)" }}
@@ -614,17 +676,17 @@ export function ItemInspector({
                 </p>
               ) : (
                 sortedListings.map((l, idx) => {
-                  const isLowestCard = idx === 0 && sellerSortMode === "PRICE_ASC";
+                  const isCheapestListing = lowestPrice != null && l.price === lowestPrice;
                   const totalCost = l.price * l.quantity;
                   return (
                     <div
                       key={`${l.sellerName}-${l.createdAt}-${idx}`}
                       className="space-y-1.5 rounded-lg p-2.5 text-xs"
                       style={{
-                        border: isLowestCard
+                        border: isCheapestListing
                           ? "1.5px solid var(--accent)"
                           : "1px solid var(--border)",
-                        backgroundColor: isLowestCard
+                        backgroundColor: isCheapestListing
                           ? "var(--accent-soft)"
                           : "var(--bg-surface)",
                       }}
@@ -634,11 +696,22 @@ export function ItemInspector({
                           <span
                             className="tabular-nums text-sm font-bold"
                             style={{
-                              color: isLowestCard ? "var(--accent-text)" : "var(--text-primary)",
+                              color: isCheapestListing ? "var(--accent-text)" : "var(--text-primary)",
                             }}
                           >
                             {formatMesoExact(l.price)}
                           </span>
+                          {isCheapestListing && (
+                            <span
+                              className="rounded px-1.5 py-0.5 text-[10px] font-bold"
+                              style={{
+                                backgroundColor: "var(--accent-cta)",
+                                color: "#FFFFFF",
+                              }}
+                            >
+                              最低價
+                            </span>
+                          )}
                           {l.quantity > 1 && (
                             <span
                               className="tabular-nums text-[11px]"
