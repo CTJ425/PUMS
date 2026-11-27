@@ -90,11 +90,11 @@ describe("extraKeys & itemKey parity", () => {
     expect(matchesTargetExtra(otherPotential, target)).toBe(false);
   });
 
-  it("decodes potential grade and lines", () => {
+  it("decodes potential grade and translates Korean lines", () => {
     const decoded = decodePotentials(sampleOption);
     expect(decoded?.grade).toBe(1);
     expect(decoded?.gradeLabel).toBe("特殊");
-    expect(decoded?.lines).toEqual(["공격력 : +10", "INT : +5"]);
+    expect(decoded?.lines).toEqual(["物攻 +10", "INT +5"]);
   });
 
   it("builds deterministic item_key and 15-min UTC buckets", () => {

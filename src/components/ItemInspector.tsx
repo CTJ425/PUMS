@@ -265,8 +265,12 @@ export function ItemInspector({
           <div className="min-w-0">
             <h2 className="truncate text-base font-bold">{zhTwName}</h2>
             <p className="truncate text-xs" style={{ color: "var(--text-secondary)" }}>
-              {target.itemNameKo} · {target.itemMainType}
-              {target.itemSubType ? ` / ${target.itemSubType}` : ""}
+              {[
+                dict.getDisplaySubtitle(target.itemNameKo, target.itemCode),
+                `${target.itemMainType}${target.itemSubType ? ` / ${target.itemSubType}` : ""}`,
+              ]
+                .filter(Boolean)
+                .join(" · ")}
             </p>
           </div>
         </div>

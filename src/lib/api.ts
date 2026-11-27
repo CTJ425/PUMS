@@ -8,6 +8,7 @@ import type {
   SpotlightJobId,
   SpotlightResponse,
   SpotlightSlot,
+  SpotlightStatOp,
 } from "../../shared/spotlight.ts";
 import type {
   CategoriesResponse,
@@ -250,8 +251,14 @@ export async function deleteWatchlistItem(id: string): Promise<void> {
 export async function fetchJobSpotlight(
   job: SpotlightJobId,
   slot: SpotlightSlot,
+  statOp: SpotlightStatOp = "gte",
+  statPct = 15,
 ): Promise<SpotlightResponse> {
-  return fetchJson<SpotlightResponse>(
-    `/api/market/spotlight?job=${encodeURIComponent(job)}&slot=${encodeURIComponent(slot)}`,
-  );
+  const qs = new URLSearchParams({
+    job,
+    slot,
+    statOp,
+    statPct: String(statPct),
+  });
+  return fetchJson<SpotlightResponse>(`/api/market/spotlight?${qs.toString()}`);
 }

@@ -84,6 +84,17 @@ export const MAGE_WEAPON_MAGIC_PCT_LINES_MIN = 2;
 export const ARMOUR_MAIN_STAT_PCT_MIN = 15;
 export const ALLOWED_WEAPON_POTENTIAL_GRADES = new Set([2, 3]); // 2=稀有, 3=罕見
 
+export type SpotlightStatOp = "gte" | "gt" | "eq" | "lt";
+
+export const SPOTLIGHT_STAT_OP_ORDER: SpotlightStatOp[] = ["gte", "gt", "eq", "lt"];
+
+export const SPOTLIGHT_STAT_OP_SYMBOLS: Record<SpotlightStatOp, string> = {
+  gte: "≥",
+  gt: ">",
+  eq: "=",
+  lt: "<",
+};
+
 export interface SpotlightEvaluation {
   matched: boolean;
   grade: number | null;
@@ -114,6 +125,7 @@ export interface SpotlightVariant {
   potentials: string[];
   metricLabel: string;
   metricValue: string;
+  numericMetric: number;
   matchedStat: MainStatLabel | null;
   matchedStats: MainStatLabel[];
   ruleSummary: string;
@@ -122,6 +134,8 @@ export interface SpotlightVariant {
 export interface SpotlightResponse {
   job: SpotlightJobId;
   slot: SpotlightSlot;
+  statOp: SpotlightStatOp;
+  statPct: number;
   fetchedAt: string;
   totalMatches: number;
   truncated: boolean;
@@ -135,6 +149,30 @@ export function isSpotlightJobId(value: string | null): value is SpotlightJobId 
 
 export function isSpotlightSlot(value: string | null): value is SpotlightSlot {
   return value === "weapon" || value === "armour_accessory";
+}
+
+export function isSpotlightStatOp(value: string | null): value is SpotlightStatOp {
+  return value === "gte" || value === "gt" || value === "eq" || value === "lt";
+}
+
+export function clampStatPct(raw: unknown, fallback = ARMOUR_MAIN_STAT_PCT_MIN): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(45, Math.trunc(n)));
+}
+
+export function matchesStatThreshold(total: number, op: SpotlightStatOp, pct: number): boolean {
+  if (total <= 0) return false;
+  switch (op) {
+    case "gte":
+      return total >= pct;
+    case "gt":
+      return total > pct;
+    case "eq":
+      return total === pct;
+    case "lt":
+      return total < pct;
+  }
 }
 
 export const WEAPON_SUBTYPE_OWNERS: Record<string, SpotlightJobId> = {
@@ -189,12 +227,13 @@ function readNumericStat(bucket: Record<string, unknown> | undefined, key: strin
 }
 
 /**
- * Evaluates a single equipment variant's `extra` against Job Spotlight v1.1 rules.
+ * Evaluates a single equipment variant's `extra` against Job Spotlight v1.3 rules.
  */
 export function evaluateSpotlightVariant(
   rawExtra: ExtraRecord | null | undefined,
   jobId: SpotlightJobId,
   slot: SpotlightSlot,
+  statFilter: { op: SpotlightStatOp; pct: number } = { op: "gte", pct: ARMOUR_MAIN_STAT_PCT_MIN },
 ): SpotlightEvaluation {
   const { grade, slots } = parsePotentialSlots(rawExtra);
   const decoded = decodePotentials(rawExtra);
@@ -270,8 +309,10 @@ export function evaluateSpotlightVariant(
     };
   }
 
-  // armour_accessory: main stat % sum >= 15
+  // armour_accessory: main stat % matching operator + percentage threshold
   const jobCfg = SPOTLIGHT_JOBS[jobId];
+  const targetOp = statFilter.op;
+  const targetPct = clampStatPct(statFilter.pct);
   const hits: Array<{ label: MainStatLabel; total: number }> = [];
 
   for (const spec of jobCfg.stats) {
@@ -279,13 +320,14 @@ export function evaluateSpotlightVariant(
     for (const s of slots) {
       total += readNumericStat(s.gr, spec.statKey);
     }
-    if (total >= ARMOUR_MAIN_STAT_PCT_MIN) {
+    if (matchesStatThreshold(total, targetOp, targetPct)) {
       hits.push({ label: spec.statLabel, total });
     }
   }
 
   if (hits.length === 0) {
-    return noMatch("主屬%", jobCfg.armourRuleLabel);
+    const statLabel = jobCfg.stats.map((s) => s.statLabel).join(" / ");
+    return noMatch("主屬%", `${statLabel} % ${SPOTLIGHT_STAT_OP_SYMBOLS[targetOp]} ${targetPct}%`);
   }
 
   const sortedHits = hits.toSorted((a, b) => b.total - a.total);

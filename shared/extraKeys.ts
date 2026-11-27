@@ -252,27 +252,77 @@ export function parsePotentialSlots(raw: ExtraRecord | null | undefined): Parsed
   return { grade, slots };
 }
 
+const HANGUL_RE = /[가-힣]/;
+
+const KOREAN_POTENTIAL_RULES: Array<[RegExp, string]> = [
+  [/보스\s*몬스터\s*공격\s*시\s*데미지/g, "BOSS傷"],
+  [/보스\s*데미지/g, "BOSS傷"],
+  [/몬스터\s*방어[력율]\s*(\d+%?)\s*무시/g, "無視防禦 $1"],
+  [/공격\s*시\s*치명적\s*상처\s*\+?(\d+%?)/g, "攻擊時致命傷 +$1"],
+  [/피해의\s*(\d+%?)\s*(HP|MP)\s*흡수/gi, "傷害 $1 $2 吸收"],
+  [/아이템\s*드롭률/g, "掉寶率"],
+  [/메소\s*획득량/g, "楓幣獲得"],
+  [/스킬\s*재사용\s*대기시간/g, "冷卻時間"],
+  [/모든\s*스킬\s*레벨/g, "全技能等級"],
+  [/크리티컬\s*확률/g, "爆擊率"],
+  [/크리티컬\s*데미지/g, "爆擊傷害"],
+  [/올스탯/g, "全屬性"],
+  [/공격력/g, "物攻"],
+  [/마력/g, "魔攻"],
+  [/물리방어력/g, "物防"],
+  [/마법방어력/g, "魔防"],
+  [/이동속도/g, "移速"],
+  [/점프력/g, "跳躍"],
+  [/명중률/g, "命中"],
+  [/회피율/g, "迴避"],
+  [/공격속도/g, "攻速"],
+  [/최대\s*HP/gi, "MaxHP"],
+  [/최대\s*MP/gi, "MaxMP"],
+  [/데미지/g, "總傷害"],
+  [/힘/g, "STR"],
+  [/민첩/g, "DEX"],
+  [/지력/g, "INT"],
+  [/행운/g, "LUK"],
+];
+
+/** Translate upstream Korean potential/stat phrases into zh-TW / English labels. */
+export function translatePotentialText(rawText: string): string {
+  let out = rawText.trim();
+  for (const [pattern, replacement] of KOREAN_POTENTIAL_RULES) {
+    out = out.replace(pattern, replacement);
+  }
+  return out.replace(/\s*:\s*/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function formatPotentialSlotBuckets(slot: PotentialSlot): string[] {
+  const parts: string[] = [];
+  const buckets: Array<{ data?: Record<string, number>; suffix: string }> = [
+    { data: slot.go, suffix: "" },
+    { data: slot.gr, suffix: "%" },
+    { data: slot.ge, suffix: "" },
+  ];
+  for (const { data, suffix } of buckets) {
+    if (!data || typeof data !== "object") continue;
+    for (const [statKey, val] of Object.entries(data)) {
+      const norm = normalizeExtraKeyAlias(statKey);
+      const label = EXTRA_STAT_LABELS_ZHTW[norm] ?? norm;
+      parts.push(`${label} +${val}${suffix}`);
+    }
+  }
+  return parts;
+}
+
 export function decodePotentials(raw: ExtraRecord | null | undefined): DecodedPotentials | null {
   const { grade, slots } = parsePotentialSlots(raw);
   const lines: string[] = [];
 
   for (const slot of slots) {
+    const parts = formatPotentialSlotBuckets(slot);
     if (typeof slot.text === "string" && slot.text.trim()) {
-      lines.push(slot.text.trim());
-      continue;
-    }
-    const parts: string[] = [];
-    const buckets: Array<{ data?: Record<string, number>; suffix: string }> = [
-      { data: slot.go, suffix: "" },
-      { data: slot.gr, suffix: "%" },
-      { data: slot.ge, suffix: "" },
-    ];
-    for (const { data, suffix } of buckets) {
-      if (!data || typeof data !== "object") continue;
-      for (const [statKey, val] of Object.entries(data)) {
-        const norm = normalizeExtraKeyAlias(statKey);
-        const label = EXTRA_STAT_LABELS_ZHTW[norm] ?? norm;
-        parts.push(`${label} +${val}${suffix}`);
+      const translated = translatePotentialText(slot.text);
+      if (!HANGUL_RE.test(translated) || parts.length === 0) {
+        lines.push(translated);
+        continue;
       }
     }
     if (parts.length > 0) lines.push(parts.join(" "));

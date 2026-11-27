@@ -1,13 +1,17 @@
 import { canonicalizeItemKey } from "../../../shared/itemKey.ts";
 import {
+  ARMOUR_MAIN_STAT_PCT_MIN,
   SPOTLIGHT_JOBS,
+  clampStatPct,
   evaluateSpotlightVariant,
   isSpotlightJobId,
   isSpotlightSlot,
+  isSpotlightStatOp,
   matchesJobRequirement,
   type SpotlightJobId,
   type SpotlightResponse,
   type SpotlightSlot,
+  type SpotlightStatOp,
   type SpotlightVariant,
 } from "../../../shared/spotlight.ts";
 import type { GroupedItem, PagedResponse } from "../../../shared/types.ts";
@@ -34,7 +38,25 @@ interface CandidateEntry {
   options: Set<string>;
 }
 
-function buildGroupedQueries(job: SpotlightJobId, slot: SpotlightSlot): GroupedQuerySpec[] {
+function buildStatOptionRange(optionCode: string, op: SpotlightStatOp, pct: number): string | null {
+  switch (op) {
+    case "gte":
+      return `${optionCode}:${pct}:`;
+    case "gt":
+      return `${optionCode}:${pct + 1}:`;
+    case "eq":
+      return `${optionCode}:${pct}:${pct}`;
+    case "lt":
+      return pct <= 1 ? null : `${optionCode}:1:${pct - 1}`;
+  }
+}
+
+function buildGroupedQueries(
+  job: SpotlightJobId,
+  slot: SpotlightSlot,
+  statOp: SpotlightStatOp,
+  statPct: number,
+): GroupedQuerySpec[] {
   if (slot === "weapon") {
     const option = job === "magician" ? "20112:1:,20301:2:3" : "20011:28:,20301:2:3";
     return [{ itemCategory: "EQUIPMENT_WEAPON", option }];
@@ -43,7 +65,8 @@ function buildGroupedQueries(job: SpotlightJobId, slot: SpotlightSlot): GroupedQ
   const queries: GroupedQuerySpec[] = [];
   for (const cat of ["EQUIPMENT_ARMOUR", "EQUIPMENT_ACCESSORY"]) {
     for (const stat of SPOTLIGHT_JOBS[job].stats) {
-      queries.push({ itemCategory: cat, option: `${stat.optionCode}:15:` });
+      const option = buildStatOptionRange(stat.optionCode, statOp, statPct);
+      if (option) queries.push({ itemCategory: cat, option });
     }
   }
   return queries;
@@ -73,6 +96,8 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
   const reqUrl = new URL(request.url);
   const rawJob = reqUrl.searchParams.get("job") ?? "warrior";
   const rawSlot = reqUrl.searchParams.get("slot") ?? "weapon";
+  const rawStatOp = reqUrl.searchParams.get("statOp") ?? "gte";
+  const rawStatPct = reqUrl.searchParams.get("statPct");
 
   if (!isSpotlightJobId(rawJob)) {
     return jsonResponse({ error: `Invalid job parameter: ${rawJob}` }, 400);
@@ -80,10 +105,15 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
   if (!isSpotlightSlot(rawSlot)) {
     return jsonResponse({ error: `Invalid slot parameter: ${rawSlot}` }, 400);
   }
+  if (!isSpotlightStatOp(rawStatOp)) {
+    return jsonResponse({ error: `Invalid statOp parameter: ${rawStatOp}` }, 400);
+  }
 
   const job: SpotlightJobId = rawJob;
   const slot: SpotlightSlot = rawSlot;
-  const kvKey = `spotlight:v1:${job}:${slot}`;
+  const statOp: SpotlightStatOp = rawStatOp;
+  const statPct = clampStatPct(rawStatPct ?? ARMOUR_MAIN_STAT_PCT_MIN);
+  const kvKey = `spotlight:v2:${job}:${slot}:${statOp}:${statPct}`;
 
   if (env.MARKET_CACHE) {
     const cachedText = await env.MARKET_CACHE.get(kvKey, "text");
@@ -101,7 +131,10 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
 
   const cache = (caches as unknown as { default?: Cache }).default;
   const cacheKey = new Request(
-    new URL(`/api/market/spotlight?job=${job}&slot=${slot}`, request.url).toString(),
+    new URL(
+      `/api/market/spotlight?job=${job}&slot=${slot}&statOp=${statOp}&statPct=${statPct}`,
+      request.url,
+    ).toString(),
     { method: "GET" },
   );
   if (cache) {
@@ -109,7 +142,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
     if (hit) return hit;
   }
 
-  const queries = buildGroupedQueries(job, slot);
+  const queries = buildGroupedQueries(job, slot, statOp, statPct);
   const candidateMap = new Map<string, CandidateEntry>();
   let rateLimitedStatus: number | null = null;
 
@@ -198,7 +231,10 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
 
   for (const list of optionBatches) {
     for (const item of list) {
-      const evaluation = evaluateSpotlightVariant(item.itemOption, job, slot);
+      const evaluation = evaluateSpotlightVariant(item.itemOption, job, slot, {
+        op: statOp,
+        pct: statPct,
+      });
       if (!evaluation.matched) continue;
 
       const variantId = canonicalizeItemKey(
@@ -224,6 +260,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
         potentials: evaluation.potentials,
         metricLabel: evaluation.metricLabel,
         metricValue: evaluation.metricValue,
+        numericMetric: evaluation.numericMetric,
         matchedStat: evaluation.matchedStat,
         matchedStats: evaluation.matchedStats,
         ruleSummary: evaluation.ruleSummary,
@@ -243,6 +280,8 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
   const body: SpotlightResponse = {
     job,
     slot,
+    statOp,
+    statPct,
     fetchedAt: new Date().toISOString(),
     totalMatches: variants.length,
     truncated: truncated || aborted,

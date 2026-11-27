@@ -1,22 +1,52 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { BookmarkPlus, Eye, RefreshCw, Shield, Sword } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  BookmarkPlus,
+  Eye,
+  RefreshCw,
+  Shield,
+  Sword,
+} from "lucide-react";
 import {
   SPOTLIGHT_JOBS,
   SPOTLIGHT_JOB_ORDER,
+  SPOTLIGHT_STAT_OP_ORDER,
+  SPOTLIGHT_STAT_OP_SYMBOLS,
+  clampStatPct,
   type SpotlightJobId,
   type SpotlightResponse,
   type SpotlightSlot,
+  type SpotlightStatOp,
   type SpotlightVariant,
 } from "../../shared/spotlight.ts";
 import { fetchJobSpotlight } from "../lib/api.ts";
 import type { BilingualDictionary } from "../lib/dictionary.ts";
 import { formatMesoCompact, formatMesoExact, formatRelativeTime } from "../lib/format.ts";
 
+export type SpotlightSortCol = "minPrice" | "numericMetric" | "onSaleCount";
+export type SpotlightSortDir = "ascending" | "descending";
+
+const STAT_PRESETS = [9, 12, 15, 18] as const;
+
 interface JobSpotlightPanelProps {
   job: SpotlightJobId;
   slot: SpotlightSlot;
+  statOp: SpotlightStatOp;
+  statPct: number;
   onJobChange: (job: SpotlightJobId) => void;
   onSlotChange: (slot: SpotlightSlot) => void;
+  onStatOpChange: (op: SpotlightStatOp) => void;
+  onStatPctChange: (pct: number) => void;
   onInspect: (variant: SpotlightVariant) => void;
   onTrack: (variant: SpotlightVariant) => void;
   dict: BilingualDictionary;
@@ -25,8 +55,12 @@ interface JobSpotlightPanelProps {
 export function JobSpotlightPanel({
   job,
   slot,
+  statOp,
+  statPct,
   onJobChange,
   onSlotChange,
+  onStatOpChange,
+  onStatPctChange,
   onInspect,
   onTrack,
   dict,
@@ -35,28 +69,43 @@ export function JobSpotlightPanel({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pirateStatFilter, setPirateStatFilter] = useState<"ALL" | "STR" | "DEX">("ALL");
+  const [pctInput, setPctInput] = useState(String(statPct));
+  const [sortCol, setSortCol] = useState<SpotlightSortCol>("minPrice");
+  const [sortDir, setSortDir] = useState<SpotlightSortDir>("ascending");
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const requestSeqRef = useRef(0);
 
-  const loadSpotlight = useCallback(async (targetJob: SpotlightJobId, targetSlot: SpotlightSlot) => {
-    const seq = ++requestSeqRef.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetchJobSpotlight(targetJob, targetSlot);
-      if (seq !== requestSeqRef.current) return;
-      setData(res);
-    } catch (err) {
-      if (seq !== requestSeqRef.current) return;
-      setError(err instanceof Error ? err.message : "無法載入職業重點裝備");
-    } finally {
-      if (seq === requestSeqRef.current) setLoading(false);
-    }
-  }, []);
+  useEffect(() => {
+    setPctInput(String(statPct));
+  }, [statPct]);
+
+  const loadSpotlight = useCallback(
+    async (
+      targetJob: SpotlightJobId,
+      targetSlot: SpotlightSlot,
+      targetOp: SpotlightStatOp,
+      targetPct: number,
+    ) => {
+      const seq = ++requestSeqRef.current;
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetchJobSpotlight(targetJob, targetSlot, targetOp, targetPct);
+        if (seq !== requestSeqRef.current) return;
+        setData(res);
+      } catch (err) {
+        if (seq !== requestSeqRef.current) return;
+        setError(err instanceof Error ? err.message : "無法載入職業重點裝備");
+      } finally {
+        if (seq === requestSeqRef.current) setLoading(false);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
-    void loadSpotlight(job, slot);
-  }, [job, slot, loadSpotlight]);
+    void loadSpotlight(job, slot, statOp, statPct);
+  }, [job, slot, statOp, statPct, loadSpotlight]);
 
   useEffect(() => {
     if (job !== "pirate" || slot !== "armour_accessory") {
@@ -80,18 +129,68 @@ export function JobSpotlightPanel({
     }
   };
 
+  const toggleSort = (col: SpotlightSortCol) => {
+    if (sortCol === col) {
+      setSortDir((d) => (d === "ascending" ? "descending" : "ascending"));
+    } else {
+      setSortCol(col);
+      setSortDir(col === "minPrice" ? "ascending" : "descending");
+    }
+  };
+
+  const renderSortIcon = (col: SpotlightSortCol) => {
+    if (sortCol !== col) return <ArrowUpDown size={13} aria-hidden="true" />;
+    return sortDir === "ascending" ? (
+      <ArrowUp size={13} aria-hidden="true" />
+    ) : (
+      <ArrowDown size={13} aria-hidden="true" />
+    );
+  };
+
+  const commitPctInput = (e?: FormEvent) => {
+    e?.preventDefault();
+    const clamped = clampStatPct(pctInput, statPct);
+    setPctInput(String(clamped));
+    if (clamped !== statPct) {
+      onStatPctChange(clamped);
+    }
+  };
+
   const jobCfg = SPOTLIGHT_JOBS[job];
-  const ruleText = slot === "weapon" ? jobCfg.weaponRuleLabel : jobCfg.armourRuleLabel;
-  const activeData = data && data.job === job && data.slot === slot ? data : null;
+  const ruleText =
+    slot === "weapon"
+      ? jobCfg.weaponRuleLabel
+      : `${jobCfg.stats.map((s) => s.statLabel).join(" / ")} % ${SPOTLIGHT_STAT_OP_SYMBOLS[statOp]} ${statPct}%`;
+
+  const activeData =
+    data &&
+    data.job === job &&
+    data.slot === slot &&
+    (slot === "weapon" || (data.statOp === statOp && data.statPct === statPct))
+      ? data
+      : null;
   const isWaitingForCurrent = loading || (!activeData && !error);
 
   const visibleVariants = useMemo(() => {
-    const list = activeData?.variants ?? [];
-    if (job !== "pirate" || slot !== "armour_accessory" || pirateStatFilter === "ALL") {
-      return list;
-    }
-    return list.filter((v) => v.matchedStats.includes(pirateStatFilter));
-  }, [activeData, job, slot, pirateStatFilter]);
+    const base = activeData?.variants ?? [];
+    const filtered =
+      job === "pirate" && slot === "armour_accessory" && pirateStatFilter !== "ALL"
+        ? base.filter((v) => v.matchedStats.includes(pirateStatFilter))
+        : base;
+
+    const factor = sortDir === "ascending" ? 1 : -1;
+    return filtered.toSorted((a, b) => {
+      if (sortCol === "numericMetric") {
+        const diff = (a.numericMetric - b.numericMetric) * factor;
+        return diff !== 0 ? diff : a.minPrice - b.minPrice;
+      }
+      if (sortCol === "onSaleCount") {
+        const diff = (a.onSaleCount - b.onSaleCount) * factor;
+        return diff !== 0 ? diff : a.minPrice - b.minPrice;
+      }
+      return (a.minPrice - b.minPrice) * factor || b.onSaleCount - a.onSaleCount;
+    });
+  }, [activeData, job, slot, pirateStatFilter, sortCol, sortDir]);
 
   return (
     <section
@@ -99,13 +198,9 @@ export function JobSpotlightPanel({
       style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
       aria-label="各職業重點裝備排行榜"
     >
-      {/* Job tabs */}
+      {/* Row 1: Job tabs + metadata + rescan */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div
-          role="tablist"
-          aria-label="職業分類"
-          className="flex flex-wrap gap-1.5"
-        >
+        <div role="tablist" aria-label="職業分類" className="flex flex-wrap gap-1.5">
           {SPOTLIGHT_JOB_ORDER.map((id, idx) => {
             const cfg = SPOTLIGHT_JOBS[id];
             const selected = job === id;
@@ -144,101 +239,203 @@ export function JobSpotlightPanel({
           })}
         </div>
 
-        <button
-          type="button"
-          onClick={() => void loadSpotlight(job, slot)}
-          disabled={loading}
-          className="inline-flex items-center gap-1 rounded border px-2.5 py-1.5 text-xs font-medium"
-          style={{ borderColor: "var(--border)", color: "var(--text-secondary)" }}
-        >
-          <RefreshCw size={12} className={loading ? "animate-spin" : ""} aria-hidden="true" />
-          <span>重新掃描</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+          {activeData && (
+            <span className="tabular-nums">
+              掃描 {activeData.candidatesScanned} 款・符合 {visibleVariants.length} 件
+              {activeData.fetchedAt ? `・${formatRelativeTime(activeData.fetchedAt)}` : ""}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => void loadSpotlight(job, slot, statOp, statPct)}
+            disabled={loading}
+            className="inline-flex items-center gap-1 rounded border px-2.5 py-1.5 text-xs font-medium"
+            style={{ borderColor: "var(--border)", color: "var(--text-secondary)" }}
+          >
+            <RefreshCw size={12} className={loading ? "animate-spin" : ""} aria-hidden="true" />
+            <span>重新掃描</span>
+          </button>
+        </div>
       </div>
 
-      {/* Slot toggle + Pirate STR/DEX subfilter */}
+      {/* Row 2: Slot selector + custom main stat % filter + rule badge */}
       <div
         role="tabpanel"
         id="spotlight-tabpanel"
         aria-labelledby={`spotlight-tab-${job}`}
         className="space-y-3"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              aria-pressed={slot === "weapon"}
-              onClick={() => onSlotChange("weapon")}
-              className="inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-semibold"
-              style={{
-                borderColor: slot === "weapon" ? "var(--accent)" : "var(--border)",
-                backgroundColor:
-                  slot === "weapon"
-                    ? "color-mix(in srgb, var(--accent) 12%, transparent)"
-                    : "transparent",
-                color: slot === "weapon" ? "var(--accent)" : "var(--text-secondary)",
-              }}
-            >
-              <Sword size={13} aria-hidden="true" />
-              <span>武器重點</span>
-            </button>
-            <button
-              type="button"
-              aria-pressed={slot === "armour_accessory"}
-              onClick={() => onSlotChange("armour_accessory")}
-              className="inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-semibold"
-              style={{
-                borderColor: slot === "armour_accessory" ? "var(--accent)" : "var(--border)",
-                backgroundColor:
-                  slot === "armour_accessory"
-                    ? "color-mix(in srgb, var(--accent) 12%, transparent)"
-                    : "transparent",
-                color: slot === "armour_accessory" ? "var(--accent)" : "var(--text-secondary)",
-              }}
-            >
-              <Shield size={13} aria-hidden="true" />
-              <span>防具與飾品（主屬 ≥ 15%）</span>
-            </button>
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-2"
+          style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                aria-pressed={slot === "weapon"}
+                onClick={() => onSlotChange("weapon")}
+                className="inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-semibold"
+                style={{
+                  borderColor: slot === "weapon" ? "var(--accent)" : "var(--border)",
+                  backgroundColor:
+                    slot === "weapon"
+                      ? "color-mix(in srgb, var(--accent) 12%, transparent)"
+                      : "var(--bg-surface)",
+                  color: slot === "weapon" ? "var(--accent)" : "var(--text-secondary)",
+                }}
+              >
+                <Sword size={13} aria-hidden="true" />
+                <span>武器重點</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={slot === "armour_accessory"}
+                onClick={() => onSlotChange("armour_accessory")}
+                className="inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-semibold"
+                style={{
+                  borderColor: slot === "armour_accessory" ? "var(--accent)" : "var(--border)",
+                  backgroundColor:
+                    slot === "armour_accessory"
+                      ? "color-mix(in srgb, var(--accent) 12%, transparent)"
+                      : "var(--bg-surface)",
+                  color: slot === "armour_accessory" ? "var(--accent)" : "var(--text-secondary)",
+                }}
+              >
+                <Shield size={13} aria-hidden="true" />
+                <span>防具與飾品（主屬%）</span>
+              </button>
+            </div>
 
-            {job === "pirate" && slot === "armour_accessory" && (
-              <div className="ml-1 flex items-center gap-1 border-l pl-2" style={{ borderColor: "var(--border)" }}>
-                {(["ALL", "STR", "DEX"] as const).map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    aria-pressed={pirateStatFilter === st}
-                    onClick={() => setPirateStatFilter(st)}
-                    className="rounded border px-2 py-0.5 text-[11px] font-medium"
+            {slot === "armour_accessory" && (
+              <div
+                className="flex flex-wrap items-center gap-1.5 border-l pl-2.5"
+                style={{ borderColor: "var(--border)" }}
+              >
+                <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+                  主屬%
+                </span>
+                <div className="flex items-center gap-0.5" role="group" aria-label="比較運算子">
+                  {SPOTLIGHT_STAT_OP_ORDER.map((op) => (
+                    <button
+                      key={op}
+                      type="button"
+                      aria-pressed={statOp === op}
+                      aria-label={`主屬性比較條件 ${SPOTLIGHT_STAT_OP_SYMBOLS[op]}`}
+                      onClick={() => onStatOpChange(op)}
+                      className="min-w-7 rounded border px-2 py-0.5 text-xs font-semibold"
+                      style={{
+                        borderColor: statOp === op ? "var(--accent)" : "var(--border)",
+                        backgroundColor:
+                          statOp === op
+                            ? "color-mix(in srgb, var(--accent) 14%, transparent)"
+                            : "var(--bg-surface)",
+                        color: statOp === op ? "var(--accent)" : "var(--text-primary)",
+                      }}
+                    >
+                      {SPOTLIGHT_STAT_OP_SYMBOLS[op]}
+                    </button>
+                  ))}
+                </div>
+
+                <form onSubmit={commitPctInput} className="inline-flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={1}
+                    max={45}
+                    value={pctInput}
+                    onChange={(e) => setPctInput(e.target.value)}
+                    onBlur={() => commitPctInput()}
+                    aria-label="主屬性百分比數值"
+                    className="tabular-nums w-14 rounded border px-2 py-0.5 text-xs font-semibold"
                     style={{
-                      borderColor: pirateStatFilter === st ? "var(--accent)" : "var(--border)",
-                      color: pirateStatFilter === st ? "var(--accent)" : "var(--text-secondary)",
-                      backgroundColor:
-                        pirateStatFilter === st
-                          ? "color-mix(in srgb, var(--accent) 10%, transparent)"
-                          : "transparent",
+                      borderColor: "var(--border)",
+                      backgroundColor: "var(--bg-surface)",
+                      color: "var(--text-primary)",
+                    }}
+                  />
+                  <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                    %
+                  </span>
+                  <button
+                    type="submit"
+                    className="rounded border px-2 py-0.5 text-xs font-medium"
+                    style={{
+                      borderColor: "var(--border-strong)",
+                      backgroundColor: "var(--bg-surface)",
+                      color: "var(--text-primary)",
                     }}
                   >
-                    {st === "ALL" ? "全部主屬" : `${st} ≥ 15%`}
+                    套用
                   </button>
-                ))}
+                </form>
+
+                <div className="flex items-center gap-1" role="group" aria-label="快速門檻">
+                  {STAT_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      aria-pressed={statPct === preset}
+                      onClick={() => {
+                        setPctInput(String(preset));
+                        onStatPctChange(preset);
+                      }}
+                      className="tabular-nums rounded border px-2 py-0.5 text-[11px] font-medium"
+                      style={{
+                        borderColor: statPct === preset ? "var(--accent)" : "var(--border)",
+                        color: statPct === preset ? "var(--accent)" : "var(--text-secondary)",
+                        backgroundColor:
+                          statPct === preset
+                            ? "color-mix(in srgb, var(--accent) 10%, transparent)"
+                            : "var(--bg-surface)",
+                      }}
+                    >
+                      {preset}%
+                    </button>
+                  ))}
+                </div>
+
+                {job === "pirate" && (
+                  <div
+                    className="flex items-center gap-1 border-l pl-2"
+                    style={{ borderColor: "var(--border)" }}
+                  >
+                    {(["ALL", "STR", "DEX"] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        aria-pressed={pirateStatFilter === st}
+                        onClick={() => setPirateStatFilter(st)}
+                        className="rounded border px-2 py-0.5 text-[11px] font-medium"
+                        style={{
+                          borderColor: pirateStatFilter === st ? "var(--accent)" : "var(--border)",
+                          color: pirateStatFilter === st ? "var(--accent)" : "var(--text-secondary)",
+                          backgroundColor:
+                            pirateStatFilter === st
+                              ? "color-mix(in srgb, var(--accent) 10%, transparent)"
+                              : "var(--bg-surface)",
+                        }}
+                      >
+                        {st === "ALL" ? "全部" : st}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
-            <span
-              className="rounded border px-2 py-0.5 font-medium"
-              style={{ borderColor: "var(--border)", color: "var(--text-primary)" }}
-            >
-              篩選條件：{jobCfg.labelZh}・{ruleText}
-            </span>
-            {activeData && (
-              <span className="tabular-nums">
-                掃描 {activeData.candidatesScanned} 款基底・符合 {visibleVariants.length} 件
-                {activeData.fetchedAt ? `・更新於 ${formatRelativeTime(activeData.fetchedAt)}` : ""}
-              </span>
-            )}
-          </div>
+          <span
+            className="rounded border px-2 py-0.5 text-xs font-medium tabular-nums"
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--bg-surface)",
+              color: "var(--text-primary)",
+            }}
+          >
+            條件：{jobCfg.labelZh}・{ruleText}
+          </span>
         </div>
 
         {error && (
@@ -256,7 +453,8 @@ export function JobSpotlightPanel({
         )}
 
         <p role="status" className="visually-hidden">
-          已顯示 {jobCfg.labelZh} {slot === "weapon" ? "武器重點" : "防具與飾品"} 共 {visibleVariants.length} 件，依最低價由低到高排序
+          已顯示 {jobCfg.labelZh} {slot === "weapon" ? "武器重點" : "防具與飾品"} 共{" "}
+          {visibleVariants.length} 件
         </p>
 
         <div
@@ -267,21 +465,37 @@ export function JobSpotlightPanel({
         >
           <table className="market-table" role="table">
             <caption className="visually-hidden">
-              {jobCfg.labelZh} 重點裝備最低價排行表（由低到高排序）
+              {jobCfg.labelZh} 重點裝備排行榜（點擊表頭可排序）
             </caption>
             <thead>
               <tr role="row">
                 <th scope="col">裝備</th>
-                <th scope="col">達標重點</th>
-                <th scope="col">潛能明細</th>
-                <th scope="col" aria-sort="ascending">
-                  最低價（單價）
+                <th scope="col" aria-sort={sortCol === "numericMetric" ? sortDir : undefined}>
+                  <button type="button" onClick={() => toggleSort("numericMetric")}>
+                    <span>達標重點</span>
+                    {renderSortIcon("numericMetric")}
+                  </button>
                 </th>
-                <th scope="col">在售數</th>
+                <th scope="col">潛能明細</th>
+                <th scope="col" aria-sort={sortCol === "minPrice" ? sortDir : undefined}>
+                  <button type="button" onClick={() => toggleSort("minPrice")}>
+                    <span>最低價（單價）</span>
+                    {renderSortIcon("minPrice")}
+                  </button>
+                </th>
+                <th scope="col" aria-sort={sortCol === "onSaleCount" ? sortDir : undefined}>
+                  <button type="button" onClick={() => toggleSort("onSaleCount")}>
+                    <span>在售數</span>
+                    {renderSortIcon("onSaleCount")}
+                  </button>
+                </th>
                 <th scope="col">操作</th>
               </tr>
             </thead>
-            <tbody role="rowgroup" style={{ opacity: loading && visibleVariants.length > 0 ? 0.6 : 1 }}>
+            <tbody
+              role="rowgroup"
+              style={{ opacity: loading && visibleVariants.length > 0 ? 0.6 : 1 }}
+            >
               {isWaitingForCurrent && visibleVariants.length === 0 ? (
                 Array.from({ length: 5 }).map((_, idx) => (
                   <tr key={`sp-skeleton-${idx}`} role="row">
@@ -306,10 +520,11 @@ export function JobSpotlightPanel({
               ) : (
                 visibleVariants.map((variant) => {
                   const zhTw = dict.getZhTwName(variant.nameKo);
+                  const subtitle = dict.getDisplaySubtitle(variant.nameKo, variant.itemCode);
                   const iconUrl = dict.getItemIconUrl(variant.nameKo, variant.itemCode);
                   return (
                     <tr key={variant.variantId} role="row">
-                      <th scope="row" role="rowheader" className="min-w-[155px] text-left font-normal">
+                      <th scope="row" role="rowheader" className="min-w-[165px] text-left font-normal">
                         <button
                           type="button"
                           onClick={() => onInspect(variant)}
@@ -332,9 +547,12 @@ export function JobSpotlightPanel({
                           </div>
                           <div className="min-w-0">
                             <div className="truncate font-semibold">{zhTw}</div>
-                            {zhTw !== variant.nameKo && (
-                              <div className="truncate text-xs" style={{ color: "var(--text-secondary)" }}>
-                                {variant.nameKo}
+                            {subtitle && (
+                              <div
+                                className="truncate text-xs"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {subtitle}
                               </div>
                             )}
                           </div>
@@ -348,7 +566,8 @@ export function JobSpotlightPanel({
                               className="whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px] font-semibold"
                               style={{
                                 borderColor: "var(--border-strong)",
-                                color: variant.grade === 3 ? "var(--accent)" : "var(--text-primary)",
+                                color:
+                                  variant.grade === 3 ? "var(--accent)" : "var(--text-primary)",
                               }}
                             >
                               {variant.gradeLabel}
@@ -369,9 +588,12 @@ export function JobSpotlightPanel({
                         </div>
                       </td>
 
-                      <td data-label="潛能明細" role="cell" className="min-w-[115px]">
+                      <td data-label="潛能明細" role="cell" className="min-w-[125px]">
                         {variant.potentials.length > 0 ? (
-                          <ul className="space-y-0.5 whitespace-nowrap text-xs" style={{ color: "var(--text-secondary)" }}>
+                          <ul
+                            className="space-y-0.5 whitespace-nowrap text-xs"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
                             {variant.potentials.map((line, i) => (
                               <li key={`${variant.variantId}-pot-${i}`}>{line}</li>
                             ))}

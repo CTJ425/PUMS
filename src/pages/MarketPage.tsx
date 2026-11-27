@@ -2,10 +2,14 @@ import { useCallback, useEffect, useState } from "react";
 import { normalizeExtra } from "../../shared/extraKeys.ts";
 import { parseOptionQuery, serializeOptionQuery } from "../../shared/optionCodes.ts";
 import {
+  ARMOUR_MAIN_STAT_PCT_MIN,
+  clampStatPct,
   isSpotlightJobId,
   isSpotlightSlot,
+  isSpotlightStatOp,
   type SpotlightJobId,
   type SpotlightSlot,
+  type SpotlightStatOp,
 } from "../../shared/spotlight.ts";
 import { AdvancedOptionsDialog } from "../components/AdvancedOptionsDialog.tsx";
 import { CategorySidebar } from "../components/CategorySidebar.tsx";
@@ -48,6 +52,22 @@ export function MarketPage() {
       return isSpotlightSlot(slot) ? slot : "weapon";
     } catch {
       return "weapon";
+    }
+  });
+  const [statOp, setStatOp] = useState<SpotlightStatOp>(() => {
+    try {
+      const op = new URLSearchParams(window.location.search).get("op");
+      return isSpotlightStatOp(op) ? op : "gte";
+    } catch {
+      return "gte";
+    }
+  });
+  const [statPct, setStatPct] = useState<number>(() => {
+    try {
+      const pct = new URLSearchParams(window.location.search).get("pct");
+      return pct != null ? clampStatPct(pct) : ARMOUR_MAIN_STAT_PCT_MIN;
+    } catch {
+      return ARMOUR_MAIN_STAT_PCT_MIN;
     }
   });
   const [theme, setTheme] = useState<"system" | "light" | "dark">(() => {
@@ -94,6 +114,10 @@ export function MarketPage() {
       sp.set("view", "spotlight");
       sp.set("job", spotlightJob);
       sp.set("slot", spotlightSlot);
+      if (spotlightSlot === "armour_accessory") {
+        sp.set("op", statOp);
+        sp.set("pct", String(statPct));
+      }
     } else {
       if (market.queryText.trim()) sp.set("q", market.queryText.trim());
       if (market.selectedCategory) sp.set("cat", market.selectedCategory);
@@ -106,6 +130,8 @@ export function MarketPage() {
     viewMode,
     spotlightJob,
     spotlightSlot,
+    statOp,
+    statPct,
     market.queryText,
     market.selectedCategory,
     market.optionFilters,
@@ -135,6 +161,8 @@ export function MarketPage() {
           if (val.trim() && viewMode === "spotlight") setViewMode("market");
         }}
         onClearQuery={() => market.updateQueryText("")}
+        viewMode={viewMode}
+        onViewModeChange={setViewMode}
         dictReady={dictReady}
         status={market.status}
         watchlistCount={watchlist.items.length}
@@ -158,28 +186,30 @@ export function MarketPage() {
       )}
 
       <main className="mx-auto flex max-w-[1480px] flex-col gap-4 p-4 lg:flex-row lg:items-start">
-        <CategorySidebar
-          categories={market.categories}
-          selectedCategory={market.selectedCategory}
-          onSelectCategory={(cat) => {
-            market.selectCategory(cat);
-            setViewMode("market");
-          }}
-          supportsOptionFilters={market.categoryParams.supportsOptionFilters}
-          optionFilters={market.optionFilters}
-          onRemoveOptionFilter={(code) =>
-            market.setOptionFilters((prev) => prev.filter((f) => f.code !== code))
-          }
-          onOpenOptionsDialog={() => setAdvOpen(true)}
-          onResetAll={() => {
-            market.selectCategory(null);
-            market.updateQueryText("");
-            market.setOptionFilters([]);
-            setViewMode("market");
-          }}
-        />
+        {viewMode === "market" && (
+          <CategorySidebar
+            categories={market.categories}
+            selectedCategory={market.selectedCategory}
+            onSelectCategory={(cat) => {
+              market.selectCategory(cat);
+              setViewMode("market");
+            }}
+            supportsOptionFilters={market.categoryParams.supportsOptionFilters}
+            optionFilters={market.optionFilters}
+            onRemoveOptionFilter={(code) =>
+              market.setOptionFilters((prev) => prev.filter((f) => f.code !== code))
+            }
+            onOpenOptionsDialog={() => setAdvOpen(true)}
+            onResetAll={() => {
+              market.selectCategory(null);
+              market.updateQueryText("");
+              market.setOptionFilters([]);
+              setViewMode("market");
+            }}
+          />
+        )}
 
-        <div className="min-w-0 flex-1 space-y-4">
+        <div className="min-w-0 flex-1 space-y-3">
           <WatchlistStrip
             items={watchlist.items}
             configured={watchlist.configured}
@@ -199,58 +229,16 @@ export function MarketPage() {
             onRemove={watchlist.removeItem}
           />
 
-          {/* Main view switch */}
-          <div
-            className="flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2"
-            style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
-          >
-            <div className="flex items-center gap-1.5" role="group" aria-label="查詢檢視模式">
-              <button
-                type="button"
-                aria-pressed={viewMode === "market"}
-                onClick={() => setViewMode("market")}
-                className="rounded border px-3 py-1.5 text-xs font-semibold transition-colors"
-                style={{
-                  borderColor: viewMode === "market" ? "var(--accent)" : "var(--border)",
-                  backgroundColor:
-                    viewMode === "market"
-                      ? "color-mix(in srgb, var(--accent) 14%, transparent)"
-                      : "var(--bg-canvas)",
-                  color: viewMode === "market" ? "var(--accent)" : "var(--text-primary)",
-                }}
-              >
-                全部商品查詢
-              </button>
-              <button
-                type="button"
-                aria-pressed={viewMode === "spotlight"}
-                onClick={() => setViewMode("spotlight")}
-                className="rounded border px-3 py-1.5 text-xs font-semibold transition-colors"
-                style={{
-                  borderColor: viewMode === "spotlight" ? "var(--accent)" : "var(--border)",
-                  backgroundColor:
-                    viewMode === "spotlight"
-                      ? "color-mix(in srgb, var(--accent) 14%, transparent)"
-                      : "var(--bg-canvas)",
-                  color: viewMode === "spotlight" ? "var(--accent)" : "var(--text-primary)",
-                }}
-              >
-                各職業重點裝備（低價排行）
-              </button>
-            </div>
-            <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-              {viewMode === "spotlight"
-                ? "依職業武器門檻與主屬性 15%+ 自動篩選，價格由低到高排列"
-                : "支援雙語品名、67 項裝備能力篩選與價格排行"}
-            </p>
-          </div>
-
           {viewMode === "spotlight" ? (
             <JobSpotlightPanel
               job={spotlightJob}
               slot={spotlightSlot}
+              statOp={statOp}
+              statPct={statPct}
               onJobChange={setSpotlightJob}
               onSlotChange={setSpotlightSlot}
+              onStatOpChange={setStatOp}
+              onStatPctChange={setStatPct}
               onInspect={(variant) =>
                 setInspectTarget({
                   itemCode: variant.itemCode,
@@ -384,6 +372,19 @@ export function MarketPage() {
         onClose={() => watchlist.setWriteKeyModalOpen(false)}
         onSave={watchlist.saveWriteKey}
       />
+
+      <div
+        data-testid="app-version"
+        aria-label="版本資訊"
+        className="pointer-events-none fixed bottom-2.5 left-2.5 z-30 select-none rounded border px-2 py-0.5 text-[11px] font-medium tabular-nums"
+        style={{
+          borderColor: "var(--border)",
+          backgroundColor: "color-mix(in srgb, var(--bg-surface) 92%, transparent)",
+          color: "var(--text-secondary)",
+        }}
+      >
+        v{__APP_VERSION__} · {__GIT_SHA__}
+      </div>
     </div>
   );
 }

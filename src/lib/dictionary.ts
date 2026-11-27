@@ -29,6 +29,7 @@ interface SearchIndexEntry {
 
 export class BilingualDictionary {
   private readonly localeByCompactKo = new Map<string, string>();
+  private readonly enByCompactKo = new Map<string, string>();
   private readonly itemByKoCompact = new Map<string, GameInfoItem>();
   private readonly itemByCode = new Map<string, GameInfoItem>();
   private readonly searchEntries: SearchIndexEntry[] = [];
@@ -48,6 +49,9 @@ export class BilingualDictionary {
         if (item.loc?.zhTw) {
           this.localeByCompactKo.set(compact, item.loc.zhTw);
         }
+        if (item.loc?.en) {
+          this.enByCompactKo.set(compact, item.loc.en);
+        }
       }
     }
 
@@ -55,9 +59,13 @@ export class BilingualDictionary {
     if (nameLocale) {
       for (const [compactKey, entry] of Object.entries(nameLocale)) {
         const ko = entry.ko || compactKey;
-        const zhTw = entry.zhTw || this.localeByCompactKo.get(compactKoKey(ko)) || ko;
-        this.localeByCompactKo.set(compactKoKey(ko), zhTw);
-        seenKo.add(compactKoKey(ko));
+        const compact = compactKoKey(ko);
+        const zhTw = entry.zhTw || this.localeByCompactKo.get(compact) || ko;
+        this.localeByCompactKo.set(compact, zhTw);
+        if (entry.en && !this.enByCompactKo.has(compact)) {
+          this.enByCompactKo.set(compact, entry.en);
+        }
+        seenKo.add(compact);
 
         const norms = [ko, entry.zhTw, entry.zhCn, entry.en, entry.ja]
           .filter((v): v is string => Boolean(v))
@@ -88,6 +96,14 @@ export class BilingualDictionary {
 
   getZhTwName(koName: string): string {
     return this.localeByCompactKo.get(compactKoKey(koName)) ?? koName;
+  }
+
+  /** Returns English subtitle when available (never exposes raw Korean Hangul). */
+  getDisplaySubtitle(koName: string, itemCode?: string): string | null {
+    const byCode = itemCode ? this.itemByCode.get(itemCode)?.loc?.en : undefined;
+    const en = byCode || this.enByCompactKo.get(compactKoKey(koName)) || null;
+    if (!en || /[가-힣]/.test(en)) return null;
+    return en === this.getZhTwName(koName) ? null : en;
   }
 
   getItemIconUrl(koName: string, itemCode?: string): string {

@@ -31,22 +31,36 @@ export function WatchlistStrip({
 
   return (
     <section
-      className="rounded border p-3"
+      className={items.length === 0 ? "rounded border px-3 py-2" : "rounded border p-3"}
       style={{
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border)",
       }}
       aria-labelledby="watchlist-heading"
     >
-      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+      <div
+        className={
+          items.length === 0
+            ? "flex flex-wrap items-center justify-between gap-2"
+            : "mb-2.5 flex flex-wrap items-center justify-between gap-2"
+        }
+      >
+        <div className="flex flex-wrap items-center gap-2">
           <h2 id="watchlist-heading" className="text-sm font-semibold">
-            低價盯盤追蹤清單（Supabase 快照）
+            低價盯盤追蹤
           </h2>
-          {!configured && (
+          {items.length === 0 ? (
             <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
-              尚未設定 Supabase 環境變數，僅顯示即時查詢
+              {configured
+                ? "尚未追蹤道具 — 點擊下方商品「加入追蹤」，每 5 分鐘自動快照最低價"
+                : "尚未設定 Supabase 環境變數，僅顯示即時查詢（追蹤將每 5 分鐘採集）"}
             </span>
+          ) : (
+            !configured && (
+              <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                尚未設定 Supabase 環境變數，僅顯示即時查詢
+              </span>
+            )
           )}
         </div>
         <button
@@ -61,11 +75,7 @@ export function WatchlistStrip({
         </button>
       </div>
 
-      {items.length === 0 ? (
-        <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-          尚未加入追蹤道具。從下方價格表點擊任一道具並按「加入追蹤」，Cron Worker 將每 5 分鐘自動紀錄最低價。
-        </p>
-      ) : (
+      {items.length > 0 && (
         <div className="flex gap-2.5 overflow-x-auto pb-1">
           {items.map((item) => {
             const snap = item.latest_snapshot;

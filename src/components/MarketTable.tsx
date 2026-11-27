@@ -151,6 +151,7 @@ export function MarketTable({
               items.map((item) => {
                 const rowKey = `${item.itemMainType}:${item.itemSubType ?? "_"}:${item.itemCode}`;
                 const zhTw = dict.getZhTwName(item.itemName);
+                const subtitle = dict.getDisplaySubtitle(item.itemName, item.itemCode);
                 const iconUrl = dict.getItemIconUrl(item.itemName, item.itemCode);
                 return (
                   <tr key={rowKey} role="row">
@@ -177,12 +178,12 @@ export function MarketTable({
                         </div>
                         <div className="min-w-0">
                           <div className="font-semibold">{zhTw}</div>
-                          {zhTw !== item.itemName && (
+                          {subtitle && (
                             <div
                               className="text-xs"
                               style={{ color: "var(--text-secondary)" }}
                             >
-                              {item.itemName}
+                              {subtitle}
                             </div>
                           )}
                         </div>

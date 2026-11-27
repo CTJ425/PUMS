@@ -6,6 +6,8 @@ interface CommandBarProps {
   queryText: string;
   onQueryChange: (val: string) => void;
   onClearQuery: () => void;
+  viewMode: "market" | "spotlight";
+  onViewModeChange: (mode: "market" | "spotlight") => void;
   dictReady: boolean;
   status: MarketStatus | null;
   watchlistCount: number;
@@ -19,6 +21,8 @@ export function CommandBar({
   queryText,
   onQueryChange,
   onClearQuery,
+  viewMode,
+  onViewModeChange,
   dictReady,
   status,
   watchlistCount,
@@ -76,6 +80,41 @@ export function CommandBar({
             />
             {status?.closed ? "官方維護中" : "同步連線中"}
           </span>
+
+          <nav className="flex items-center gap-1" aria-label="查詢檢視模式">
+            <button
+              type="button"
+              aria-pressed={viewMode === "market"}
+              onClick={() => onViewModeChange("market")}
+              className="rounded border px-2.5 py-1 text-xs font-semibold transition-colors"
+              style={{
+                borderColor: viewMode === "market" ? "var(--accent)" : "var(--border)",
+                backgroundColor:
+                  viewMode === "market"
+                    ? "color-mix(in srgb, var(--accent) 14%, transparent)"
+                    : "var(--bg-canvas)",
+                color: viewMode === "market" ? "var(--accent)" : "var(--text-secondary)",
+              }}
+            >
+              全部商品
+            </button>
+            <button
+              type="button"
+              aria-pressed={viewMode === "spotlight"}
+              onClick={() => onViewModeChange("spotlight")}
+              className="rounded border px-2.5 py-1 text-xs font-semibold transition-colors"
+              style={{
+                borderColor: viewMode === "spotlight" ? "var(--accent)" : "var(--border)",
+                backgroundColor:
+                  viewMode === "spotlight"
+                    ? "color-mix(in srgb, var(--accent) 14%, transparent)"
+                    : "var(--bg-canvas)",
+                color: viewMode === "spotlight" ? "var(--accent)" : "var(--text-secondary)",
+              }}
+            >
+              各職業重點裝備
+            </button>
+          </nav>
         </div>
 
         <div className="relative min-w-[240px] flex-1 max-w-md">
