@@ -3,4 +3,4 @@ main = "src/index.ts"
 compatibility_date = "2025-05-01"
 
 [triggers]
-crons = ["*/15 * * * *"]
+crons = ["*/5 * * * *"]

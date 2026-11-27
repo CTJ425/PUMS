@@ -1,0 +1,275 @@
+import { canonicalizeItemKey } from "../../../shared/itemKey.ts";
+import {
+  SPOTLIGHT_JOBS,
+  evaluateSpotlightVariant,
+  isSpotlightJobId,
+  isSpotlightSlot,
+  matchesJobRequirement,
+  type SpotlightJobId,
+  type SpotlightResponse,
+  type SpotlightSlot,
+  type SpotlightVariant,
+} from "../../../shared/spotlight.ts";
+import type { GroupedItem, PagedResponse } from "../../../shared/types.ts";
+import {
+  UPSTREAM_BASE,
+  fetchUpstreamJson,
+  jsonResponse,
+  type PagesEnv,
+  type WaitUntilContext,
+} from "../_lib/upstream.ts";
+
+const CACHE_TTL_SECONDS = 180;
+const GROUPED_PAGE_SIZE = 50;
+const OPTIONS_PAGE_SIZE = 100;
+const OPTIONS_CONCURRENCY = 2;
+
+interface GroupedQuerySpec {
+  itemCategory: string;
+  option: string;
+}
+
+interface CandidateEntry {
+  base: GroupedItem;
+  options: Set<string>;
+}
+
+function buildGroupedQueries(job: SpotlightJobId, slot: SpotlightSlot): GroupedQuerySpec[] {
+  if (slot === "weapon") {
+    const option = job === "magician" ? "20112:1:,20301:2:3" : "20011:28:,20301:2:3";
+    return [{ itemCategory: "EQUIPMENT_WEAPON", option }];
+  }
+
+  const queries: GroupedQuerySpec[] = [];
+  for (const cat of ["EQUIPMENT_ARMOUR", "EQUIPMENT_ACCESSORY"]) {
+    for (const stat of SPOTLIGHT_JOBS[job].stats) {
+      queries.push({ itemCategory: cat, option: `${stat.optionCode}:15:` });
+    }
+  }
+  return queries;
+}
+
+async function runWithConcurrency<T>(
+  tasks: Array<() => Promise<T>>,
+  concurrency: number,
+): Promise<T[]> {
+  const results: T[] = new Array(tasks.length);
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < tasks.length) {
+      const current = cursor++;
+      results[current] = await tasks[current]();
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker());
+  await Promise.all(workers);
+  return results;
+}
+
+export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, waitUntil }) => {
+  const ctx: WaitUntilContext = { waitUntil };
+  const reqUrl = new URL(request.url);
+  const rawJob = reqUrl.searchParams.get("job") ?? "warrior";
+  const rawSlot = reqUrl.searchParams.get("slot") ?? "weapon";
+
+  if (!isSpotlightJobId(rawJob)) {
+    return jsonResponse({ error: `Invalid job parameter: ${rawJob}` }, 400);
+  }
+  if (!isSpotlightSlot(rawSlot)) {
+    return jsonResponse({ error: `Invalid slot parameter: ${rawSlot}` }, 400);
+  }
+
+  const job: SpotlightJobId = rawJob;
+  const slot: SpotlightSlot = rawSlot;
+  const kvKey = `spotlight:v1:${job}:${slot}`;
+
+  if (env.MARKET_CACHE) {
+    const cachedText = await env.MARKET_CACHE.get(kvKey, "text");
+    if (cachedText) {
+      return new Response(cachedText, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": `public, max-age=${CACHE_TTL_SECONDS}`,
+          "X-Proxy-Cache": "KV-HIT",
+        },
+      });
+    }
+  }
+
+  const cache = (caches as unknown as { default?: Cache }).default;
+  const cacheKey = new Request(
+    new URL(`/api/market/spotlight?job=${job}&slot=${slot}`, request.url).toString(),
+    { method: "GET" },
+  );
+  if (cache) {
+    const hit = await cache.match(cacheKey);
+    if (hit) return hit;
+  }
+
+  const queries = buildGroupedQueries(job, slot);
+  const candidateMap = new Map<string, CandidateEntry>();
+  let rateLimitedStatus: number | null = null;
+
+  for (const spec of queries) {
+    const qs = new URLSearchParams({
+      itemCategory: spec.itemCategory,
+      option: spec.option,
+      sort: "PRICE_ASC",
+      size: String(GROUPED_PAGE_SIZE),
+    });
+    const upstreamUrl = `${UPSTREAM_BASE}/api/marketplace/items/grouped?${qs.toString()}`;
+    const res = await fetchUpstreamJson(upstreamUrl);
+
+    if (res.status === 403 || res.status === 429) {
+      rateLimitedStatus = res.status;
+      break;
+    }
+    if (!res.ok || !res.parsed) continue;
+
+    const payload = res.parsed.data as PagedResponse<GroupedItem>;
+    for (const item of payload.items ?? []) {
+      if (!matchesJobRequirement(item.itemRequirement?.jobs, job, slot, item.itemSubType)) continue;
+      const baseKey = `${item.itemMainType}:${item.itemSubType ?? ""}:${item.itemCode}`;
+      const existing = candidateMap.get(baseKey);
+      if (!existing) {
+        candidateMap.set(baseKey, { base: item, options: new Set([spec.option]) });
+      } else {
+        existing.options.add(spec.option);
+        if (item.minPrice < existing.base.minPrice) {
+          existing.base = item;
+        }
+      }
+    }
+  }
+
+  if (rateLimitedStatus != null && candidateMap.size === 0) {
+    return jsonResponse(
+      {
+        error: "Upstream marketplace rate limited spotlight query",
+        upstreamStatus: rateLimitedStatus,
+      },
+      rateLimitedStatus === 429 ? 429 : 502,
+    );
+  }
+
+  const sortedCandidates = [...candidateMap.values()].toSorted(
+    (a, b) => a.base.minPrice - b.base.minPrice,
+  );
+  const maxCandidates = job === "magician" && slot === "weapon" ? 12 : 10;
+  const truncated = sortedCandidates.length > maxCandidates;
+  const picked = sortedCandidates.slice(0, maxCandidates);
+
+  let aborted = rateLimitedStatus != null;
+
+  const optionBatches = aborted
+    ? []
+    : await runWithConcurrency(
+        picked.map((entry) => async () => {
+          if (aborted) return [] as GroupedItem[];
+          const qs = new URLSearchParams({
+            itemCode: entry.base.itemCode,
+            itemMainType: entry.base.itemMainType,
+            sort: "PRICE_ASC",
+            size: String(OPTIONS_PAGE_SIZE),
+          });
+          if (entry.base.itemSubType) {
+            qs.set("itemSubType", entry.base.itemSubType);
+          }
+          if (entry.options.size === 1) {
+            qs.set("option", [...entry.options][0]);
+          }
+          const url = `${UPSTREAM_BASE}/api/marketplace/items/grouped/options?${qs.toString()}`;
+          const res = await fetchUpstreamJson(url);
+          if (res.status === 403 || res.status === 429) {
+            aborted = true;
+            return [] as GroupedItem[];
+          }
+          if (!res.ok || !res.parsed) return [] as GroupedItem[];
+          const page = res.parsed.data as PagedResponse<GroupedItem>;
+          return page.items ?? [];
+        }),
+        OPTIONS_CONCURRENCY,
+      );
+
+  const variantMap = new Map<string, SpotlightVariant>();
+
+  for (const list of optionBatches) {
+    for (const item of list) {
+      const evaluation = evaluateSpotlightVariant(item.itemOption, job, slot);
+      if (!evaluation.matched) continue;
+
+      const variantId = canonicalizeItemKey(
+        item.itemMainType,
+        item.itemSubType,
+        item.itemCode,
+        item.itemOption,
+      );
+      const next: SpotlightVariant = {
+        variantId,
+        itemCode: item.itemCode,
+        mainType: item.itemMainType,
+        subType: item.itemSubType,
+        nameKo: item.itemName,
+        jobs: item.itemRequirement?.jobs ?? [],
+        minPrice: item.minPrice,
+        maxPrice: item.maxPrice,
+        onSaleCount: item.onSaleCount,
+        hasMoreListings: false,
+        extra: item.itemOption,
+        grade: evaluation.grade,
+        gradeLabel: evaluation.gradeLabel,
+        potentials: evaluation.potentials,
+        metricLabel: evaluation.metricLabel,
+        metricValue: evaluation.metricValue,
+        matchedStat: evaluation.matchedStat,
+        matchedStats: evaluation.matchedStats,
+        ruleSummary: evaluation.ruleSummary,
+      };
+
+      const existing = variantMap.get(variantId);
+      if (!existing || next.minPrice < existing.minPrice) {
+        variantMap.set(variantId, next);
+      }
+    }
+  }
+
+  const variants = [...variantMap.values()].toSorted(
+    (a, b) => a.minPrice - b.minPrice || b.onSaleCount - a.onSaleCount,
+  );
+
+  const body: SpotlightResponse = {
+    job,
+    slot,
+    fetchedAt: new Date().toISOString(),
+    totalMatches: variants.length,
+    truncated: truncated || aborted,
+    candidatesScanned: picked.length,
+    variants,
+  };
+
+  const jsonText = JSON.stringify(body);
+  const response = new Response(jsonText, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": `public, max-age=${CACHE_TTL_SECONDS}`,
+      "X-Proxy-Cache": "MISS",
+    },
+  });
+
+  if (!aborted) {
+    if (env.MARKET_CACHE) {
+      ctx.waitUntil(
+        env.MARKET_CACHE.put(kvKey, jsonText, { expirationTtl: CACHE_TTL_SECONDS }),
+      );
+    }
+    if (cache) {
+      ctx.waitUntil(cache.put(cacheKey, response.clone()));
+    }
+  }
+
+  return response;
+};

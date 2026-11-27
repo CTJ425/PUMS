@@ -203,15 +203,20 @@ export interface DecodedPotentials {
   lines: string[];
 }
 
-interface PotentialSlot {
+export interface PotentialSlot {
   text?: string;
   go?: Record<string, number>;
   gr?: Record<string, number>;
   ge?: Record<string, number>;
 }
 
-export function decodePotentials(raw: ExtraRecord | null | undefined): DecodedPotentials | null {
-  if (!raw) return null;
+export interface ParsedPotentials {
+  grade: number | null;
+  slots: PotentialSlot[];
+}
+
+export function parsePotentialSlots(raw: ExtraRecord | null | undefined): ParsedPotentials {
+  if (!raw) return { grade: null, slots: [] };
   const lowered: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(raw)) {
     lowered[k.toLowerCase()] = v;
@@ -231,31 +236,46 @@ export function decodePotentials(raw: ExtraRecord | null | undefined): DecodedPo
     }
   }
 
-  const lines: string[] = [];
+  const slots: PotentialSlot[] = [];
   if (g2 && typeof g2 === "object") {
-    const slots = Array.isArray(g2)
+    const ordered = Array.isArray(g2)
       ? (g2 as PotentialSlot[])
       : Object.keys(g2 as Record<string, PotentialSlot>)
           .sort((a, b) => Number(a) - Number(b))
           .map((k) => (g2 as Record<string, PotentialSlot>)[k]);
 
-    for (const slot of slots) {
-      if (!slot || typeof slot !== "object") continue;
-      if (typeof slot.text === "string" && slot.text.trim()) {
-        lines.push(slot.text.trim());
-        continue;
-      }
-      const parts: string[] = [];
-      for (const bucket of [slot.go, slot.gr, slot.ge]) {
-        if (!bucket || typeof bucket !== "object") continue;
-        for (const [statKey, val] of Object.entries(bucket)) {
-          const norm = normalizeExtraKeyAlias(statKey);
-          const label = EXTRA_STAT_LABELS_ZHTW[norm] ?? norm;
-          parts.push(`${label} +${val}`);
-        }
-      }
-      if (parts.length > 0) lines.push(parts.join(" "));
+    for (const slot of ordered) {
+      if (slot && typeof slot === "object") slots.push(slot);
     }
+  }
+
+  return { grade, slots };
+}
+
+export function decodePotentials(raw: ExtraRecord | null | undefined): DecodedPotentials | null {
+  const { grade, slots } = parsePotentialSlots(raw);
+  const lines: string[] = [];
+
+  for (const slot of slots) {
+    if (typeof slot.text === "string" && slot.text.trim()) {
+      lines.push(slot.text.trim());
+      continue;
+    }
+    const parts: string[] = [];
+    const buckets: Array<{ data?: Record<string, number>; suffix: string }> = [
+      { data: slot.go, suffix: "" },
+      { data: slot.gr, suffix: "%" },
+      { data: slot.ge, suffix: "" },
+    ];
+    for (const { data, suffix } of buckets) {
+      if (!data || typeof data !== "object") continue;
+      for (const [statKey, val] of Object.entries(data)) {
+        const norm = normalizeExtraKeyAlias(statKey);
+        const label = EXTRA_STAT_LABELS_ZHTW[norm] ?? norm;
+        parts.push(`${label} +${val}${suffix}`);
+      }
+    }
+    if (parts.length > 0) lines.push(parts.join(" "));
   }
 
   if (grade == null && lines.length === 0) return null;

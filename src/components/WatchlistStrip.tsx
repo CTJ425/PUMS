@@ -63,7 +63,7 @@ export function WatchlistStrip({
 
       {items.length === 0 ? (
         <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
-          尚未加入追蹤道具。從下方價格表點擊任一道具並按「加入追蹤」，Cron Worker 將每 15 分鐘自動紀錄最低價。
+          尚未加入追蹤道具。從下方價格表點擊任一道具並按「加入追蹤」，Cron Worker 將每 5 分鐘自動紀錄最低價。
         </p>
       ) : (
         <div className="flex gap-2.5 overflow-x-auto pb-1">

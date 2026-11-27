@@ -27,3 +27,10 @@ export function floor15MinBucket(date: Date = new Date()): string {
   const bucketMs = Math.floor(ms / (15 * 60 * 1000)) * (15 * 60 * 1000);
   return new Date(bucketMs).toISOString();
 }
+
+/** Floor timestamp to 5-minute UTC bucket ISO string for atomic snapshot dedupe. */
+export function floor5MinBucket(date: Date = new Date()): string {
+  const ms = date.getTime();
+  const bucketMs = Math.floor(ms / (5 * 60 * 1000)) * (5 * 60 * 1000);
+  return new Date(bucketMs).toISOString();
+}

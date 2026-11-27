@@ -1,0 +1,306 @@
+import {
+  POTENTIAL_GRADE_LABELS_ZHTW,
+  decodePotentials,
+  parsePotentialSlots,
+} from "./extraKeys.ts";
+import type { ExtraRecord } from "./types.ts";
+
+export type SpotlightJobId = "warrior" | "archer" | "thief" | "magician" | "pirate";
+export type SpotlightSlot = "weapon" | "armour_accessory";
+export type MainStatKey = "b1" | "b2" | "b3" | "b4";
+export type MainStatLabel = "STR" | "DEX" | "INT" | "LUK";
+
+export interface JobStatSpec {
+  statKey: MainStatKey;
+  statLabel: MainStatLabel;
+  optionCode: string;
+}
+
+export interface SpotlightJobConfig {
+  id: SpotlightJobId;
+  labelZh: string;
+  upstreamJob: string;
+  stats: JobStatSpec[];
+  weaponRuleLabel: string;
+  armourRuleLabel: string;
+}
+
+export const SPOTLIGHT_JOBS: Record<SpotlightJobId, SpotlightJobConfig> = {
+  warrior: {
+    id: "warrior",
+    labelZh: "劍士",
+    upstreamJob: "Warrior",
+    stats: [{ statKey: "b1", statLabel: "STR", optionCode: "20101" }],
+    weaponRuleLabel: "稀有 / 罕見・潛能物攻 ≥ 28",
+    armourRuleLabel: "STR % ≥ 15%",
+  },
+  archer: {
+    id: "archer",
+    labelZh: "弓箭手",
+    upstreamJob: "Archer",
+    stats: [{ statKey: "b2", statLabel: "DEX", optionCode: "20102" }],
+    weaponRuleLabel: "稀有 / 罕見・潛能物攻 ≥ 28",
+    armourRuleLabel: "DEX % ≥ 15%",
+  },
+  thief: {
+    id: "thief",
+    labelZh: "盜賊",
+    upstreamJob: "Thief",
+    stats: [{ statKey: "b4", statLabel: "LUK", optionCode: "20104" }],
+    weaponRuleLabel: "稀有 / 罕見・潛能物攻 ≥ 28",
+    armourRuleLabel: "LUK % ≥ 15%",
+  },
+  magician: {
+    id: "magician",
+    labelZh: "法師",
+    upstreamJob: "Magician",
+    stats: [{ statKey: "b3", statLabel: "INT", optionCode: "20103" }],
+    weaponRuleLabel: "稀有 / 罕見・雙排魔攻%",
+    armourRuleLabel: "INT % ≥ 15%",
+  },
+  pirate: {
+    id: "pirate",
+    labelZh: "海盜",
+    upstreamJob: "Pirate",
+    stats: [
+      { statKey: "b1", statLabel: "STR", optionCode: "20101" },
+      { statKey: "b2", statLabel: "DEX", optionCode: "20102" },
+    ],
+    weaponRuleLabel: "稀有 / 罕見・潛能物攻 ≥ 28",
+    armourRuleLabel: "STR 或 DEX % ≥ 15%",
+  },
+};
+
+export const SPOTLIGHT_JOB_ORDER: SpotlightJobId[] = [
+  "warrior",
+  "archer",
+  "thief",
+  "magician",
+  "pirate",
+];
+
+export const WEAPON_PHYS_ATT_MIN = 28;
+export const MAGE_WEAPON_MAGIC_PCT_LINES_MIN = 2;
+export const ARMOUR_MAIN_STAT_PCT_MIN = 15;
+export const ALLOWED_WEAPON_POTENTIAL_GRADES = new Set([2, 3]); // 2=稀有, 3=罕見
+
+export interface SpotlightEvaluation {
+  matched: boolean;
+  grade: number | null;
+  gradeLabel: string | null;
+  potentials: string[];
+  metricLabel: string;
+  metricValue: string;
+  numericMetric: number;
+  matchedStat: MainStatLabel | null;
+  matchedStats: MainStatLabel[];
+  ruleSummary: string;
+}
+
+export interface SpotlightVariant {
+  variantId: string;
+  itemCode: string;
+  mainType: string;
+  subType: string | null;
+  nameKo: string;
+  jobs: string[];
+  minPrice: number;
+  maxPrice: number;
+  onSaleCount: number;
+  hasMoreListings: boolean;
+  extra: ExtraRecord | null;
+  grade: number | null;
+  gradeLabel: string | null;
+  potentials: string[];
+  metricLabel: string;
+  metricValue: string;
+  matchedStat: MainStatLabel | null;
+  matchedStats: MainStatLabel[];
+  ruleSummary: string;
+}
+
+export interface SpotlightResponse {
+  job: SpotlightJobId;
+  slot: SpotlightSlot;
+  fetchedAt: string;
+  totalMatches: number;
+  truncated: boolean;
+  candidatesScanned: number;
+  variants: SpotlightVariant[];
+}
+
+export function isSpotlightJobId(value: string | null): value is SpotlightJobId {
+  return value != null && Object.prototype.hasOwnProperty.call(SPOTLIGHT_JOBS, value);
+}
+
+export function isSpotlightSlot(value: string | null): value is SpotlightSlot {
+  return value === "weapon" || value === "armour_accessory";
+}
+
+export const WEAPON_SUBTYPE_OWNERS: Record<string, SpotlightJobId> = {
+  OnehandedSword: "warrior",
+  TwohandedSword: "warrior",
+  OnehandedAxe: "warrior",
+  TwohandedAxe: "warrior",
+  OnehandedClub: "warrior",
+  TwohandedClub: "warrior",
+  Spear: "warrior",
+  Polearm: "warrior",
+  Bow: "archer",
+  Crossbow: "archer",
+  Wand: "magician",
+  Staff: "magician",
+  Claw: "thief",
+  Dagger: "thief",
+  Blade: "thief",
+  Knuckle: "pirate",
+  Gun: "pirate",
+};
+
+/**
+ * Checks whether an item's required jobs (and weapon subtype when jobs is empty)
+ * allow the given Spotlight job. Common armour/accessory with null/empty jobs matches all jobs.
+ */
+export function matchesJobRequirement(
+  jobs: string[] | null | undefined,
+  jobId: SpotlightJobId,
+  slot?: SpotlightSlot,
+  subType?: string | null,
+): boolean {
+  if (subType && Object.prototype.hasOwnProperty.call(WEAPON_SUBTYPE_OWNERS, subType)) {
+    if (!jobs || jobs.length === 0) {
+      return WEAPON_SUBTYPE_OWNERS[subType] === jobId;
+    }
+  }
+  if (!jobs || jobs.length === 0) {
+    return slot !== "weapon";
+  }
+  const target = SPOTLIGHT_JOBS[jobId].upstreamJob.toLowerCase();
+  return jobs.some((j) => {
+    const lower = j.trim().toLowerCase();
+    return lower === target || lower === "common" || lower === "beginner";
+  });
+}
+
+function readNumericStat(bucket: Record<string, unknown> | undefined, key: string): number {
+  if (!bucket || typeof bucket !== "object") return 0;
+  const val = Number(bucket[key]);
+  return Number.isFinite(val) ? val : 0;
+}
+
+/**
+ * Evaluates a single equipment variant's `extra` against Job Spotlight v1.1 rules.
+ */
+export function evaluateSpotlightVariant(
+  rawExtra: ExtraRecord | null | undefined,
+  jobId: SpotlightJobId,
+  slot: SpotlightSlot,
+): SpotlightEvaluation {
+  const { grade, slots } = parsePotentialSlots(rawExtra);
+  const decoded = decodePotentials(rawExtra);
+  const potentials = decoded?.lines ?? [];
+  const gradeLabel = grade != null ? (POTENTIAL_GRADE_LABELS_ZHTW[grade] ?? `#${grade}`) : null;
+
+  const noMatch = (
+    metricLabel: string,
+    ruleSummary: string,
+  ): SpotlightEvaluation => ({
+    matched: false,
+    grade,
+    gradeLabel,
+    potentials,
+    metricLabel,
+    metricValue: "",
+    numericMetric: 0,
+    matchedStat: null,
+    matchedStats: [],
+    ruleSummary,
+  });
+
+  if (slot === "weapon") {
+    if (grade == null || !ALLOWED_WEAPON_POTENTIAL_GRADES.has(grade)) {
+      return noMatch("潛能等級不符", SPOTLIGHT_JOBS[jobId].weaponRuleLabel);
+    }
+
+    if (jobId === "magician") {
+      let lineCount = 0;
+      let magicPctTotal = 0;
+      for (const s of slots) {
+        const val = readNumericStat(s.gr, "c2");
+        if (val > 0) {
+          lineCount += 1;
+          magicPctTotal += val;
+        }
+      }
+      if (lineCount < MAGE_WEAPON_MAGIC_PCT_LINES_MIN) {
+        return noMatch("魔攻%", SPOTLIGHT_JOBS[jobId].weaponRuleLabel);
+      }
+      return {
+        matched: true,
+        grade,
+        gradeLabel,
+        potentials,
+        metricLabel: "雙排魔攻%",
+        metricValue: `${lineCount} 排（+${magicPctTotal}%）`,
+        numericMetric: magicPctTotal,
+        matchedStat: null,
+        matchedStats: [],
+        ruleSummary: `${gradeLabel ?? ""}・${lineCount} 排魔攻% (+${magicPctTotal}%)`,
+      };
+    }
+
+    let physAttTotal = 0;
+    for (const s of slots) {
+      physAttTotal += readNumericStat(s.go, "c1");
+    }
+    if (physAttTotal < WEAPON_PHYS_ATT_MIN) {
+      return noMatch("潛能物攻", SPOTLIGHT_JOBS[jobId].weaponRuleLabel);
+    }
+    return {
+      matched: true,
+      grade,
+      gradeLabel,
+      potentials,
+      metricLabel: "潛能物攻",
+      metricValue: `+${physAttTotal}`,
+      numericMetric: physAttTotal,
+      matchedStat: null,
+      matchedStats: [],
+      ruleSummary: `${gradeLabel ?? ""}・潛能物攻 +${physAttTotal}`,
+    };
+  }
+
+  // armour_accessory: main stat % sum >= 15
+  const jobCfg = SPOTLIGHT_JOBS[jobId];
+  const hits: Array<{ label: MainStatLabel; total: number }> = [];
+
+  for (const spec of jobCfg.stats) {
+    let total = 0;
+    for (const s of slots) {
+      total += readNumericStat(s.gr, spec.statKey);
+    }
+    if (total >= ARMOUR_MAIN_STAT_PCT_MIN) {
+      hits.push({ label: spec.statLabel, total });
+    }
+  }
+
+  if (hits.length === 0) {
+    return noMatch("主屬%", jobCfg.armourRuleLabel);
+  }
+
+  const sortedHits = hits.toSorted((a, b) => b.total - a.total);
+  const primary = sortedHits[0];
+
+  return {
+    matched: true,
+    grade,
+    gradeLabel,
+    potentials,
+    metricLabel: `${primary.label}%`,
+    metricValue: `+${primary.total}%`,
+    numericMetric: primary.total,
+    matchedStat: primary.label,
+    matchedStats: hits.map((h) => h.label),
+    ruleSummary: `${hits.map((h) => `${h.label} +${h.total}%`).join(" / ")}`,
+  };
+}

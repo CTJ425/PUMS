@@ -5,6 +5,11 @@ import {
 } from "../../shared/extraKeys.ts";
 import { serializeOptionQuery, type SelectedOptionFilter } from "../../shared/optionCodes.ts";
 import type {
+  SpotlightJobId,
+  SpotlightResponse,
+  SpotlightSlot,
+} from "../../shared/spotlight.ts";
+import type {
   CategoriesResponse,
   ExtraRecord,
   GameInfoItemsFile,
@@ -240,4 +245,13 @@ export async function deleteWatchlistItem(id: string): Promise<void> {
       "X-Watchlist-Key": getStoredWatchlistKey(),
     },
   });
+}
+
+export async function fetchJobSpotlight(
+  job: SpotlightJobId,
+  slot: SpotlightSlot,
+): Promise<SpotlightResponse> {
+  return fetchJson<SpotlightResponse>(
+    `/api/market/spotlight?job=${encodeURIComponent(job)}&slot=${encodeURIComponent(slot)}`,
+  );
 }

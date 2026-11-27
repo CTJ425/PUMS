@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import { normalizeExtra } from "../../shared/extraKeys.ts";
 import { parseOptionQuery, serializeOptionQuery } from "../../shared/optionCodes.ts";
+import {
+  isSpotlightJobId,
+  isSpotlightSlot,
+  type SpotlightJobId,
+  type SpotlightSlot,
+} from "../../shared/spotlight.ts";
 import { AdvancedOptionsDialog } from "../components/AdvancedOptionsDialog.tsx";
 import { CategorySidebar } from "../components/CategorySidebar.tsx";
 import { CommandBar } from "../components/CommandBar.tsx";
 import { ItemInspector, type InspectTarget } from "../components/ItemInspector.tsx";
+import { JobSpotlightPanel } from "../components/JobSpotlightPanel.tsx";
 import { MarketTable } from "../components/MarketTable.tsx";
 import { WatchlistKeyDialog } from "../components/WatchlistKeyDialog.tsx";
 import { WatchlistStrip } from "../components/WatchlistStrip.tsx";
@@ -19,6 +26,30 @@ export function MarketPage() {
 
   const [advOpen, setAdvOpen] = useState(false);
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
+  const [viewMode, setViewMode] = useState<"market" | "spotlight">(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      return sp.get("view") === "spotlight" ? "spotlight" : "market";
+    } catch {
+      return "market";
+    }
+  });
+  const [spotlightJob, setSpotlightJob] = useState<SpotlightJobId>(() => {
+    try {
+      const job = new URLSearchParams(window.location.search).get("job");
+      return isSpotlightJobId(job) ? job : "warrior";
+    } catch {
+      return "warrior";
+    }
+  });
+  const [spotlightSlot, setSpotlightSlot] = useState<SpotlightSlot>(() => {
+    try {
+      const slot = new URLSearchParams(window.location.search).get("slot");
+      return isSpotlightSlot(slot) ? slot : "weapon";
+    } catch {
+      return "weapon";
+    }
+  });
   const [theme, setTheme] = useState<"system" | "light" | "dark">(() => {
     try {
       const saved = localStorage.getItem("color-scheme");
@@ -59,13 +90,26 @@ export function MarketPage() {
 
   useEffect(() => {
     const sp = new URLSearchParams();
-    if (market.queryText.trim()) sp.set("q", market.queryText.trim());
-    if (market.selectedCategory) sp.set("cat", market.selectedCategory);
-    const serialized = serializeOptionQuery(market.optionFilters);
-    if (serialized) sp.set("opt", serialized);
+    if (viewMode === "spotlight") {
+      sp.set("view", "spotlight");
+      sp.set("job", spotlightJob);
+      sp.set("slot", spotlightSlot);
+    } else {
+      if (market.queryText.trim()) sp.set("q", market.queryText.trim());
+      if (market.selectedCategory) sp.set("cat", market.selectedCategory);
+      const serialized = serializeOptionQuery(market.optionFilters);
+      if (serialized) sp.set("opt", serialized);
+    }
     const nextUrl = `${window.location.pathname}${sp.toString() ? `?${sp.toString()}` : ""}`;
     window.history.replaceState(null, "", nextUrl);
-  }, [market.queryText, market.selectedCategory, market.optionFilters]);
+  }, [
+    viewMode,
+    spotlightJob,
+    spotlightSlot,
+    market.queryText,
+    market.selectedCategory,
+    market.optionFilters,
+  ]);
 
   const cycleTheme = useCallback(() => {
     setTheme((prev) => {
@@ -86,7 +130,10 @@ export function MarketPage() {
     <div className="min-h-screen">
       <CommandBar
         queryText={market.queryText}
-        onQueryChange={market.updateQueryText}
+        onQueryChange={(val) => {
+          market.updateQueryText(val);
+          if (val.trim() && viewMode === "spotlight") setViewMode("market");
+        }}
         onClearQuery={() => market.updateQueryText("")}
         dictReady={dictReady}
         status={market.status}
@@ -114,7 +161,10 @@ export function MarketPage() {
         <CategorySidebar
           categories={market.categories}
           selectedCategory={market.selectedCategory}
-          onSelectCategory={market.selectCategory}
+          onSelectCategory={(cat) => {
+            market.selectCategory(cat);
+            setViewMode("market");
+          }}
           supportsOptionFilters={market.categoryParams.supportsOptionFilters}
           optionFilters={market.optionFilters}
           onRemoveOptionFilter={(code) =>
@@ -125,6 +175,7 @@ export function MarketPage() {
             market.selectCategory(null);
             market.updateQueryText("");
             market.setOptionFilters([]);
+            setViewMode("market");
           }}
         />
 
@@ -148,8 +199,84 @@ export function MarketPage() {
             onRemove={watchlist.removeItem}
           />
 
-          {/* Candidate chips when Chinese keyword matches multiple items */}
-          {market.searchResolution.mode === "candidates" && (
+          {/* Main view switch */}
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2"
+            style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+          >
+            <div className="flex items-center gap-1.5" role="group" aria-label="查詢檢視模式">
+              <button
+                type="button"
+                aria-pressed={viewMode === "market"}
+                onClick={() => setViewMode("market")}
+                className="rounded border px-3 py-1.5 text-xs font-semibold transition-colors"
+                style={{
+                  borderColor: viewMode === "market" ? "var(--accent)" : "var(--border)",
+                  backgroundColor:
+                    viewMode === "market"
+                      ? "color-mix(in srgb, var(--accent) 14%, transparent)"
+                      : "var(--bg-canvas)",
+                  color: viewMode === "market" ? "var(--accent)" : "var(--text-primary)",
+                }}
+              >
+                全部商品查詢
+              </button>
+              <button
+                type="button"
+                aria-pressed={viewMode === "spotlight"}
+                onClick={() => setViewMode("spotlight")}
+                className="rounded border px-3 py-1.5 text-xs font-semibold transition-colors"
+                style={{
+                  borderColor: viewMode === "spotlight" ? "var(--accent)" : "var(--border)",
+                  backgroundColor:
+                    viewMode === "spotlight"
+                      ? "color-mix(in srgb, var(--accent) 14%, transparent)"
+                      : "var(--bg-canvas)",
+                  color: viewMode === "spotlight" ? "var(--accent)" : "var(--text-primary)",
+                }}
+              >
+                各職業重點裝備（低價排行）
+              </button>
+            </div>
+            <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
+              {viewMode === "spotlight"
+                ? "依職業武器門檻與主屬性 15%+ 自動篩選，價格由低到高排列"
+                : "支援雙語品名、67 項裝備能力篩選與價格排行"}
+            </p>
+          </div>
+
+          {viewMode === "spotlight" ? (
+            <JobSpotlightPanel
+              job={spotlightJob}
+              slot={spotlightSlot}
+              onJobChange={setSpotlightJob}
+              onSlotChange={setSpotlightSlot}
+              onInspect={(variant) =>
+                setInspectTarget({
+                  itemCode: variant.itemCode,
+                  itemMainType: variant.mainType,
+                  itemSubType: variant.subType,
+                  itemNameKo: variant.nameKo,
+                  initialExtra: variant.extra,
+                })
+              }
+              onTrack={(variant) => {
+                void watchlist.addItem({
+                  item_code: variant.itemCode,
+                  item_main_type: variant.mainType,
+                  item_sub_type: variant.subType,
+                  item_name_ko: variant.nameKo,
+                  item_name_zhtw: dict.getZhTwName(variant.nameKo),
+                  extra_filter: normalizeExtra(variant.extra),
+                  target_price: null,
+                });
+              }}
+              dict={dict}
+            />
+          ) : (
+            <>
+              {/* Candidate chips when Chinese keyword matches multiple items */}
+              {market.searchResolution.mode === "candidates" && (
             <section
               className="rounded border p-3"
               style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
@@ -231,11 +358,13 @@ export function MarketPage() {
             }}
             dict={dict}
           />
+            </>
+          )}
         </div>
 
         <ItemInspector
           target={inspectTarget}
-          optionFilters={market.optionFilters}
+          optionFilters={viewMode === "spotlight" ? [] : market.optionFilters}
           watchlistItems={watchlist.items}
           dict={dict}
           onClose={() => setInspectTarget(null)}

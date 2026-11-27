@@ -36,11 +36,12 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({
   const since = new Date(Date.now() - days * 86400 * 1000).toISOString();
   const snapRes = await supabaseFetch<PriceSnapshotSummary[]>(
     env,
-    `price_snapshots?select=id,item_key,bucket_ts,on_sale_count,has_more_listings,min_price,max_price,captured_at&item_key=eq.${encodeURIComponent(itemKey)}&captured_at=gte.${encodeURIComponent(since)}&order=captured_at.asc&limit=3000`,
+    `price_snapshots?select=id,item_key,bucket_ts,on_sale_count,has_more_listings,min_price,max_price,captured_at&item_key=eq.${encodeURIComponent(itemKey)}&captured_at=gte.${encodeURIComponent(since)}&order=captured_at.desc&limit=1000`,
   );
   if (!snapRes.ok) {
     return jsonResponse({ error: snapRes.errorText ?? "Failed to read snapshots" }, 502);
   }
 
-  return jsonResponse({ item_key: itemKey, days, snapshots: snapRes.data ?? [] }, 200);
+  const snapshots = [...(snapRes.data ?? [])].reverse();
+  return jsonResponse({ item_key: itemKey, days, snapshots }, 200);
 };

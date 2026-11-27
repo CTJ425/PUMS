@@ -8,7 +8,7 @@ export interface PagesEnv {
   GAMEINFO_ITEMS_PATH?: string;
 }
 
-const UPSTREAM_BASE = "https://rebirth-maple.com";
+export const UPSTREAM_BASE = "https://rebirth-maple.com";
 
 interface RouteRule {
   upstreamPath: string;
