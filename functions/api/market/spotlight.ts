@@ -109,8 +109,9 @@ function buildStaleResponse(payload: SpotlightResponse): Response {
   });
 }
 
-export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, waitUntil }) => {
-  const ctx: WaitUntilContext = { waitUntil };
+export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
+  const { request, env } = context;
+  const ctx: WaitUntilContext = context;
   const reqUrl = new URL(request.url);
   const rawJob = reqUrl.searchParams.get("job") ?? "warrior";
   const rawSlot = reqUrl.searchParams.get("slot") ?? "weapon";

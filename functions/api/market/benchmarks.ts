@@ -107,8 +107,9 @@ function isUsableCacheEntry(cached: BenchmarkEntry | null): cached is BenchmarkE
 export const onRequestGet: PagesFunction<PagesEnv> = () =>
   jsonResponse({ error: "Method not allowed. Use POST with JSON { items }." }, 405);
 
-export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, waitUntil }) => {
-  const ctx: WaitUntilContext = { waitUntil };
+export const onRequestPost: PagesFunction<PagesEnv> = async (context) => {
+  const { request, env } = context;
+  const ctx: WaitUntilContext = context;
   const reqUrl = new URL(request.url);
 
   let body: { items?: unknown };

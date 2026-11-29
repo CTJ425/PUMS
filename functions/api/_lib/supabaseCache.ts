@@ -18,7 +18,7 @@ export interface SpotlightSnapshotRow {
 
 function encodePostgrestInList(values: readonly string[]): string {
   const quoted = values.map((v) => `"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`);
-  return encodeURIComponent(`(${quoted.join(",")})`);
+  return `(${encodeURIComponent(quoted.join(","))})`;
 }
 
 /**
