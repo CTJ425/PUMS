@@ -11,8 +11,8 @@ import {
   type WaitUntilContext,
 } from "../_lib/upstream.ts";
 
-const KV_TTL_SECONDS = 600;
-const EDGE_CACHE_SECONDS = 300;
+const KV_TTL_SECONDS = 21600; // 6 hours — 30-day historical averages change slowly
+const EDGE_CACHE_SECONDS = 3600; // 1 hour — avoids redundant upstream calls & KV writes
 const MAX_ITEMS_PER_REQUEST = 10;
 const UPSTREAM_CONCURRENCY = 1;
 const UPSTREAM_GAP_MS = 180;
@@ -130,25 +130,42 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, wai
   const benchmarks: Record<string, BenchmarkEntry> = {};
   const misses: ValidatedRequestedItem[] = [];
 
-  // 1. Check KV / Edge Cache per canonical variant key (including extra attributes)
+  // 1. Check Edge Cache first (fast, zero KV reads), then KV per canonical variant key
   const cacheChecks = await Promise.all(
     requested.map(async (item) => {
-      if (env.MARKET_CACHE) {
-        const cached = (await env.MARKET_CACHE.get(item.kvKey, "json").catch(
-          () => null,
-        )) as BenchmarkEntry | null;
-        if (isUsableCacheEntry(cached)) {
-          return { item, cached };
-        }
-      }
-      if (edgeCache) {
-        const cacheReq = new Request(new URL(`/cache/${item.kvKey}`, reqUrl.origin).toString());
-        const hit = await edgeCache.match(cacheReq);
+      const cacheReq = edgeCache
+        ? new Request(new URL(`/cache/${item.kvKey}`, reqUrl.origin).toString())
+        : null;
+      if (edgeCache && cacheReq) {
+        const hit = await edgeCache.match(cacheReq).catch(() => undefined);
         if (hit) {
           const cached = (await hit.json().catch(() => null)) as BenchmarkEntry | null;
           if (isUsableCacheEntry(cached)) {
             return { item, cached };
           }
+        }
+      }
+      if (env.MARKET_CACHE) {
+        const cached = (await env.MARKET_CACHE.get(item.kvKey, "json").catch(
+          () => null,
+        )) as BenchmarkEntry | null;
+        if (isUsableCacheEntry(cached)) {
+          if (edgeCache && cacheReq) {
+            ctx.waitUntil(
+              edgeCache
+                .put(
+                  cacheReq,
+                  new Response(JSON.stringify(cached), {
+                    headers: {
+                      "Content-Type": "application/json; charset=utf-8",
+                      "Cache-Control": `public, max-age=${EDGE_CACHE_SECONDS}`,
+                    },
+                  }),
+                )
+                .catch(() => {}),
+            );
+          }
+          return { item, cached };
         }
       }
       return { item, cached: null };
@@ -189,7 +206,7 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, wai
         }
 
         const url = `${UPSTREAM_BASE}/api/marketplace/items/stats/timeseries?${qs.toString()}`;
-        const res = await fetchUpstreamJson(url);
+        const res = await fetchUpstreamJson(url, { retries: 0 });
 
         if (res.status === 403 || res.status === 429 || res.status === 503 || res.status >= 500) {
           rateLimited = true;

@@ -8,7 +8,7 @@ import {
   parseOptionQuery,
   serializeOptionUrlQuery,
 } from "../../shared/optionCodes.ts";
-import { clearBenchmarkCache } from "../hooks/useBenchmarks.ts";
+import { clearRateLimitedBenchmarks } from "../hooks/useBenchmarks.ts";
 import {
   ARMOUR_MAIN_STAT_PCT_MIN,
   clampStatPct,
@@ -494,7 +494,7 @@ export function MarketPage() {
                   filterChips={filterChips}
                   onClearAllFilters={clearAllFilters}
                   onRefresh={() => {
-                    clearBenchmarkCache();
+                    clearRateLimitedBenchmarks();
                     void market.reload();
                   }}
                   sortCol={market.sortCol}

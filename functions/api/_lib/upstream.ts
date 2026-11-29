@@ -13,6 +13,7 @@ export const UPSTREAM_BASE = "https://rebirth-maple.com";
 interface RouteRule {
   upstreamPath: string;
   ttlSeconds: number;
+  staleSeconds: number;
   maxSize: number;
   allowedParams: ReadonlySet<string>;
   useKv?: boolean;
@@ -22,19 +23,22 @@ const MARKET_ROUTES: Record<string, RouteRule> = {
   status: {
     upstreamPath: "/api/marketplace/status",
     ttlSeconds: 30,
+    staleSeconds: 300,
     maxSize: 50,
     allowedParams: new Set(),
   },
   categories: {
     upstreamPath: "/api/marketplace/categories",
     ttlSeconds: 3600,
+    staleSeconds: 86400,
     maxSize: 50,
     allowedParams: new Set(),
     useKv: true,
   },
   "items/grouped": {
     upstreamPath: "/api/marketplace/items/grouped",
-    ttlSeconds: 20,
+    ttlSeconds: 45,
+    staleSeconds: 600,
     maxSize: 50,
     allowedParams: new Set([
       "itemCategory",
@@ -51,7 +55,8 @@ const MARKET_ROUTES: Record<string, RouteRule> = {
   },
   "items/grouped/options": {
     upstreamPath: "/api/marketplace/items/grouped/options",
-    ttlSeconds: 20,
+    ttlSeconds: 45,
+    staleSeconds: 600,
     maxSize: 100,
     allowedParams: new Set([
       "itemCode",
@@ -64,7 +69,8 @@ const MARKET_ROUTES: Record<string, RouteRule> = {
   },
   "items/itemOption": {
     upstreamPath: "/api/marketplace/items/itemOption",
-    ttlSeconds: 15,
+    ttlSeconds: 25,
+    staleSeconds: 300,
     maxSize: 50,
     allowedParams: new Set([
       "itemCode",
@@ -79,7 +85,8 @@ const MARKET_ROUTES: Record<string, RouteRule> = {
   },
   "items/stats/timeseries": {
     upstreamPath: "/api/marketplace/items/stats/timeseries",
-    ttlSeconds: 300,
+    ttlSeconds: 1800,
+    staleSeconds: 86400,
     maxSize: 50,
     allowedParams: new Set([
       "itemCode",
@@ -146,38 +153,70 @@ function buildCanonicalUpstreamUrl(
   return `${UPSTREAM_BASE}${route.upstreamPath}${qs ? `?${qs}` : ""}`;
 }
 
-export async function fetchUpstreamJson(url: string): Promise<{
+export interface UpstreamFetchOptions {
+  timeoutMs?: number;
+  retries?: number;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
+export async function fetchUpstreamJson(
+  url: string,
+  options?: UpstreamFetchOptions,
+): Promise<{
   ok: boolean;
   status: number;
   text: string;
   parsed: UpstreamEnvelope<unknown> | null;
 }> {
-  let res: Response;
-  let text = "";
-  try {
-    res = await fetch(url, {
-      method: "GET",
-      signal: AbortSignal.timeout(8000),
-      headers: {
-        Accept: "application/json",
-        "User-Agent": "PUMS-Market-Companion/1.0",
-      },
-    });
-    text = await res.text();
-  } catch {
-    return { ok: false, status: 502, text: "", parsed: null };
+  const timeoutMs = options?.timeoutMs ?? 10000;
+  const maxRetries = Math.max(0, options?.retries ?? 1);
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (attempt > 0) {
+      await sleep(350 + Math.floor(Math.random() * 250));
+    }
+
+    let res: Response;
+    let text = "";
+    try {
+      res = await fetch(url, {
+        method: "GET",
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "PUMS-Market-Companion/1.0",
+        },
+      });
+      text = await res.text();
+    } catch {
+      if (attempt < maxRetries) continue;
+      return { ok: false, status: 502, text: "", parsed: null };
+    }
+
+    const contentType = res.headers.get("content-type") ?? "";
+    if (!res.ok || !contentType.toLowerCase().includes("application/json")) {
+      if (attempt < maxRetries && isRetryableStatus(res.status)) continue;
+      return { ok: false, status: res.status, text, parsed: null };
+    }
+
+    try {
+      const parsed = JSON.parse(text) as UpstreamEnvelope<unknown>;
+      const valid = parsed != null && parsed.code === "SUCCESS";
+      return { ok: valid, status: res.status, text, parsed };
+    } catch {
+      if (attempt < maxRetries) continue;
+      return { ok: false, status: 502, text, parsed: null };
+    }
   }
-  const contentType = res.headers.get("content-type") ?? "";
-  if (!res.ok || !contentType.toLowerCase().includes("application/json")) {
-    return { ok: false, status: res.status, text, parsed: null };
-  }
-  try {
-    const parsed = JSON.parse(text) as UpstreamEnvelope<unknown>;
-    const valid = parsed != null && parsed.code === "SUCCESS";
-    return { ok: valid, status: res.status, text, parsed };
-  } catch {
-    return { ok: false, status: 502, text, parsed: null };
-  }
+
+  return { ok: false, status: 502, text: "", parsed: null };
 }
 
 export interface WaitUntilContext {
@@ -200,31 +239,55 @@ export async function handleMarketProxy(
 
   const reqUrl = new URL(request.url);
   const upstreamUrl = buildCanonicalUpstreamUrl(route, reqUrl.searchParams);
+  const canonicalSearch = new URL(upstreamUrl).search;
   const kvKey = `market:${upstreamUrl}`;
 
   if (route.useKv && env.MARKET_CACHE) {
-    const cachedText = await env.MARKET_CACHE.get(kvKey, "text");
+    const cachedText = await env.MARKET_CACHE.get(kvKey, "text").catch(() => null);
     if (cachedText) {
       return new Response(cachedText, {
         status: 200,
         headers: {
           "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": `public, max-age=${route.ttlSeconds}`,
+          "Cache-Control": `public, max-age=${route.ttlSeconds}, stale-while-revalidate=${route.staleSeconds}`,
           "X-Proxy-Cache": "KV-HIT",
         },
       });
     }
   }
 
+  // Use same-origin URLs so Cloudflare Edge Cache reliably caches on custom domains
   const cache = (caches as unknown as { default?: Cache }).default;
-  const cacheKey = new Request(upstreamUrl, { method: "GET" });
+  const freshCacheKey = new Request(
+    new URL(`/_edge-cache/market/${subPath}${canonicalSearch}`, reqUrl.origin).toString(),
+    { method: "GET" },
+  );
+  const staleCacheKey = new Request(
+    new URL(`/_edge-cache/stale/market/${subPath}${canonicalSearch}`, reqUrl.origin).toString(),
+    { method: "GET" },
+  );
+
   if (cache) {
-    const hit = await cache.match(cacheKey);
+    const hit = await cache.match(freshCacheKey).catch(() => undefined);
     if (hit) return hit;
   }
 
-  const upstream = await fetchUpstreamJson(upstreamUrl);
+  const upstream = await fetchUpstreamJson(upstreamUrl, { retries: 1 });
   if (!upstream.ok) {
+    if (cache) {
+      const staleHit = await cache.match(staleCacheKey).catch(() => undefined);
+      if (staleHit) {
+        const staleText = await staleHit.text();
+        return new Response(staleText, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "no-store",
+            "X-Proxy-Cache": "STALE-ON-ERROR",
+          },
+        });
+      }
+    }
     return jsonResponse(
       {
         error: "Upstream marketplace request failed",
@@ -238,7 +301,7 @@ export async function handleMarketProxy(
     status: 200,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": `public, max-age=${route.ttlSeconds}`,
+      "Cache-Control": `public, max-age=${route.ttlSeconds}, stale-while-revalidate=${route.staleSeconds}`,
       "X-Proxy-Cache": "MISS",
     },
   });
@@ -246,12 +309,21 @@ export async function handleMarketProxy(
   if (route.useKv && env.MARKET_CACHE) {
     ctx.waitUntil(
       env.MARKET_CACHE.put(kvKey, upstream.text, {
-        expirationTtl: Math.max(60, route.ttlSeconds),
+        expirationTtl: Math.max(60, route.staleSeconds),
       }).catch(() => {}),
     );
   }
   if (cache) {
-    ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));
+    ctx.waitUntil(cache.put(freshCacheKey, response.clone()).catch(() => {}));
+    const staleResponse = new Response(upstream.text, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": `public, max-age=${route.staleSeconds}`,
+        "X-Proxy-Cache": "STALE-BACKUP",
+      },
+    });
+    ctx.waitUntil(cache.put(staleCacheKey, staleResponse).catch(() => {}));
   }
   return response;
 }

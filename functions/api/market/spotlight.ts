@@ -24,11 +24,43 @@ import {
   type WaitUntilContext,
 } from "../_lib/upstream.ts";
 
-const CACHE_TTL_SECONDS = 180;
+const FRESH_TTL_SECONDS = 240; // 4 minutes fresh window
+const STALE_TTL_SECONDS = 1800; // 30 minutes stale-on-error backup window
+const PARTIAL_EDGE_TTL_SECONDS = 60; // Brief edge cache for partial results to avoid retry storms
 const GROUPED_PAGE_SIZE = 50;
 const OPTIONS_PAGE_SIZE = 100;
 const OPTIONS_CONCURRENCY = 1;
 const OPTIONS_GAP_MS = 200;
+
+function parseCachedSpotlight(raw: string | null): SpotlightResponse | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as SpotlightResponse;
+    if (parsed && Array.isArray(parsed.variants) && typeof parsed.fetchedAt === "string") {
+      return parsed;
+    }
+  } catch {
+    // Ignore malformed cache payload
+  }
+  return null;
+}
+
+function isFreshSpotlight(payload: SpotlightResponse): boolean {
+  const ts = Date.parse(payload.fetchedAt);
+  if (!Number.isFinite(ts)) return false;
+  return Date.now() - ts < FRESH_TTL_SECONDS * 1000;
+}
+
+function buildStaleResponse(payload: SpotlightResponse): Response {
+  return new Response(JSON.stringify({ ...payload, stale: true }), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Proxy-Cache": "STALE-ON-ERROR",
+    },
+  });
+}
 
 interface GroupedQuerySpec {
   itemCategory: string;
@@ -100,29 +132,53 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
     slot === "weapon" ? `${job}:weapon` : `${job}:${slot}:${statOp}:${statPct}`;
   const kvKey = `spotlight:v2:${cacheScope}`;
 
-  if (env.MARKET_CACHE) {
-    const cachedText = await env.MARKET_CACHE.get(kvKey, "text");
-    if (cachedText) {
-      return new Response(cachedText, {
-        status: 200,
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": `public, max-age=${CACHE_TTL_SECONDS}`,
-          "X-Proxy-Cache": "KV-HIT",
-        },
-      });
-    }
-  }
-
   const cache = (caches as unknown as { default?: Cache }).default;
   const cachePath =
     slot === "weapon"
       ? `/api/market/spotlight?job=${job}&slot=weapon`
       : `/api/market/spotlight?job=${job}&slot=${slot}&statOp=${statOp}&statPct=${statPct}`;
-  const cacheKey = new Request(new URL(cachePath, request.url).toString(), { method: "GET" });
+  const freshCacheKey = new Request(new URL(cachePath, request.url).toString(), { method: "GET" });
+  const staleCacheKey = new Request(
+    new URL(`/_edge-cache/stale${cachePath}`, request.url).toString(),
+    { method: "GET" },
+  );
+
+  // 1. Check Edge Cache fresh entry first (zero KV reads)
   if (cache) {
-    const hit = await cache.match(cacheKey);
+    const hit = await cache.match(freshCacheKey).catch(() => undefined);
     if (hit) return hit;
+  }
+
+  // 2. Check KV (may hold fresh data or stale-on-error backup)
+  let staleFallback: SpotlightResponse | null = null;
+  if (env.MARKET_CACHE) {
+    const cachedText = await env.MARKET_CACHE.get(kvKey, "text").catch(() => null);
+    const parsed = parseCachedSpotlight(cachedText);
+    if (parsed) {
+      if (isFreshSpotlight(parsed)) {
+        const kvRes = new Response(cachedText!, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": `public, max-age=${FRESH_TTL_SECONDS}, stale-while-revalidate=${STALE_TTL_SECONDS}`,
+            "X-Proxy-Cache": "KV-HIT",
+          },
+        });
+        if (cache) {
+          ctx.waitUntil(cache.put(freshCacheKey, kvRes.clone()).catch(() => {}));
+        }
+        return kvRes;
+      }
+      staleFallback = parsed;
+    }
+  }
+
+  // 3. Fallback stale backup from Edge Cache if KV wasn't configured or missed
+  if (!staleFallback && cache) {
+    const staleHit = await cache.match(staleCacheKey).catch(() => undefined);
+    if (staleHit) {
+      staleFallback = parseCachedSpotlight(await staleHit.text().catch(() => null));
+    }
   }
 
   const queries = buildGroupedQueries(job, slot, statOp, statPct);
@@ -137,7 +193,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
       size: String(GROUPED_PAGE_SIZE),
     });
     const upstreamUrl = `${UPSTREAM_BASE}/api/marketplace/items/grouped?${qs.toString()}`;
-    const res = await fetchUpstreamJson(upstreamUrl);
+    const res = await fetchUpstreamJson(upstreamUrl, { retries: 0 });
 
     if (res.status === 403 || res.status === 429 || res.status === 503) {
       rateLimitedStatus = res.status;
@@ -165,6 +221,9 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
   }
 
   if (rateLimitedStatus != null && candidateMap.size === 0) {
+    if (staleFallback) {
+      return buildStaleResponse(staleFallback);
+    }
     return jsonResponse(
       {
         error: "官方交易所查詢較頻繁，請稍候幾秒後點擊「重新掃描」。",
@@ -201,7 +260,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
             qs.set("option", [...entry.options][0]);
           }
           const url = `${UPSTREAM_BASE}/api/marketplace/items/grouped/options?${qs.toString()}`;
-          const res = await fetchUpstreamJson(url);
+          const res = await fetchUpstreamJson(url, { retries: 0 });
           if (res.status === 403 || res.status === 429 || res.status === 503 || !res.ok || !res.parsed) {
             aborted = true;
             return [] as GroupedItem[];
@@ -264,6 +323,9 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
   );
 
   if (aborted && variants.length === 0) {
+    if (staleFallback) {
+      return buildStaleResponse(staleFallback);
+    }
     return jsonResponse(
       {
         error: "官方交易所查詢較頻繁，請稍候幾秒後點擊「重新掃描」。",
@@ -271,6 +333,11 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
       },
       429,
     );
+  }
+
+  // If aborted midway with fewer results than a known stale backup, prefer the fuller stale backup
+  if (aborted && staleFallback && staleFallback.variants.length > variants.length) {
+    return buildStaleResponse(staleFallback);
   }
 
   const body: SpotlightResponse = {
@@ -290,22 +357,35 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
     status: 200,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": aborted ? "no-store" : `public, max-age=${CACHE_TTL_SECONDS}`,
-      "X-Proxy-Cache": "MISS",
+      "Cache-Control": aborted
+        ? `public, max-age=${PARTIAL_EDGE_TTL_SECONDS}`
+        : `public, max-age=${FRESH_TTL_SECONDS}, stale-while-revalidate=${STALE_TTL_SECONDS}`,
+      "X-Proxy-Cache": aborted ? "PARTIAL" : "MISS",
     },
   });
 
   if (!aborted) {
     if (env.MARKET_CACHE) {
       ctx.waitUntil(
-        env.MARKET_CACHE.put(kvKey, jsonText, { expirationTtl: CACHE_TTL_SECONDS }).catch(
+        env.MARKET_CACHE.put(kvKey, jsonText, { expirationTtl: STALE_TTL_SECONDS }).catch(
           () => {},
         ),
       );
     }
     if (cache) {
-      ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));
+      ctx.waitUntil(cache.put(freshCacheKey, response.clone()).catch(() => {}));
+      const staleResponse = new Response(jsonText, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": `public, max-age=${STALE_TTL_SECONDS}`,
+          "X-Proxy-Cache": "STALE-BACKUP",
+        },
+      });
+      ctx.waitUntil(cache.put(staleCacheKey, staleResponse).catch(() => {}));
     }
+  } else if (cache) {
+    ctx.waitUntil(cache.put(freshCacheKey, response.clone()).catch(() => {}));
   }
 
   return response;

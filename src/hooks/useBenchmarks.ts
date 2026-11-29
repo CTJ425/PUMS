@@ -239,7 +239,24 @@ export function retryRateLimitedBenchmarks(targets: ReadonlyArray<BenchmarkTarge
   }
 }
 
-/** Reset shared client benchmark cache (called on explicit manual refresh). */
+/** Clear only rate-limited entries so manual list refresh preserves valid 30-day averages. */
+export function clearRateLimitedBenchmarks() {
+  let changed = false;
+  const next = new Map(storeSnapshot);
+  for (const [key, entry] of next) {
+    if (entry.rateLimited && !inFlight.has(key)) {
+      next.delete(key);
+      retryCounts.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) {
+    storeSnapshot = next;
+    notifyListeners();
+  }
+}
+
+/** Reset shared client benchmark cache (hard reset). */
 export function clearBenchmarkCache() {
   generation += 1;
   pendingQueue.clear();

@@ -139,6 +139,7 @@ export interface SpotlightResponse {
   fetchedAt: string;
   totalMatches: number;
   truncated: boolean;
+  stale?: boolean;
   candidatesScanned: number;
   variants: SpotlightVariant[];
 }

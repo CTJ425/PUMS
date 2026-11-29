@@ -314,6 +314,7 @@ export function JobSpotlightPanel({
               <span className="tabular-nums">
                 掃描 {activeData.candidatesScanned} 款・符合 {visibleVariants.length} 件
                 {activeData.fetchedAt ? `・${formatRelativeTime(activeData.fetchedAt)}` : ""}
+                {activeData.stale ? "・快取備援（上游忙碌）" : ""}
               </span>
             )}
             {rateLimitedTargets.length > 0 && (
