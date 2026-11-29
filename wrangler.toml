@@ -2,8 +2,7 @@ name = "rebirth-maple-market"
 compatibility_date = "2025-05-01"
 pages_build_output_dir = "dist"
 
-# Optional KV namespace for dictionary & category caching on *.pages.dev
-# Create via: npx wrangler kv namespace create MARKET_CACHE
-# [[kv_namespaces]]
-# binding = "MARKET_CACHE"
-# id = "<REPLACE_WITH_KV_NAMESPACE_ID>"
+# KV namespace for dictionary, categories, benchmarks & spotlight caching
+[[kv_namespaces]]
+binding = "MARKET_CACHE"
+id = "1e438b3ce57e464085813a15d1b2b60f"
