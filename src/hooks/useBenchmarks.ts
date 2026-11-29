@@ -14,9 +14,20 @@ export interface BenchmarkTargetItem {
 const BATCH_SIZE = 4;
 const INITIAL_DELAY_MS = 220;
 const INTER_BATCH_DELAY_MS = 650;
-const RETRY_DELAY_MS = 2200;
+const BASE_BACKOFF_MS = 5000;
+const MAX_BACKOFF_MS = 20000;
 const MAX_RETRIES = 2;
 const EAGER_VISIBLE_COUNT = 6;
+
+const STORAGE_KEY = "pums:bench_cache:v1";
+const STORAGE_TTL_MS = 6 * 3600 * 1000; // 6 hours L0 persistence
+const STORAGE_MAX_ENTRIES = 500;
+
+interface StoredBenchmarkRecord {
+  u: number; // updatedAt epoch ms
+  a: number | null; // avgPrice30d
+  s: number; // sampleDays
+}
 
 export function benchmarkKeyOf(item: BenchmarkTargetItem): string {
   return canonicalizeItemKey(
@@ -28,9 +39,64 @@ export function benchmarkKeyOf(item: BenchmarkTargetItem): string {
 }
 
 // ---------------------------------------------------------------------------
+// L0 localStorage persistence (survives F5 reloads, eliminates redundant fetches)
+// ---------------------------------------------------------------------------
+const entryTimestamps = new Map<string, number>();
+let persistTimer: number | null = null;
+
+function hydrateFromStorage(): Map<string, BenchmarkEntry> {
+  const map = new Map<string, BenchmarkEntry>();
+  if (typeof window === "undefined") return map;
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return map;
+    const parsed = JSON.parse(raw) as Record<string, StoredBenchmarkRecord>;
+    if (!parsed || typeof parsed !== "object") return map;
+    const now = Date.now();
+    for (const [key, rec] of Object.entries(parsed)) {
+      if (!rec || typeof rec.u !== "number" || now - rec.u >= STORAGE_TTL_MS) continue;
+      map.set(key, {
+        avgPrice30d: rec.a == null ? null : Number(rec.a),
+        sampleDays: Number(rec.s) || 0,
+      });
+      entryTimestamps.set(key, rec.u);
+    }
+  } catch {
+    // Ignore storage read / parse failures
+  }
+  return map;
+}
+
+function schedulePersistToStorage() {
+  if (typeof window === "undefined") return;
+  if (persistTimer != null) return;
+  persistTimer = window.setTimeout(() => {
+    persistTimer = null;
+    try {
+      const now = Date.now();
+      const validEntries: Array<[string, StoredBenchmarkRecord]> = [];
+      for (const [key, entry] of storeSnapshot) {
+        if (entry.rateLimited) continue;
+        const ts = entryTimestamps.get(key) ?? now;
+        if (now - ts >= STORAGE_TTL_MS) continue;
+        validEntries.push([key, { u: ts, a: entry.avgPrice30d, s: entry.sampleDays }]);
+      }
+      // Keep most recent STORAGE_MAX_ENTRIES (LRU trim)
+      validEntries.sort((a, b) => b[1].u - a[1].u);
+      const trimmed = validEntries.slice(0, STORAGE_MAX_ENTRIES);
+      const out: Record<string, StoredBenchmarkRecord> = {};
+      for (const [k, rec] of trimmed) out[k] = rec;
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(out));
+    } catch {
+      // Ignore QuotaExceededError / private-mode storage errors
+    }
+  }, 400);
+}
+
+// ---------------------------------------------------------------------------
 // Module-level store & serialized single-flight queue (shared across views)
 // ---------------------------------------------------------------------------
-let storeSnapshot = new Map<string, BenchmarkEntry>();
+let storeSnapshot = hydrateFromStorage();
 const pendingQueue = new Map<string, BenchmarkTargetItem>();
 const inFlight = new Set<string>();
 const retryCounts = new Map<string, number>();
@@ -41,6 +107,7 @@ let pumpRunning = false;
 let pumpTimer: number | null = null;
 let retryTimer: number | null = null;
 let generation = 0;
+let consecutiveRateLimits = 0;
 
 function notifyListeners() {
   for (const listener of listeners) listener();
@@ -61,7 +128,12 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-function scheduleRetry(items: Array<{ key: string; item: BenchmarkTargetItem }>) {
+function computeBackoffMs(): number {
+  const exp = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, Math.max(0, consecutiveRateLimits - 1)));
+  return exp + Math.floor(Math.random() * 1000);
+}
+
+function scheduleRetry(items: Array<{ key: string; item: BenchmarkTargetItem }>, delayMs: number) {
   if (items.length === 0) return;
   const runGen = generation;
   if (retryTimer != null) {
@@ -77,13 +149,14 @@ function scheduleRetry(items: Array<{ key: string; item: BenchmarkTargetItem }>)
       }
     }
     schedulePump(60);
-  }, RETRY_DELAY_MS);
+  }, delayMs);
 }
 
 async function pumpQueue() {
   if (pumpRunning) return;
   pumpRunning = true;
   const retryBuffer: Array<{ key: string; item: BenchmarkTargetItem }> = [];
+  let hitRateLimitThisRun = false;
 
   try {
     while (pendingQueue.size > 0) {
@@ -112,6 +185,8 @@ async function pumpQueue() {
 
         const next = new Map(storeSnapshot);
         let mutated = false;
+        let batchHitRateLimit = false;
+        const now = Date.now();
 
         for (let i = 0; i < batchKeys.length; i++) {
           const key = batchKeys[i];
@@ -121,9 +196,11 @@ async function pumpQueue() {
           const entry = result[key];
           if (entry && !entry.rateLimited) {
             next.set(key, entry);
+            entryTimestamps.set(key, now);
             retryCounts.delete(key);
             mutated = true;
           } else {
+            if (entry?.rateLimited) batchHitRateLimit = true;
             const attempts = (retryCounts.get(key) ?? 0) + 1;
             retryCounts.set(key, attempts);
             if (attempts <= MAX_RETRIES) {
@@ -142,6 +219,16 @@ async function pumpQueue() {
         if (mutated) {
           storeSnapshot = next;
           notifyListeners();
+          schedulePersistToStorage();
+        }
+
+        if (batchHitRateLimit) {
+          // Global 429 brake: stop hammering subsequent batches immediately
+          consecutiveRateLimits += 1;
+          hitRateLimitThisRun = true;
+          break;
+        } else {
+          consecutiveRateLimits = 0;
         }
       } catch {
         for (const k of batchKeys) inFlight.delete(k);
@@ -165,6 +252,9 @@ async function pumpQueue() {
           storeSnapshot = next;
           notifyListeners();
         }
+        consecutiveRateLimits += 1;
+        hitRateLimitThisRun = true;
+        break;
       }
 
       if (pendingQueue.size > 0) {
@@ -173,10 +263,17 @@ async function pumpQueue() {
     }
   } finally {
     pumpRunning = false;
-    if (pendingQueue.size > 0) {
+    if (hitRateLimitThisRun) {
+      const backoff = computeBackoffMs();
+      if (retryBuffer.length > 0) {
+        scheduleRetry(retryBuffer, backoff);
+      } else if (pendingQueue.size > 0) {
+        schedulePump(backoff);
+      }
+    } else if (pendingQueue.size > 0) {
       schedulePump(INTER_BATCH_DELAY_MS);
     } else if (retryBuffer.length > 0) {
-      scheduleRetry(retryBuffer);
+      scheduleRetry(retryBuffer, BASE_BACKOFF_MS);
     }
   }
 }
@@ -192,7 +289,7 @@ function schedulePump(delayMs = INITIAL_DELAY_MS) {
   }, delayMs);
 }
 
-/** Sync a 30-day timeseries summary fetched in ItemInspector back into the shared card store. */
+/** Sync a 30-day timeseries summary fetched in ItemInspector back into the shared card store & L0 cache. */
 export function upsertBenchmarkEntry(item: BenchmarkTargetItem, entry: BenchmarkEntry) {
   if (!item.itemCode || !item.itemMainType) return;
   const key = benchmarkKeyOf(item);
@@ -209,8 +306,10 @@ export function upsertBenchmarkEntry(item: BenchmarkTargetItem, entry: Benchmark
   }
   const next = new Map(storeSnapshot);
   next.set(key, { avgPrice30d: entry.avgPrice30d, sampleDays: entry.sampleDays });
+  entryTimestamps.set(key, Date.now());
   storeSnapshot = next;
   notifyListeners();
+  schedulePersistToStorage();
 }
 
 /** Re-enqueue items previously marked `rateLimited: true` so the user can retry without full reload. */
@@ -233,6 +332,7 @@ export function retryRateLimitedBenchmarks(targets: ReadonlyArray<BenchmarkTarge
     }
   }
   if (changed) {
+    consecutiveRateLimits = 0;
     storeSnapshot = next;
     notifyListeners();
     schedulePump(50);
@@ -251,6 +351,7 @@ export function clearRateLimitedBenchmarks() {
     }
   }
   if (changed) {
+    consecutiveRateLimits = 0;
     storeSnapshot = next;
     notifyListeners();
   }
@@ -259,9 +360,11 @@ export function clearRateLimitedBenchmarks() {
 /** Reset shared client benchmark cache (hard reset). */
 export function clearBenchmarkCache() {
   generation += 1;
+  consecutiveRateLimits = 0;
   pendingQueue.clear();
   inFlight.clear();
   retryCounts.clear();
+  entryTimestamps.clear();
   if (pumpTimer != null) {
     window.clearTimeout(pumpTimer);
     pumpTimer = null;
@@ -272,6 +375,11 @@ export function clearBenchmarkCache() {
   }
   pumpScheduled = false;
   storeSnapshot = new Map();
+  try {
+    window.localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Ignore
+  }
   notifyListeners();
 }
 
@@ -328,7 +436,7 @@ export function useVisibleBenchmarkKeys(
 
 /**
  * Lazily batch-fetches and shares 30-day exact-variant historical averages for visible rows via a
- * single-flight serialized queue (Option A parity with ItemInspector).
+ * single-flight serialized queue with localStorage L0 persistence and global 429 backoff.
  */
 export function useBenchmarks(
   items: ReadonlyArray<BenchmarkTargetItem>,

@@ -162,6 +162,52 @@ export function clampStatPct(raw: unknown, fallback = ARMOUR_MAIN_STAT_PCT_MIN):
   return Math.max(1, Math.min(45, Math.trunc(n)));
 }
 
+/**
+ * Filter a cached broader `armour_accessory` superset (e.g. `gte 15%`) in memory
+ * for any stricter user query (`gte >= base`, `gt + 1 >= base`, `eq >= base`) with 0 upstream calls.
+ */
+export function filterSpotlightSuperset(
+  superset: SpotlightResponse,
+  targetOp: SpotlightStatOp,
+  targetPct: number,
+): SpotlightResponse | null {
+  if (superset.slot !== "armour_accessory" || superset.statOp !== "gte") return null;
+
+  const basePct = superset.statPct;
+  const isCovered =
+    (targetOp === "gte" && targetPct >= basePct) ||
+    (targetOp === "gt" && targetPct + 1 >= basePct) ||
+    (targetOp === "eq" && targetPct >= basePct);
+
+  if (!isCovered) return null;
+
+  const filtered: SpotlightVariant[] = [];
+  for (const variant of superset.variants) {
+    const evaluation = evaluateSpotlightVariant(variant.extra, superset.job, superset.slot, {
+      op: targetOp,
+      pct: targetPct,
+    });
+    if (!evaluation.matched) continue;
+    filtered.push({
+      ...variant,
+      metricLabel: evaluation.metricLabel,
+      metricValue: evaluation.metricValue,
+      numericMetric: evaluation.numericMetric,
+      matchedStat: evaluation.matchedStat,
+      matchedStats: evaluation.matchedStats,
+      ruleSummary: evaluation.ruleSummary,
+    });
+  }
+
+  return {
+    ...superset,
+    statOp: targetOp,
+    statPct: targetPct,
+    totalMatches: filtered.length,
+    variants: filtered,
+  };
+}
+
 export function matchesStatThreshold(total: number, op: SpotlightStatOp, pct: number): boolean {
   if (total <= 0) return false;
   switch (op) {

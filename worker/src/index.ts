@@ -3,8 +3,20 @@ import {
   matchesTargetExtra,
   normalizeExtra,
 } from "../../shared/extraKeys.ts";
-import { floor5MinBucket } from "../../shared/itemKey.ts";
+import { canonicalizeItemKey, floor5MinBucket } from "../../shared/itemKey.ts";
+import {
+  ARMOUR_MAIN_STAT_PCT_MIN,
+  SPOTLIGHT_JOBS,
+  SPOTLIGHT_JOB_ORDER,
+  evaluateSpotlightVariant,
+  matchesJobRequirement,
+  type SpotlightJobId,
+  type SpotlightResponse,
+  type SpotlightSlot,
+  type SpotlightVariant,
+} from "../../shared/spotlight.ts";
 import type {
+  GroupedItem,
   MarketStatus,
   PagedResponse,
   SellerListing,
@@ -15,20 +27,69 @@ import type {
 export interface CronEnv {
   SUPABASE_URL: string;
   SUPABASE_SERVICE_ROLE_KEY: string;
+  UPSTREAM_RELAY_URL?: string;
+  UPSTREAM_RELAY_SECRET?: string;
 }
 
-const UPSTREAM_BASE = "https://rebirth-maple.com/api/marketplace";
+const UPSTREAM_HOST = "https://rebirth-maple.com";
+const UPSTREAM_BASE = `${UPSTREAM_HOST}/api/marketplace`;
 const MAX_ITEMS_PER_RUN = 20;
 const REQUEST_SPACING_MS = 400;
 const RETENTION_DAYS = 30;
+const BENCHMARK_CACHE_RETENTION_DAYS = 7;
+
+const SPOTLIGHT_PRESETS: ReadonlyArray<{ job: SpotlightJobId; slot: SpotlightSlot }> =
+  SPOTLIGHT_JOB_ORDER.flatMap((job) => [
+    { job, slot: "weapon" as const },
+    { job, slot: "armour_accessory" as const },
+  ]);
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function fetchJson<T>(url: string, init?: RequestInit): Promise<{
+function isRelayFallbackStatus(status: number): boolean {
+  return (
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    status === 521 ||
+    status === 522 ||
+    status === 524 ||
+    status === 530
+  );
+}
+
+async function fetchJson<T>(
+  url: string,
+  init?: RequestInit,
+  env?: CronEnv,
+): Promise<{
   ok: boolean;
   status: number;
   data: T | null;
 }> {
+  const relayBase = env?.UPSTREAM_RELAY_URL?.trim().replace(/\/+$/, "");
+  if (relayBase && url.startsWith(UPSTREAM_HOST)) {
+    const relayUrl = `${relayBase}${url.slice(UPSTREAM_HOST.length)}`;
+    const relayHeaders = new Headers(init?.headers);
+    const secret = env?.UPSTREAM_RELAY_SECRET?.trim();
+    if (secret) relayHeaders.set("X-Relay-Secret", secret);
+    try {
+      const rRes = await fetch(relayUrl, {
+        ...init,
+        headers: relayHeaders,
+        signal: init?.signal ?? AbortSignal.timeout(8000),
+      });
+      if (rRes.ok) {
+        return { ok: true, status: rRes.status, data: (await rRes.json()) as T };
+      }
+      if (!isRelayFallbackStatus(rRes.status)) {
+        return { ok: false, status: rRes.status, data: null };
+      }
+    } catch {
+      // Relay unreachable — fall back to direct upstream
+    }
+  }
+
   let res: Response;
   try {
     res = await fetch(url, {
@@ -54,11 +115,173 @@ function supabaseHeaders(env: CronEnv): Record<string, string> {
   };
 }
 
+/**
+ * Pre-warm 1 default Spotlight preset per 5-minute run into Supabase `spotlight_snapshots`
+ * so interactive Spotlight views read from DB in <50ms with 0 upstream fan-out.
+ */
+async function prewarmOneSpotlightPreset(
+  env: CronEnv,
+  now: Date,
+): Promise<{ scopeKey: string; matches: number; skipped?: string }> {
+  const slotIndex = Math.floor(now.getTime() / (5 * 60 * 1000)) % SPOTLIGHT_PRESETS.length;
+  const preset = SPOTLIGHT_PRESETS[slotIndex];
+  const { job, slot } = preset;
+  const statOp = "gte" as const;
+  const statPct = ARMOUR_MAIN_STAT_PCT_MIN;
+  const scopeKey =
+    slot === "weapon" ? `${job}:weapon` : `${job}:${slot}:${statOp}:${statPct}`;
+
+  const queries: Array<{ itemCategory: string; option: string }> =
+    slot === "weapon"
+      ? [
+          {
+            itemCategory: "EQUIPMENT_WEAPON",
+            option: job === "magician" ? "20112:1:,20301:2:3" : "20011:28:,20301:2:3",
+          },
+        ]
+      : ["EQUIPMENT_ARMOUR", "EQUIPMENT_ACCESSORY"].flatMap((itemCategory) =>
+          SPOTLIGHT_JOBS[job].stats.map((stat) => ({
+            itemCategory,
+            option: `${stat.optionCode}:${statPct}:`,
+          })),
+        );
+
+  const candidateMap = new Map<string, { base: GroupedItem; options: Set<string> }>();
+
+  for (let i = 0; i < queries.length; i++) {
+    if (i > 0) await sleep(REQUEST_SPACING_MS);
+    const spec = queries[i];
+    const qs = new URLSearchParams({
+      itemCategory: spec.itemCategory,
+      option: spec.option,
+      sort: "PRICE_ASC",
+      size: "50",
+    });
+    const res = await fetchJson<UpstreamEnvelope<PagedResponse<GroupedItem>>>(
+      `${UPSTREAM_BASE}/items/grouped?${qs.toString()}`,
+      { headers: { Accept: "application/json", "User-Agent": "PUMS-Cron/1.0" } },
+      env,
+    );
+    if (res.status === 403 || res.status === 429 || res.status === 503) {
+      return { scopeKey, matches: 0, skipped: `rate_limited_${res.status}` };
+    }
+    if (!res.ok || res.data?.code !== "SUCCESS") continue;
+    for (const item of res.data.data.items ?? []) {
+      if (!matchesJobRequirement(item.itemRequirement?.jobs, job, slot, item.itemSubType)) continue;
+      const baseKey = `${item.itemMainType}:${item.itemSubType ?? ""}:${item.itemCode}`;
+      const existing = candidateMap.get(baseKey);
+      if (!existing) {
+        candidateMap.set(baseKey, { base: item, options: new Set([spec.option]) });
+      } else {
+        existing.options.add(spec.option);
+        if (item.minPrice < existing.base.minPrice) existing.base = item;
+      }
+    }
+  }
+
+  const sortedCandidates = [...candidateMap.values()].sort(
+    (a, b) => a.base.minPrice - b.base.minPrice,
+  );
+  const maxCandidates = job === "magician" && slot === "weapon" ? 12 : 10;
+  const picked = sortedCandidates.slice(0, maxCandidates);
+  const variantMap = new Map<string, SpotlightVariant>();
+
+  for (let i = 0; i < picked.length; i++) {
+    await sleep(REQUEST_SPACING_MS);
+    const entry = picked[i];
+    const qs = new URLSearchParams({
+      itemCode: entry.base.itemCode,
+      itemMainType: entry.base.itemMainType,
+      sort: "PRICE_ASC",
+      size: "100",
+    });
+    if (entry.base.itemSubType) qs.set("itemSubType", entry.base.itemSubType);
+    if (entry.options.size === 1) qs.set("option", [...entry.options][0]);
+
+    const res = await fetchJson<UpstreamEnvelope<PagedResponse<GroupedItem>>>(
+      `${UPSTREAM_BASE}/items/grouped/options?${qs.toString()}`,
+      { headers: { Accept: "application/json", "User-Agent": "PUMS-Cron/1.0" } },
+      env,
+    );
+    if (res.status === 403 || res.status === 429 || res.status === 503 || !res.ok || res.data?.code !== "SUCCESS") {
+      return { scopeKey, matches: 0, skipped: `options_aborted_${res.status}` };
+    }
+
+    for (const item of res.data.data.items ?? []) {
+      const evaluation = evaluateSpotlightVariant(item.itemOption, job, slot, {
+        op: statOp,
+        pct: statPct,
+      });
+      if (!evaluation.matched) continue;
+      const variantId = canonicalizeItemKey(
+        item.itemMainType,
+        item.itemSubType,
+        item.itemCode,
+        item.itemOption,
+      );
+      const next: SpotlightVariant = {
+        variantId,
+        itemCode: item.itemCode,
+        mainType: item.itemMainType,
+        subType: item.itemSubType,
+        nameKo: item.itemName,
+        jobs: item.itemRequirement?.jobs ?? [],
+        minPrice: item.minPrice,
+        maxPrice: item.maxPrice,
+        onSaleCount: item.onSaleCount,
+        hasMoreListings: false,
+        extra: item.itemOption,
+        grade: evaluation.grade,
+        gradeLabel: evaluation.gradeLabel,
+        potentials: evaluation.potentials,
+        metricLabel: evaluation.metricLabel,
+        metricValue: evaluation.metricValue,
+        numericMetric: evaluation.numericMetric,
+        matchedStat: evaluation.matchedStat,
+        matchedStats: evaluation.matchedStats,
+        ruleSummary: evaluation.ruleSummary,
+      };
+      const existing = variantMap.get(variantId);
+      if (!existing || next.minPrice < existing.minPrice) {
+        variantMap.set(variantId, next);
+      }
+    }
+  }
+
+  const variants = [...variantMap.values()].sort(
+    (a, b) => a.minPrice - b.minPrice || b.onSaleCount - a.onSaleCount,
+  );
+  const fetchedAt = now.toISOString();
+  const payload: SpotlightResponse = {
+    job,
+    slot,
+    statOp,
+    statPct,
+    fetchedAt,
+    totalMatches: variants.length,
+    truncated: sortedCandidates.length > maxCandidates,
+    candidatesScanned: picked.length,
+    variants,
+  };
+
+  const baseDb = env.SUPABASE_URL.replace(/\/+$/, "");
+  const upsertRes = await fetch(`${baseDb}/rest/v1/spotlight_snapshots?on_conflict=scope_key`, {
+    method: "POST",
+    headers: { ...supabaseHeaders(env), Prefer: "resolution=merge-duplicates,return=minimal" },
+    body: JSON.stringify({ scope_key: scopeKey, payload, fetched_at: fetchedAt }),
+  });
+  if (!upsertRes.ok) {
+    return { scopeKey, matches: variants.length, skipped: `db_upsert_${upsertRes.status}` };
+  }
+  return { scopeKey, matches: variants.length };
+}
+
 export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<{
   skippedReason?: string;
   attempted: number;
   written: number;
   pruned: boolean;
+  spotlight?: { scopeKey: string; matches: number; skipped?: string };
 }> {
   if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
     throw new Error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY");
@@ -80,12 +303,22 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
     } else {
       pruned = true;
     }
+
+    // Also prune stale benchmark_cache rows (> 7 days)
+    const benchCutoff = new Date(
+      now.getTime() - BENCHMARK_CACHE_RETENTION_DAYS * 86400 * 1000,
+    ).toISOString();
+    await fetch(
+      `${baseDb}/rest/v1/benchmark_cache?updated_at=lt.${encodeURIComponent(benchCutoff)}`,
+      { method: "DELETE", headers: dbHeaders },
+    ).catch(() => {});
   }
 
   // 1. Check upstream market maintenance status (1 subrequest)
   const statusRes = await fetchJson<UpstreamEnvelope<MarketStatus>>(
     `${UPSTREAM_BASE}/status`,
     { headers: { Accept: "application/json", "User-Agent": "PUMS-Cron/1.0" } },
+    env,
   );
   if (!statusRes.ok || statusRes.data?.code !== "SUCCESS") {
     return { skippedReason: `status_error_${statusRes.status}`, attempted: 0, written: 0, pruned };
@@ -103,13 +336,10 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
     return { skippedReason: `watchlist_read_error_${wlRes.status}`, attempted: 0, written: 0, pruned };
   }
   const items = wlRes.data ?? [];
-  if (items.length === 0) {
-    return { skippedReason: "no_watchlist_items", attempted: 0, written: 0, pruned };
-  }
-
   const bucketTs = floor5MinBucket(now);
   const snapshotsToInsert: Record<string, unknown>[] = [];
   const syncedIds: string[] = [];
+  let hitRateLimit = false;
 
   // 3. Poll /itemOption (PRICE_ASC) for each item with 400ms spacing (<= 20 subrequests)
   for (let idx = 0; idx < items.length; idx++) {
@@ -135,15 +365,15 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
     const listRes = await fetchJson<UpstreamEnvelope<PagedResponse<SellerListing>>>(
       `${UPSTREAM_BASE}/items/itemOption?${qs.toString()}`,
       { headers: { Accept: "application/json", "User-Agent": "PUMS-Cron/1.0" } },
+      env,
     );
 
-    // Circuit breaker on WAF block, rate limit, or maintenance overload
     if (listRes.status === 403 || listRes.status === 429 || listRes.status === 503) {
       console.warn(`[cron] Stopping early on upstream status ${listRes.status}`);
+      hitRateLimit = true;
       break;
     }
     if (!listRes.ok || listRes.data?.code !== "SUCCESS") {
-      // Advance deterministic 4xx / non-SUCCESS application errors so stale entries don't starve later items
       if (listRes.status >= 200 && listRes.status < 500) {
         syncedIds.push(item.id);
       }
@@ -207,10 +437,21 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
     }
   }
 
+  // 6. Pre-warm 1 rotating Spotlight preset if upstream wasn't rate-limited
+  let spotlight: { scopeKey: string; matches: number; skipped?: string } | undefined;
+  if (!hitRateLimit) {
+    spotlight = await prewarmOneSpotlightPreset(env, now).catch((err) => ({
+      scopeKey: "unknown",
+      matches: 0,
+      skipped: err instanceof Error ? err.message : "error",
+    }));
+  }
+
   return {
     attempted: items.length,
     written: snapshotsToInsert.length,
     pruned,
+    spotlight,
   };
 }
 

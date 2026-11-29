@@ -3,6 +3,7 @@ import { normalizeExtra, buildTimeseriesExtraParams } from "../../../shared/extr
 import { computePeriodAvgMedian } from "../../../shared/marketMath.ts";
 import type { BenchmarkEntry, TimeseriesResponse } from "../../../shared/types.ts";
 import { runWithConcurrency } from "../_lib/concurrency.ts";
+import { getBenchmarkCacheBatch, upsertBenchmarkCacheBatch } from "../_lib/supabaseCache.ts";
 import {
   UPSTREAM_BASE,
   fetchUpstreamJson,
@@ -11,8 +12,8 @@ import {
   type WaitUntilContext,
 } from "../_lib/upstream.ts";
 
-const KV_TTL_SECONDS = 21600; // 6 hours — 30-day historical averages change slowly
-const EDGE_CACHE_SECONDS = 3600; // 1 hour — avoids redundant upstream calls & KV writes
+const SUPABASE_FRESH_MS = 6 * 3600 * 1000; // 6 hours fresh window in Supabase L2
+const EDGE_CACHE_SECONDS = 3600; // 1 hour Edge Cache L1
 const MAX_ITEMS_PER_REQUEST = 10;
 const UPSTREAM_CONCURRENCY = 1;
 const UPSTREAM_GAP_MS = 180;
@@ -27,7 +28,7 @@ interface RequestedItemInput {
 
 interface ValidatedRequestedItem {
   canonicalKey: string;
-  kvKey: string;
+  edgeKey: string;
   itemMainType: string;
   itemSubType: string | null;
   itemCode: string;
@@ -74,7 +75,7 @@ async function parseRequestItems(rawItems: unknown): Promise<ValidatedRequestedI
     const hash = await sha256Hex(canonicalKey);
     result.push({
       canonicalKey,
-      kvKey: `bench:v2:30d:${hash}`,
+      edgeKey: `bench:v2:30d:${hash}`,
       itemMainType,
       itemSubType,
       itemCode,
@@ -123,20 +124,18 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, wai
 
   const requested = await parseRequestItems(body.items);
   if (requested.length === 0) {
-    return jsonResponse({ benchmarks: {} }, 200, EDGE_CACHE_SECONDS);
+    return jsonResponse({ benchmarks: {} }, 200, 0);
   }
 
   const edgeCache = (caches as unknown as { default?: Cache }).default;
   const benchmarks: Record<string, BenchmarkEntry> = {};
-  const misses: ValidatedRequestedItem[] = [];
+  const edgeMisses: ValidatedRequestedItem[] = [];
 
-  // 1. Check Edge Cache first (fast, zero KV reads), then KV per canonical variant key
-  const cacheChecks = await Promise.all(
+  // 1. L1 Edge Cache lookup (fast, per-PoP, zero DB/KV ops)
+  const edgeChecks = await Promise.all(
     requested.map(async (item) => {
-      const cacheReq = edgeCache
-        ? new Request(new URL(`/cache/${item.kvKey}`, reqUrl.origin).toString())
-        : null;
-      if (edgeCache && cacheReq) {
+      if (edgeCache) {
+        const cacheReq = new Request(new URL(`/cache/${item.edgeKey}`, reqUrl.origin).toString());
         const hit = await edgeCache.match(cacheReq).catch(() => undefined);
         if (hit) {
           const cached = (await hit.json().catch(() => null)) as BenchmarkEntry | null;
@@ -145,49 +144,68 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, wai
           }
         }
       }
-      if (env.MARKET_CACHE) {
-        const cached = (await env.MARKET_CACHE.get(item.kvKey, "json").catch(
-          () => null,
-        )) as BenchmarkEntry | null;
-        if (isUsableCacheEntry(cached)) {
-          if (edgeCache && cacheReq) {
-            ctx.waitUntil(
-              edgeCache
-                .put(
-                  cacheReq,
-                  new Response(JSON.stringify(cached), {
-                    headers: {
-                      "Content-Type": "application/json; charset=utf-8",
-                      "Cache-Control": `public, max-age=${EDGE_CACHE_SECONDS}`,
-                    },
-                  }),
-                )
-                .catch(() => {}),
-            );
-          }
-          return { item, cached };
-        }
-      }
       return { item, cached: null };
     }),
   );
 
-  for (const { item, cached } of cacheChecks) {
+  for (const { item, cached } of edgeChecks) {
     if (cached) {
       benchmarks[item.canonicalKey] = cached;
     } else {
-      misses.push(item);
+      edgeMisses.push(item);
     }
   }
 
-  // 2. Fetch upstream 30-day timeseries for exact canonical extra on cache misses
-  let anyTransientFailure = false;
-  if (misses.length > 0) {
+  // 2. L2 Supabase shared cache batch lookup (1 subrequest for all misses, 0 KV writes!)
+  const upstreamMisses: ValidatedRequestedItem[] = [];
+  const staleByCanonicalKey = new Map<string, BenchmarkEntry>();
+
+  if (edgeMisses.length > 0) {
+    const nowMs = Date.now();
+    const dbRows = await getBenchmarkCacheBatch(
+      env,
+      edgeMisses.map((item) => item.canonicalKey),
+    );
+
+    for (const item of edgeMisses) {
+      const row = dbRows.get(item.canonicalKey);
+      if (row && nowMs - row.updatedAtMs < SUPABASE_FRESH_MS) {
+        benchmarks[item.canonicalKey] = row.entry;
+        if (edgeCache) {
+          const cacheReq = new Request(new URL(`/cache/${item.edgeKey}`, reqUrl.origin).toString());
+          ctx.waitUntil(
+            edgeCache
+              .put(
+                cacheReq,
+                new Response(JSON.stringify(row.entry), {
+                  headers: {
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Cache-Control": `public, max-age=${EDGE_CACHE_SECONDS}`,
+                  },
+                }),
+              )
+              .catch(() => {}),
+          );
+        }
+      } else {
+        if (row) staleByCanonicalKey.set(item.canonicalKey, row.entry);
+        upstreamMisses.push(item);
+      }
+    }
+  }
+
+  // 3. Fetch upstream 30-day timeseries for remaining misses (with circuit breaker & stale fallback)
+  const newlyFetched: Array<{ canonicalKey: string; entry: BenchmarkEntry }> = [];
+
+  if (upstreamMisses.length > 0) {
     let rateLimited = false;
     await runWithConcurrency(
-      misses.map((item) => async () => {
+      upstreamMisses.map((item) => async () => {
+        if (request.signal.aborted) return;
+
         if (rateLimited) {
-          benchmarks[item.canonicalKey] = {
+          const stale = staleByCanonicalKey.get(item.canonicalKey);
+          benchmarks[item.canonicalKey] = stale ?? {
             avgPrice30d: null,
             sampleDays: 0,
             rateLimited: true,
@@ -206,12 +224,22 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, wai
         }
 
         const url = `${UPSTREAM_BASE}/api/marketplace/items/stats/timeseries?${qs.toString()}`;
-        const res = await fetchUpstreamJson(url, { retries: 0 });
+        const res = await fetchUpstreamJson(url, {
+          retries: 0,
+          env,
+          signal: request.signal,
+        });
 
-        if (res.status === 403 || res.status === 429 || res.status === 503 || res.status >= 500) {
+        if (
+          res.circuitOpen ||
+          res.status === 403 ||
+          res.status === 429 ||
+          res.status === 503 ||
+          res.status >= 500
+        ) {
           rateLimited = true;
-          anyTransientFailure = true;
-          benchmarks[item.canonicalKey] = {
+          const stale = staleByCanonicalKey.get(item.canonicalKey);
+          benchmarks[item.canonicalKey] = stale ?? {
             avgPrice30d: null,
             sampleDays: 0,
             rateLimited: true,
@@ -220,33 +248,25 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, wai
         }
 
         if (!res.ok || !res.parsed || res.parsed.code !== "SUCCESS") {
-          // Permanent client/not-found or empty response: cache null entry briefly or no-store?
-          anyTransientFailure = true;
-          benchmarks[item.canonicalKey] = { avgPrice30d: null, sampleDays: 0 };
+          const stale = staleByCanonicalKey.get(item.canonicalKey);
+          benchmarks[item.canonicalKey] = stale ?? { avgPrice30d: null, sampleDays: 0 };
           return;
         }
 
         const entry = summarizeTimeseries(res.parsed.data as TimeseriesResponse);
         benchmarks[item.canonicalKey] = entry;
+        newlyFetched.push({ canonicalKey: item.canonicalKey, entry });
 
-        const bodyText = JSON.stringify(entry);
-        if (env.MARKET_CACHE) {
-          ctx.waitUntil(
-            env.MARKET_CACHE.put(item.kvKey, bodyText, {
-              expirationTtl: KV_TTL_SECONDS,
-            }).catch(() => {}),
-          );
-        }
         if (edgeCache) {
-          const cacheReq = new Request(new URL(`/cache/${item.kvKey}`, reqUrl.origin).toString());
+          const cacheReq = new Request(new URL(`/cache/${item.edgeKey}`, reqUrl.origin).toString());
           ctx.waitUntil(
             edgeCache
               .put(
                 cacheReq,
-                new Response(bodyText, {
+                new Response(JSON.stringify(entry), {
                   headers: {
                     "Content-Type": "application/json; charset=utf-8",
-                    "Cache-Control": `public, max-age=${KV_TTL_SECONDS}`,
+                    "Cache-Control": `public, max-age=${EDGE_CACHE_SECONDS}`,
                   },
                 }),
               )
@@ -259,5 +279,11 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, wai
     );
   }
 
-  return jsonResponse({ benchmarks }, 200, anyTransientFailure ? 0 : EDGE_CACHE_SECONDS);
+  // 4. Single batch upsert into Supabase L2 cache (1 subrequest)
+  if (newlyFetched.length > 0) {
+    ctx.waitUntil(upsertBenchmarkCacheBatch(env, newlyFetched).catch(() => {}));
+  }
+
+  // POST responses are non-cacheable per HTTP spec; client caches in localStorage L0
+  return jsonResponse({ benchmarks }, 200, 0);
 };

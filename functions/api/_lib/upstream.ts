@@ -1,4 +1,8 @@
-import type { UpstreamEnvelope } from "../../../shared/types.ts";
+import { normalizeExtra } from "../../../shared/extraKeys.ts";
+import { canonicalizeItemKey } from "../../../shared/itemKey.ts";
+import { computePeriodAvgMedian } from "../../../shared/marketMath.ts";
+import type { TimeseriesResponse, UpstreamEnvelope } from "../../../shared/types.ts";
+import { upsertBenchmarkCacheBatch } from "./supabaseCache.ts";
 
 export interface PagesEnv {
   MARKET_CACHE?: KVNamespace;
@@ -6,6 +10,10 @@ export interface PagesEnv {
   SUPABASE_SERVICE_ROLE_KEY?: string;
   WATCHLIST_WRITE_KEY?: string;
   GAMEINFO_ITEMS_PATH?: string;
+  /** Optional Cloudflare Tunnel Egress Relay URL (e.g. https://relay.yourdomain.com) */
+  UPSTREAM_RELAY_URL?: string;
+  /** Shared secret sent as X-Relay-Secret to the Egress Relay */
+  UPSTREAM_RELAY_SECRET?: string;
 }
 
 export const UPSTREAM_BASE = "https://rebirth-maple.com";
@@ -156,6 +164,34 @@ function buildCanonicalUpstreamUrl(
 export interface UpstreamFetchOptions {
   timeoutMs?: number;
   retries?: number;
+  env?: PagesEnv;
+  signal?: AbortSignal;
+  /** Bypass isolate-level single-flight deduplication (default: false) */
+  skipSingleFlight?: boolean;
+}
+
+export interface UpstreamFetchResult {
+  ok: boolean;
+  status: number;
+  text: string;
+  parsed: UpstreamEnvelope<unknown> | null;
+  circuitOpen?: boolean;
+  viaRelay?: boolean;
+}
+
+const CIRCUIT_COOLDOWN_MS = 18_000;
+let circuitOpenUntil = 0;
+const inFlightFetches = new Map<string, Promise<UpstreamFetchResult>>();
+const revalidatingKeys = new Set<string>();
+
+export function isUpstreamCircuitOpen(): boolean {
+  return Date.now() < circuitOpenUntil;
+}
+
+export function resetUpstreamCircuitBreaker(): void {
+  circuitOpenUntil = 0;
+  inFlightFetches.clear();
+  revalidatingKeys.clear();
 }
 
 function sleep(ms: number): Promise<void> {
@@ -166,61 +202,224 @@ function isRetryableStatus(status: number): boolean {
   return status === 502 || status === 503 || status === 504;
 }
 
-export async function fetchUpstreamJson(
-  url: string,
-  options?: UpstreamFetchOptions,
+function isRelayFallbackStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504 || status === 521 || status === 522 || status === 524 || status === 530;
+}
+
+function combineSignal(timeoutMs: number, externalSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!externalSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([externalSignal, timeoutSignal]);
+  }
+  return externalSignal.aborted ? externalSignal : timeoutSignal;
+}
+
+function isAbortOrTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return err.name === "AbortError" || err.name === "TimeoutError";
+}
+
+function resolveRelayUrl(url: string, env?: PagesEnv): string | null {
+  const relayBase = env?.UPSTREAM_RELAY_URL?.trim().replace(/\/+$/, "");
+  if (!relayBase || !url.startsWith(UPSTREAM_BASE)) return null;
+  return `${relayBase}${url.slice(UPSTREAM_BASE.length)}`;
+}
+
+async function fetchSingleTarget(
+  targetUrl: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+  maxRetries: number,
+  externalSignal?: AbortSignal,
 ): Promise<{
   ok: boolean;
   status: number;
   text: string;
   parsed: UpstreamEnvelope<unknown> | null;
+  networkOrTimeoutError: boolean;
 }> {
-  const timeoutMs = options?.timeoutMs ?? 10000;
-  const maxRetries = Math.max(0, options?.retries ?? 1);
-
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (externalSignal?.aborted) {
+      return { ok: false, status: 499, text: "", parsed: null, networkOrTimeoutError: false };
+    }
     if (attempt > 0) {
-      await sleep(350 + Math.floor(Math.random() * 250));
+      await sleep(300 + Math.floor(Math.random() * 200));
     }
 
     let res: Response;
     let text = "";
     try {
-      res = await fetch(url, {
+      res = await fetch(targetUrl, {
         method: "GET",
-        signal: AbortSignal.timeout(timeoutMs),
-        headers: {
-          Accept: "application/json",
-          "User-Agent": "PUMS-Market-Companion/1.0",
-        },
+        signal: combineSignal(timeoutMs, externalSignal),
+        headers,
       });
       text = await res.text();
-    } catch {
-      if (attempt < maxRetries) continue;
-      return { ok: false, status: 502, text: "", parsed: null };
+    } catch (err) {
+      // Never retry timeouts or user aborts (prevents 20s timeout black holes)
+      if (externalSignal?.aborted) {
+        return { ok: false, status: 499, text: "", parsed: null, networkOrTimeoutError: false };
+      }
+      if (isAbortOrTimeoutError(err) || attempt >= maxRetries) {
+        return { ok: false, status: 502, text: "", parsed: null, networkOrTimeoutError: true };
+      }
+      continue;
     }
 
     const contentType = res.headers.get("content-type") ?? "";
     if (!res.ok || !contentType.toLowerCase().includes("application/json")) {
       if (attempt < maxRetries && isRetryableStatus(res.status)) continue;
-      return { ok: false, status: res.status, text, parsed: null };
+      return { ok: false, status: res.status, text, parsed: null, networkOrTimeoutError: false };
     }
 
     try {
       const parsed = JSON.parse(text) as UpstreamEnvelope<unknown>;
       const valid = parsed != null && parsed.code === "SUCCESS";
-      return { ok: valid, status: res.status, text, parsed };
+      return { ok: valid, status: res.status, text, parsed, networkOrTimeoutError: false };
     } catch {
       if (attempt < maxRetries) continue;
-      return { ok: false, status: 502, text, parsed: null };
+      return { ok: false, status: 502, text, parsed: null, networkOrTimeoutError: false };
     }
   }
 
-  return { ok: false, status: 502, text: "", parsed: null };
+  return { ok: false, status: 502, text: "", parsed: null, networkOrTimeoutError: true };
+}
+
+async function performUpstreamFetch(
+  url: string,
+  options?: UpstreamFetchOptions,
+): Promise<UpstreamFetchResult> {
+  if (options?.signal?.aborted) {
+    return { ok: false, status: 499, text: "", parsed: null };
+  }
+
+  if (isUpstreamCircuitOpen()) {
+    return { ok: false, status: 429, text: "", parsed: null, circuitOpen: true };
+  }
+
+  const timeoutMs = options?.timeoutMs ?? 7000;
+  const maxRetries = Math.max(0, options?.retries ?? 1);
+  const baseHeaders: Record<string, string> = {
+    Accept: "application/json",
+    "User-Agent": "PUMS-Market-Companion/1.0",
+  };
+
+  // Prefer CF Tunnel Egress Relay when configured; automatically fall back to direct fetch if relay is unreachable
+  const relayUrl = resolveRelayUrl(url, options?.env);
+  if (relayUrl) {
+    const relayHeaders = { ...baseHeaders };
+    const relaySecret = options?.env?.UPSTREAM_RELAY_SECRET?.trim();
+    if (relaySecret) {
+      relayHeaders["X-Relay-Secret"] = relaySecret;
+    }
+    const relayRes = await fetchSingleTarget(relayUrl, relayHeaders, timeoutMs, 0, options?.signal);
+    if (relayRes.ok) {
+      return { ...relayRes, viaRelay: true };
+    }
+    if (relayRes.status === 429 || relayRes.status === 403) {
+      circuitOpenUntil = Date.now() + CIRCUIT_COOLDOWN_MS;
+      return { ...relayRes, viaRelay: true };
+    }
+    // Only fall back to direct upstream when relay itself appears offline/unreachable
+    if (!relayRes.networkOrTimeoutError && !isRelayFallbackStatus(relayRes.status)) {
+      return { ...relayRes, viaRelay: true };
+    }
+    if (options?.signal?.aborted) {
+      return { ok: false, status: 499, text: "", parsed: null, viaRelay: true };
+    }
+  }
+
+  const directRes = await fetchSingleTarget(url, baseHeaders, timeoutMs, maxRetries, options?.signal);
+  if (directRes.status === 429 || directRes.status === 403) {
+    circuitOpenUntil = Date.now() + CIRCUIT_COOLDOWN_MS;
+  }
+  return {
+    ok: directRes.ok,
+    status: directRes.status,
+    text: directRes.text,
+    parsed: directRes.parsed,
+    viaRelay: false,
+  };
+}
+
+export async function fetchUpstreamJson(
+  url: string,
+  options?: UpstreamFetchOptions,
+): Promise<UpstreamFetchResult> {
+  if (options?.skipSingleFlight || options?.signal) {
+    return performUpstreamFetch(url, options);
+  }
+
+  const existing = inFlightFetches.get(url);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = performUpstreamFetch(url, options).finally(() => {
+    inFlightFetches.delete(url);
+  });
+  inFlightFetches.set(url, promise);
+  return promise;
 }
 
 export interface WaitUntilContext {
   waitUntil(promise: Promise<unknown>): void;
+}
+
+function buildEdgeCacheResponse(
+  bodyText: string,
+  route: RouteRule,
+  fetchedAtMs: number,
+  cacheTag: string,
+): Response {
+  return new Response(bodyText, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": `public, max-age=${route.staleSeconds}`,
+      "X-Fetched-At": String(fetchedAtMs),
+      "X-Proxy-Cache": cacheTag,
+    },
+  });
+}
+
+function maybeFeedBenchmarkCacheFromTimeseries(
+  subPath: string,
+  upstreamUrl: string,
+  parsed: UpstreamEnvelope<unknown> | null,
+  env: PagesEnv,
+  ctx: WaitUntilContext,
+): void {
+  if (subPath !== "items/stats/timeseries" || !parsed || parsed.code !== "SUCCESS") return;
+  const parsedUrl = new URL(upstreamUrl);
+  if (parsedUrl.searchParams.get("days") !== "30") return;
+
+  const itemMainType = parsedUrl.searchParams.get("itemMainType")?.trim() ?? "";
+  const itemCode = parsedUrl.searchParams.get("itemCode")?.trim() ?? "";
+  if (!itemMainType || !itemCode) return;
+
+  const rawSub = parsedUrl.searchParams.get("itemSubType")?.trim() ?? "";
+  const itemSubType = rawSub && rawSub !== "_" ? rawSub : null;
+
+  const rawExtra: Record<string, string> = {};
+  for (const [key, val] of parsedUrl.searchParams.entries()) {
+    const match = /^extra\[([a-z0-9_]{1,8})\]$/i.exec(key);
+    if (match) rawExtra[match[1]] = val;
+  }
+  const normalizedExtra = normalizeExtra(rawExtra);
+  const canonicalKey = canonicalizeItemKey(itemMainType, itemSubType, itemCode, normalizedExtra);
+  const ts = parsed.data as TimeseriesResponse | null;
+  const summary = computePeriodAvgMedian(ts?.points);
+
+  ctx.waitUntil(
+    upsertBenchmarkCacheBatch(env, [
+      {
+        canonicalKey,
+        entry: { avgPrice30d: summary.avgPrice, sampleDays: summary.sampleDays },
+      },
+    ]).catch(() => {}),
+  );
 }
 
 export async function handleMarketProxy(
@@ -249,45 +448,73 @@ export async function handleMarketProxy(
         status: 200,
         headers: {
           "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": `public, max-age=${route.ttlSeconds}, stale-while-revalidate=${route.staleSeconds}`,
+          "Cache-Control": `public, max-age=${route.ttlSeconds}`,
           "X-Proxy-Cache": "KV-HIT",
         },
       });
     }
   }
 
-  // Use same-origin URLs so Cloudflare Edge Cache reliably caches on custom domains
+  // Single same-origin Edge Cache entry storing up to staleSeconds with application-level SWR
   const cache = (caches as unknown as { default?: Cache }).default;
-  const freshCacheKey = new Request(
-    new URL(`/_edge-cache/market/${subPath}${canonicalSearch}`, reqUrl.origin).toString(),
-    { method: "GET" },
-  );
-  const staleCacheKey = new Request(
-    new URL(`/_edge-cache/stale/market/${subPath}${canonicalSearch}`, reqUrl.origin).toString(),
-    { method: "GET" },
-  );
+  const edgeCacheUrl = new URL(
+    `/_edge-cache/market/${subPath}${canonicalSearch}`,
+    reqUrl.origin,
+  ).toString();
+  const edgeCacheKey = new Request(edgeCacheUrl, { method: "GET" });
 
   if (cache) {
-    const hit = await cache.match(freshCacheKey).catch(() => undefined);
-    if (hit) return hit;
-  }
+    const hit = await cache.match(edgeCacheKey).catch(() => undefined);
+    if (hit) {
+      const fetchedAtMs = Number(hit.headers.get("X-Fetched-At") ?? "0");
+      const ageMs = Number.isFinite(fetchedAtMs) && fetchedAtMs > 0 ? Date.now() - fetchedAtMs : 0;
+      const hitText = await hit.text();
 
-  const upstream = await fetchUpstreamJson(upstreamUrl, { retries: 1 });
-  if (!upstream.ok) {
-    if (cache) {
-      const staleHit = await cache.match(staleCacheKey).catch(() => undefined);
-      if (staleHit) {
-        const staleText = await staleHit.text();
-        return new Response(staleText, {
+      if (ageMs < route.ttlSeconds * 1000) {
+        return new Response(hitText, {
           status: 200,
           headers: {
             "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": "no-store",
-            "X-Proxy-Cache": "STALE-ON-ERROR",
+            "Cache-Control": `public, max-age=${Math.max(1, Math.floor((route.ttlSeconds * 1000 - ageMs) / 1000))}`,
+            "X-Proxy-Cache": "EDGE-HIT",
           },
         });
       }
+
+      // Stale hit: serve immediately and revalidate in background if circuit is closed
+      const circuitOpen = isUpstreamCircuitOpen();
+      if (!circuitOpen && !revalidatingKeys.has(edgeCacheUrl)) {
+        revalidatingKeys.add(edgeCacheUrl);
+        ctx.waitUntil(
+          fetchUpstreamJson(upstreamUrl, { retries: 0, env })
+            .then(async (fresh) => {
+              if (!fresh.ok) return;
+              const nowMs = Date.now();
+              await cache
+                .put(edgeCacheKey, buildEdgeCacheResponse(fresh.text, route, nowMs, "EDGE-CACHE"))
+                .catch(() => {});
+              maybeFeedBenchmarkCacheFromTimeseries(subPath, upstreamUrl, fresh.parsed, env, ctx);
+            })
+            .catch(() => {})
+            .finally(() => {
+              revalidatingKeys.delete(edgeCacheUrl);
+            }),
+        );
+      }
+
+      return new Response(hitText, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Proxy-Cache": circuitOpen ? "STALE-CIRCUIT-OPEN" : "STALE-REVALIDATING",
+        },
+      });
     }
+  }
+
+  const upstream = await fetchUpstreamJson(upstreamUrl, { retries: 1, env });
+  if (!upstream.ok) {
     return jsonResponse(
       {
         error: "Upstream marketplace request failed",
@@ -297,12 +524,13 @@ export async function handleMarketProxy(
     );
   }
 
+  const nowMs = Date.now();
   const response = new Response(upstream.text, {
     status: 200,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": `public, max-age=${route.ttlSeconds}, stale-while-revalidate=${route.staleSeconds}`,
-      "X-Proxy-Cache": "MISS",
+      "Cache-Control": `public, max-age=${route.ttlSeconds}`,
+      "X-Proxy-Cache": upstream.viaRelay ? "RELAY-MISS" : "MISS",
     },
   });
 
@@ -314,17 +542,14 @@ export async function handleMarketProxy(
     );
   }
   if (cache) {
-    ctx.waitUntil(cache.put(freshCacheKey, response.clone()).catch(() => {}));
-    const staleResponse = new Response(upstream.text, {
-      status: 200,
-      headers: {
-        "Content-Type": "application/json; charset=utf-8",
-        "Cache-Control": `public, max-age=${route.staleSeconds}`,
-        "X-Proxy-Cache": "STALE-BACKUP",
-      },
-    });
-    ctx.waitUntil(cache.put(staleCacheKey, staleResponse).catch(() => {}));
+    ctx.waitUntil(
+      cache
+        .put(edgeCacheKey, buildEdgeCacheResponse(upstream.text, route, nowMs, "EDGE-CACHE"))
+        .catch(() => {}),
+    );
   }
+  maybeFeedBenchmarkCacheFromTimeseries(subPath, upstreamUrl, upstream.parsed, env, ctx);
+
   return response;
 }
 

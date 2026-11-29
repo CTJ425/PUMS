@@ -3,8 +3,10 @@ import { decodePotentials, parsePotentialSlots, translatePotentialText } from ".
 import { floor5MinBucket } from "../itemKey.ts";
 import {
   evaluateSpotlightVariant,
+  filterSpotlightSuperset,
   matchesJobRequirement,
   matchesStatThreshold,
+  type SpotlightResponse,
 } from "../spotlight.ts";
 
 describe("floor5MinBucket", () => {
@@ -227,5 +229,80 @@ describe("evaluateSpotlightVariant", () => {
       { op: "lt", pct: 15 },
     );
     expect(ltFifteenZero.matched).toBe(false);
+  });
+
+  it("filters a cached >=15% armour superset in memory for stricter queries and returns null for looser queries", () => {
+    const superset: SpotlightResponse = {
+      job: "warrior",
+      slot: "armour_accessory",
+      statOp: "gte",
+      statPct: 15,
+      fetchedAt: "2026-11-29T06:00:00.000Z",
+      totalMatches: 2,
+      truncated: false,
+      candidatesScanned: 5,
+      variants: [
+        {
+          variantId: "v15",
+          itemCode: "1001",
+          mainType: "ARMOUR",
+          subType: "HAT",
+          nameKo: "Item 15",
+          jobs: ["Warrior"],
+          minPrice: 100,
+          maxPrice: 100,
+          onSaleCount: 1,
+          hasMoreListings: false,
+          extra: { g1: "2", g2: { "1": { gr: { b1: 9 } }, "2": { gr: { b1: 6 } } } },
+          grade: 2,
+          gradeLabel: "稀有",
+          potentials: [],
+          metricLabel: "STR %",
+          metricValue: "+15%",
+          numericMetric: 15,
+          matchedStat: "STR",
+          matchedStats: ["STR"],
+          ruleSummary: "STR % ≥ 15%",
+        },
+        {
+          variantId: "v21",
+          itemCode: "1002",
+          mainType: "ARMOUR",
+          subType: "HAT",
+          nameKo: "Item 21",
+          jobs: ["Warrior"],
+          minPrice: 200,
+          maxPrice: 200,
+          onSaleCount: 1,
+          hasMoreListings: false,
+          extra: { g1: "3", g2: { "1": { gr: { b1: 12 } }, "2": { gr: { b1: 9 } } } },
+          grade: 3,
+          gradeLabel: "罕見",
+          potentials: [],
+          metricLabel: "STR %",
+          metricValue: "+21%",
+          numericMetric: 21,
+          matchedStat: "STR",
+          matchedStats: ["STR"],
+          ruleSummary: "STR % ≥ 15%",
+        },
+      ],
+    };
+
+    const gte21 = filterSpotlightSuperset(superset, "gte", 21);
+    expect(gte21).not.toBeNull();
+    expect(gte21?.variants.map((v) => v.variantId)).toEqual(["v21"]);
+
+    const eq15 = filterSpotlightSuperset(superset, "eq", 15);
+    expect(eq15).not.toBeNull();
+    expect(eq15?.variants.map((v) => v.variantId)).toEqual(["v15"]);
+
+    const gt18 = filterSpotlightSuperset(superset, "gt", 18);
+    expect(gt18).not.toBeNull();
+    expect(gt18?.variants.map((v) => v.variantId)).toEqual(["v21"]);
+
+    // Looser queries cannot be satisfied from >=15% superset
+    expect(filterSpotlightSuperset(superset, "gte", 12)).toBeNull();
+    expect(filterSpotlightSuperset(superset, "lt", 15)).toBeNull();
   });
 });

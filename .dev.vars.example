@@ -6,3 +6,6 @@ SUPABASE_SERVICE_ROLE_KEY=""
 WATCHLIST_WRITE_KEY=""
 # Optional fallback path if upstream HTML asset discovery ever fails
 # GAMEINFO_ITEMS_PATH="/assets/gameinfo-items-DFB6Qaax.json"
+# Optional Cloudflare Tunnel Egress Relay (see relay/README.md)
+# UPSTREAM_RELAY_URL="https://relay.yourdomain.com"
+# UPSTREAM_RELAY_SECRET=""

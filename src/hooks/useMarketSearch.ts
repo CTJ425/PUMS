@@ -20,6 +20,27 @@ const EMPTY_RESOLUTION = {
   totalMatches: 0,
 };
 
+interface ClientSearchCacheEntry {
+  fetchedAt: number;
+  items: GroupedItem[];
+  hasNext: boolean;
+  nextCursor: string | null;
+}
+
+const CLIENT_SEARCH_FRESH_MS = 45_000;
+const CLIENT_SEARCH_STALE_MS = 5 * 60_000;
+const CLIENT_SEARCH_MAX_ENTRIES = 40;
+const clientSearchCache = new Map<string, ClientSearchCacheEntry>();
+
+function putClientSearchCache(key: string, entry: ClientSearchCacheEntry) {
+  clientSearchCache.delete(key);
+  clientSearchCache.set(key, entry);
+  if (clientSearchCache.size > CLIENT_SEARCH_MAX_ENTRIES) {
+    const oldest = clientSearchCache.keys().next().value;
+    if (oldest) clientSearchCache.delete(oldest);
+  }
+}
+
 function isAbortError(err: unknown): boolean {
   return (
     (err instanceof DOMException && err.name === "AbortError") ||
@@ -104,7 +125,7 @@ export function useMarketSearch(
   const isCandidateMode = searchResolution.mode === "candidates";
 
   const loadInitial = useCallback(
-    async (externalSignal?: AbortSignal) => {
+    async (externalSignal?: AbortSignal, forceRefresh = false) => {
       activeControllerRef.current?.abort();
       loadMoreControllerRef.current?.abort();
       setLoadingMore(false);
@@ -139,7 +160,40 @@ export function useMarketSearch(
         return;
       }
 
-      setLoading(true);
+      const cacheKey =
+        !isCandidateMode
+          ? JSON.stringify({
+              c: itemCategory ?? "",
+              m: itemMainType ?? "",
+              s: itemSubType ?? "",
+              n: apiName ?? "",
+              o: effectiveOptions,
+            })
+          : null;
+
+      let staleEntry: ClientSearchCacheEntry | null = null;
+      if (cacheKey) {
+        const hit = clientSearchCache.get(cacheKey);
+        if (hit) {
+          const age = Date.now() - hit.fetchedAt;
+          if (!forceRefresh && age < CLIENT_SEARCH_FRESH_MS) {
+            setItems(hit.items);
+            setHasNext(hit.hasNext);
+            setNextCursor(hit.nextCursor);
+            setError(null);
+            setLoading(false);
+            return;
+          }
+          if (age < CLIENT_SEARCH_STALE_MS) {
+            staleEntry = hit;
+            setItems(hit.items);
+            setHasNext(hit.hasNext);
+            setNextCursor(hit.nextCursor);
+          }
+        }
+      }
+
+      setLoading(!staleEntry);
       setError(null);
 
       try {
@@ -153,6 +207,7 @@ export function useMarketSearch(
             return;
           }
           const batches: Array<{ items: GroupedItem[] }> = [];
+          let failedCount = 0;
           for (let i = 0; i < topCandidates.length; i += 2) {
             if (controller.signal.aborted) return;
             const slice = topCandidates.slice(i, i + 2);
@@ -170,6 +225,7 @@ export function useMarketSearch(
                   controller.signal,
                 ).catch((err) => {
                   if (isAbortError(err)) throw err;
+                  failedCount += 1;
                   return { size: 0, hasNext: false, nextCursor: null, items: [] as GroupedItem[] };
                 }),
               ),
@@ -187,6 +243,9 @@ export function useMarketSearch(
                 deduped.set(key, row);
               }
             }
+          }
+          if (deduped.size === 0 && failedCount === topCandidates.length) {
+            setError("官方交易所查詢較頻繁，請稍候幾秒後重試。");
           }
           setItems([...deduped.values()].toSorted((a, b) => a.minPrice - b.minPrice));
           setHasNext(false);
@@ -209,10 +268,23 @@ export function useMarketSearch(
         setItems(res.items);
         setHasNext(res.hasNext);
         setNextCursor(res.nextCursor);
+        if (cacheKey) {
+          putClientSearchCache(cacheKey, {
+            fetchedAt: Date.now(),
+            items: res.items,
+            hasNext: res.hasNext,
+            nextCursor: res.nextCursor,
+          });
+        }
       } catch (err) {
         if (isAbortError(err) || controller.signal.aborted) return;
-        setError(err instanceof Error ? err.message : "查詢市場資料失敗");
-        setItems([]);
+        if (staleEntry) {
+          // Keep stale results visible instead of wiping to an empty error screen
+          setError("上游交易所暫時忙碌，目前顯示稍早的快取結果。");
+        } else {
+          setError(err instanceof Error ? err.message : "查詢市場資料失敗");
+          setItems([]);
+        }
       } finally {
         if (!controller.signal.aborted) {
           setLoading(false);
@@ -363,7 +435,7 @@ export function useMarketSearch(
       setSortCol(col);
       setSortDir(dir);
     },
-    reload: () => loadInitial(),
+    reload: () => loadInitial(undefined, true),
     loadMore,
   };
 }

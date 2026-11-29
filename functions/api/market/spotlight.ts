@@ -4,6 +4,7 @@ import {
   SPOTLIGHT_JOBS,
   clampStatPct,
   evaluateSpotlightVariant,
+  filterSpotlightSuperset,
   isSpotlightJobId,
   isSpotlightSlot,
   isSpotlightStatOp,
@@ -16,6 +17,7 @@ import {
 } from "../../../shared/spotlight.ts";
 import type { GroupedItem, PagedResponse } from "../../../shared/types.ts";
 import { runWithConcurrency } from "../_lib/concurrency.ts";
+import { getSpotlightSnapshot, upsertSpotlightSnapshot } from "../_lib/supabaseCache.ts";
 import {
   UPSTREAM_BASE,
   fetchUpstreamJson,
@@ -26,41 +28,12 @@ import {
 
 const FRESH_TTL_SECONDS = 240; // 4 minutes fresh window
 const STALE_TTL_SECONDS = 1800; // 30 minutes stale-on-error backup window
-const PARTIAL_EDGE_TTL_SECONDS = 60; // Brief edge cache for partial results to avoid retry storms
+const PARTIAL_EDGE_TTL_SECONDS = 60;
 const GROUPED_PAGE_SIZE = 50;
+const GROUPED_GAP_MS = 180;
 const OPTIONS_PAGE_SIZE = 100;
 const OPTIONS_CONCURRENCY = 1;
 const OPTIONS_GAP_MS = 200;
-
-function parseCachedSpotlight(raw: string | null): SpotlightResponse | null {
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as SpotlightResponse;
-    if (parsed && Array.isArray(parsed.variants) && typeof parsed.fetchedAt === "string") {
-      return parsed;
-    }
-  } catch {
-    // Ignore malformed cache payload
-  }
-  return null;
-}
-
-function isFreshSpotlight(payload: SpotlightResponse): boolean {
-  const ts = Date.parse(payload.fetchedAt);
-  if (!Number.isFinite(ts)) return false;
-  return Date.now() - ts < FRESH_TTL_SECONDS * 1000;
-}
-
-function buildStaleResponse(payload: SpotlightResponse): Response {
-  return new Response(JSON.stringify({ ...payload, stale: true }), {
-    status: 200,
-    headers: {
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
-      "X-Proxy-Cache": "STALE-ON-ERROR",
-    },
-  });
-}
 
 interface GroupedQuerySpec {
   itemCategory: string;
@@ -71,6 +44,8 @@ interface CandidateEntry {
   base: GroupedItem;
   options: Set<string>;
 }
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function buildStatOptionRange(optionCode: string, op: SpotlightStatOp, pct: number): string | null {
   switch (op) {
@@ -106,6 +81,34 @@ function buildGroupedQueries(
   return queries;
 }
 
+function parseCachedSpotlight(raw: string | null): SpotlightResponse | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as SpotlightResponse;
+    if (parsed && Array.isArray(parsed.variants) && typeof parsed.fetchedAt === "string") {
+      return parsed;
+    }
+  } catch {
+    // Ignore malformed cache payload
+  }
+  return null;
+}
+
+function isFreshMs(fetchedAtMs: number): boolean {
+  return Date.now() - fetchedAtMs < FRESH_TTL_SECONDS * 1000;
+}
+
+function buildStaleResponse(payload: SpotlightResponse): Response {
+  return new Response(JSON.stringify({ ...payload, stale: true }), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Proxy-Cache": "STALE-ON-ERROR",
+    },
+  });
+}
+
 export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, waitUntil }) => {
   const ctx: WaitUntilContext = { waitUntil };
   const reqUrl = new URL(request.url);
@@ -128,64 +131,109 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
   const slot: SpotlightSlot = rawSlot;
   const statOp: SpotlightStatOp = rawStatOp;
   const statPct = clampStatPct(rawStatPct ?? ARMOUR_MAIN_STAT_PCT_MIN);
-  const cacheScope =
+  const scopeKey =
     slot === "weapon" ? `${job}:weapon` : `${job}:${slot}:${statOp}:${statPct}`;
-  const kvKey = `spotlight:v2:${cacheScope}`;
+  const defaultSupersetScope = `${job}:armour_accessory:gte:${ARMOUR_MAIN_STAT_PCT_MIN}`;
 
   const cache = (caches as unknown as { default?: Cache }).default;
   const cachePath =
     slot === "weapon"
       ? `/api/market/spotlight?job=${job}&slot=weapon`
       : `/api/market/spotlight?job=${job}&slot=${slot}&statOp=${statOp}&statPct=${statPct}`;
-  const freshCacheKey = new Request(new URL(cachePath, request.url).toString(), { method: "GET" });
-  const staleCacheKey = new Request(
-    new URL(`/_edge-cache/stale${cachePath}`, request.url).toString(),
-    { method: "GET" },
-  );
+  const edgeCacheKey = new Request(new URL(cachePath, request.url).toString(), { method: "GET" });
 
-  // 1. Check Edge Cache fresh entry first (zero KV reads)
-  if (cache) {
-    const hit = await cache.match(freshCacheKey).catch(() => undefined);
-    if (hit) return hit;
-  }
-
-  // 2. Check KV (may hold fresh data or stale-on-error backup)
+  // 1. L1 Edge Cache lookup (fast, zero DB ops)
   let staleFallback: SpotlightResponse | null = null;
-  if (env.MARKET_CACHE) {
-    const cachedText = await env.MARKET_CACHE.get(kvKey, "text").catch(() => null);
-    const parsed = parseCachedSpotlight(cachedText);
-    if (parsed) {
-      if (isFreshSpotlight(parsed)) {
-        const kvRes = new Response(cachedText!, {
-          status: 200,
-          headers: {
-            "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": `public, max-age=${FRESH_TTL_SECONDS}, stale-while-revalidate=${STALE_TTL_SECONDS}`,
-            "X-Proxy-Cache": "KV-HIT",
-          },
-        });
-        if (cache) {
-          ctx.waitUntil(cache.put(freshCacheKey, kvRes.clone()).catch(() => {}));
+  if (cache) {
+    const hit = await cache.match(edgeCacheKey).catch(() => undefined);
+    if (hit) {
+      const hitText = await hit.text().catch(() => null);
+      const parsed = parseCachedSpotlight(hitText);
+      if (parsed) {
+        const ts = Date.parse(parsed.fetchedAt);
+        if (Number.isFinite(ts) && isFreshMs(ts)) {
+          return new Response(hitText!, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": `public, max-age=${FRESH_TTL_SECONDS}`,
+              "X-Proxy-Cache": "EDGE-HIT",
+            },
+          });
         }
-        return kvRes;
+        staleFallback = parsed;
       }
-      staleFallback = parsed;
     }
   }
 
-  // 3. Fallback stale backup from Edge Cache if KV wasn't configured or missed
-  if (!staleFallback && cache) {
-    const staleHit = await cache.match(staleCacheKey).catch(() => undefined);
-    if (staleHit) {
-      staleFallback = parseCachedSpotlight(await staleHit.text().catch(() => null));
+  // 2. L2 Supabase shared cache (0 KV writes; also served from Cron pre-warming!)
+  const exactSnap = await getSpotlightSnapshot(env, scopeKey);
+  if (exactSnap) {
+    if (isFreshMs(exactSnap.fetchedAtMs)) {
+      const jsonText = JSON.stringify(exactSnap.payload);
+      const dbRes = new Response(jsonText, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": `public, max-age=${FRESH_TTL_SECONDS}`,
+          "X-Proxy-Cache": "SUPABASE-HIT",
+        },
+      });
+      if (cache) {
+        ctx.waitUntil(
+          cache
+            .put(
+              edgeCacheKey,
+              new Response(jsonText, {
+                status: 200,
+                headers: {
+                  "Content-Type": "application/json; charset=utf-8",
+                  "Cache-Control": `public, max-age=${STALE_TTL_SECONDS}`,
+                },
+              }),
+            )
+            .catch(() => {}),
+        );
+      }
+      return dbRes;
+    }
+    staleFallback = exactSnap.payload;
+  }
+
+  // 3. TRIZ Superset in-memory filter: if user asks for a stricter armour_accessory threshold
+  //    (e.g. >= 21% or = 18%), filter the pre-warmed base superset (>= 15%) with 0 upstream calls!
+  if (slot === "armour_accessory" && scopeKey !== defaultSupersetScope) {
+    const baseSnap = await getSpotlightSnapshot(env, defaultSupersetScope);
+    if (baseSnap) {
+      const filtered = filterSpotlightSuperset(baseSnap.payload, statOp, statPct);
+      if (filtered) {
+        if (isFreshMs(baseSnap.fetchedAtMs)) {
+          return new Response(JSON.stringify(filtered), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": `public, max-age=${FRESH_TTL_SECONDS}`,
+              "X-Proxy-Cache": "SUPERSET-HIT",
+            },
+          });
+        }
+        if (!staleFallback) staleFallback = filtered;
+      }
     }
   }
 
+  // 4. Live upstream scan (respects request.signal.aborted + grouped query pacing + Relay)
   const queries = buildGroupedQueries(job, slot, statOp, statPct);
   const candidateMap = new Map<string, CandidateEntry>();
   let rateLimitedStatus: number | null = null;
 
-  for (const spec of queries) {
+  for (let i = 0; i < queries.length; i++) {
+    if (request.signal.aborted) {
+      return jsonResponse({ error: "Request aborted" }, 499);
+    }
+    if (i > 0) await sleep(GROUPED_GAP_MS);
+
+    const spec = queries[i];
     const qs = new URLSearchParams({
       itemCategory: spec.itemCategory,
       option: spec.option,
@@ -193,10 +241,14 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
       size: String(GROUPED_PAGE_SIZE),
     });
     const upstreamUrl = `${UPSTREAM_BASE}/api/marketplace/items/grouped?${qs.toString()}`;
-    const res = await fetchUpstreamJson(upstreamUrl, { retries: 0 });
+    const res = await fetchUpstreamJson(upstreamUrl, {
+      retries: 0,
+      env,
+      signal: request.signal,
+    });
 
-    if (res.status === 403 || res.status === 429 || res.status === 503) {
-      rateLimitedStatus = res.status;
+    if (res.circuitOpen || res.status === 403 || res.status === 429 || res.status === 503) {
+      rateLimitedStatus = res.status || 429;
       break;
     }
     if (!res.ok || !res.parsed) {
@@ -246,7 +298,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
     ? []
     : await runWithConcurrency(
         picked.map((entry) => async () => {
-          if (aborted) return [] as GroupedItem[];
+          if (aborted || request.signal.aborted) return [] as GroupedItem[];
           const qs = new URLSearchParams({
             itemCode: entry.base.itemCode,
             itemMainType: entry.base.itemMainType,
@@ -260,8 +312,19 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
             qs.set("option", [...entry.options][0]);
           }
           const url = `${UPSTREAM_BASE}/api/marketplace/items/grouped/options?${qs.toString()}`;
-          const res = await fetchUpstreamJson(url, { retries: 0 });
-          if (res.status === 403 || res.status === 429 || res.status === 503 || !res.ok || !res.parsed) {
+          const res = await fetchUpstreamJson(url, {
+            retries: 0,
+            env,
+            signal: request.signal,
+          });
+          if (
+            res.circuitOpen ||
+            res.status === 403 ||
+            res.status === 429 ||
+            res.status === 503 ||
+            !res.ok ||
+            !res.parsed
+          ) {
             aborted = true;
             return [] as GroupedItem[];
           }
@@ -271,6 +334,10 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
         OPTIONS_CONCURRENCY,
         OPTIONS_GAP_MS,
       );
+
+  if (request.signal.aborted) {
+    return jsonResponse({ error: "Request aborted" }, 499);
+  }
 
   const variantMap = new Map<string, SpotlightVariant>();
 
@@ -335,7 +402,6 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
     );
   }
 
-  // If aborted midway with fewer results than a known stale backup, prefer the fuller stale backup
   if (aborted && staleFallback && staleFallback.variants.length > variants.length) {
     return buildStaleResponse(staleFallback);
   }
@@ -359,33 +425,31 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env, wait
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": aborted
         ? `public, max-age=${PARTIAL_EDGE_TTL_SECONDS}`
-        : `public, max-age=${FRESH_TTL_SECONDS}, stale-while-revalidate=${STALE_TTL_SECONDS}`,
+        : `public, max-age=${FRESH_TTL_SECONDS}`,
       "X-Proxy-Cache": aborted ? "PARTIAL" : "MISS",
     },
   });
 
   if (!aborted) {
-    if (env.MARKET_CACHE) {
+    ctx.waitUntil(upsertSpotlightSnapshot(env, scopeKey, body).catch(() => {}));
+    if (cache) {
       ctx.waitUntil(
-        env.MARKET_CACHE.put(kvKey, jsonText, { expirationTtl: STALE_TTL_SECONDS }).catch(
-          () => {},
-        ),
+        cache
+          .put(
+            edgeCacheKey,
+            new Response(jsonText, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": `public, max-age=${STALE_TTL_SECONDS}`,
+              },
+            }),
+          )
+          .catch(() => {}),
       );
     }
-    if (cache) {
-      ctx.waitUntil(cache.put(freshCacheKey, response.clone()).catch(() => {}));
-      const staleResponse = new Response(jsonText, {
-        status: 200,
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": `public, max-age=${STALE_TTL_SECONDS}`,
-          "X-Proxy-Cache": "STALE-BACKUP",
-        },
-      });
-      ctx.waitUntil(cache.put(staleCacheKey, staleResponse).catch(() => {}));
-    }
   } else if (cache) {
-    ctx.waitUntil(cache.put(freshCacheKey, response.clone()).catch(() => {}));
+    ctx.waitUntil(cache.put(edgeCacheKey, response.clone()).catch(() => {}));
   }
 
   return response;
