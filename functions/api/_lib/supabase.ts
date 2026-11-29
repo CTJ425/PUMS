@@ -57,7 +57,10 @@ export async function supabaseFetch<T>(
 
   const headers = new Headers(init.headers);
   headers.set("apikey", serviceKey);
-  headers.set("Authorization", `Bearer ${serviceKey}`);
+  // New Supabase opaque keys (sb_secret_...) are not JWTs; only send Bearer for legacy JWTs
+  if (!serviceKey.startsWith("sb_")) {
+    headers.set("Authorization", `Bearer ${serviceKey}`);
+  }
   if (!headers.has("Content-Type") && init.body) {
     headers.set("Content-Type", "application/json");
   }

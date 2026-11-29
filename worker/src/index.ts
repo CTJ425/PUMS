@@ -108,11 +108,14 @@ async function fetchJson<T>(
 }
 
 function supabaseHeaders(env: CronEnv): Record<string, string> {
-  return {
+  const headers: Record<string, string> = {
     apikey: env.SUPABASE_SERVICE_ROLE_KEY,
-    Authorization: `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
     "Content-Type": "application/json",
   };
+  if (!env.SUPABASE_SERVICE_ROLE_KEY.startsWith("sb_")) {
+    headers.Authorization = `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`;
+  }
+  return headers;
 }
 
 /**
