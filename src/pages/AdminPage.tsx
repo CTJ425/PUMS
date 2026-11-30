@@ -74,6 +74,7 @@ function isAuthFailure(err: unknown): boolean {
 
 export function AdminPage({ onBackToMarket }: AdminPageProps) {
   const admin = useAdminAuth();
+  const { markLoggedOut } = admin;
   const [activeTab, setActiveTab] = useState<AdminTab>("discord");
 
   // Inline Login Form State (when visiting /admin unauthenticated)
@@ -124,7 +125,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
       applyPushState(state);
     } catch (err) {
       if (isAuthFailure(err)) {
-        admin.markLoggedOut();
+        markLoggedOut();
         return;
       }
       setPushStatusMsg({
@@ -134,10 +135,10 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
     } finally {
       setLoadingPush(false);
     }
-  }, [admin, applyPushState]);
+  }, [markLoggedOut, applyPushState]);
 
   const loadMetrics = useCallback(
-    async (level = logLevelFilter, event = logEventFilter) => {
+    async (level = "", event = "") => {
       setLoadingMetrics(true);
       setMetricsError(null);
       try {
@@ -148,7 +149,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
         setMetrics(res);
       } catch (err) {
         if (isAuthFailure(err)) {
-          admin.markLoggedOut();
+          markLoggedOut();
           return;
         }
         setMetricsError(err instanceof Error ? err.message : "無法載入效能與日誌資料。");
@@ -156,7 +157,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
         setLoadingMetrics(false);
       }
     },
-    [admin, logEventFilter, logLevelFilter],
+    [markLoggedOut],
   );
 
   useEffect(() => {
@@ -904,7 +905,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
               <button
                 type="button"
                 disabled={loadingMetrics}
-                onClick={() => void loadMetrics()}
+                onClick={() => void loadMetrics(logLevelFilter, logEventFilter)}
                 className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold hover:bg-[var(--bg-subtle)]"
                 style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
               >

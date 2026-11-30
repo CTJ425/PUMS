@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   adminLogin,
   adminLogout,
@@ -47,12 +47,15 @@ export function useAdminAuth() {
     setStatus((prev) => ({ ...prev, authenticated: false, username: null }));
   }, []);
 
-  return {
-    status,
-    loading,
-    login,
-    logout,
-    markLoggedOut,
-    reload,
-  };
+  return useMemo(
+    () => ({
+      status,
+      loading,
+      login,
+      logout,
+      markLoggedOut,
+      reload,
+    }),
+    [status, loading, login, logout, markLoggedOut, reload],
+  );
 }
