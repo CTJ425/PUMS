@@ -59,6 +59,7 @@ const MARKET_ROUTES: Record<string, RouteRule> = {
       "job",
       "gender",
       "option",
+      "sort",
     ]),
   },
   "items/grouped/options": {
@@ -73,6 +74,7 @@ const MARKET_ROUTES: Record<string, RouteRule> = {
       "cursor",
       "size",
       "option",
+      "sort",
     ]),
   },
   "items/itemOption": {
@@ -174,6 +176,14 @@ export interface UpstreamFetchOptions {
   circuitScope?: CircuitScope;
 }
 
+export type UpstreamFailureReason =
+  | "timeout"
+  | "circuit_open"
+  | "rate_limited"
+  | "waf_blocked"
+  | "bad_request"
+  | "upstream_error";
+
 export interface UpstreamFetchResult {
   ok: boolean;
   status: number;
@@ -181,6 +191,7 @@ export interface UpstreamFetchResult {
   parsed: UpstreamEnvelope<unknown> | null;
   circuitOpen?: boolean;
   viaRelay?: boolean;
+  reason?: UpstreamFailureReason;
 }
 
 const CIRCUIT_COOLDOWN_MS = 18_000;
@@ -243,6 +254,19 @@ function resolveRelayUrl(url: string, env?: PagesEnv): string | null {
   return `${relayBase}${url.slice(UPSTREAM_BASE.length)}`;
 }
 
+function classifyFailureReason(
+  status: number,
+  timedOut: boolean,
+  circuitOpen?: boolean,
+): UpstreamFailureReason {
+  if (circuitOpen) return "circuit_open";
+  if (timedOut || status === 504) return "timeout";
+  if (status === 429) return "rate_limited";
+  if (status === 403) return "waf_blocked";
+  if (status >= 400 && status < 500) return "bad_request";
+  return "upstream_error";
+}
+
 async function fetchSingleTarget(
   targetUrl: string,
   headers: Record<string, string>,
@@ -255,10 +279,20 @@ async function fetchSingleTarget(
   text: string;
   parsed: UpstreamEnvelope<unknown> | null;
   networkOrTimeoutError: boolean;
+  timedOut: boolean;
+  relayUpstreamTimeout: boolean;
 }> {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (externalSignal?.aborted) {
-      return { ok: false, status: 499, text: "", parsed: null, networkOrTimeoutError: false };
+      return {
+        ok: false,
+        status: 499,
+        text: "",
+        parsed: null,
+        networkOrTimeoutError: false,
+        timedOut: false,
+        relayUpstreamTimeout: false,
+      };
     }
     if (attempt > 0) {
       await sleep(300 + Math.floor(Math.random() * 200));
@@ -276,31 +310,82 @@ async function fetchSingleTarget(
     } catch (err) {
       // Never retry timeouts or user aborts (prevents 20s timeout black holes)
       if (externalSignal?.aborted) {
-        return { ok: false, status: 499, text: "", parsed: null, networkOrTimeoutError: false };
+        return {
+          ok: false,
+          status: 499,
+          text: "",
+          parsed: null,
+          networkOrTimeoutError: false,
+          timedOut: false,
+          relayUpstreamTimeout: false,
+        };
       }
-      if (isAbortOrTimeoutError(err) || attempt >= maxRetries) {
-        return { ok: false, status: 502, text: "", parsed: null, networkOrTimeoutError: true };
+      const timedOut = isAbortOrTimeoutError(err);
+      if (timedOut || attempt >= maxRetries) {
+        return {
+          ok: false,
+          status: timedOut ? 504 : 502,
+          text: "",
+          parsed: null,
+          networkOrTimeoutError: true,
+          timedOut,
+          relayUpstreamTimeout: false,
+        };
       }
       continue;
     }
 
+    const relayErrHeader = res.headers.get("x-relay-error") ?? "";
+    const relayUpstreamTimeout = relayErrHeader === "upstream-timeout";
     const contentType = res.headers.get("content-type") ?? "";
     if (!res.ok || !contentType.toLowerCase().includes("application/json")) {
-      if (attempt < maxRetries && isRetryableStatus(res.status)) continue;
-      return { ok: false, status: res.status, text, parsed: null, networkOrTimeoutError: false };
+      if (attempt < maxRetries && isRetryableStatus(res.status) && !relayUpstreamTimeout) continue;
+      return {
+        ok: false,
+        status: relayUpstreamTimeout ? 504 : res.status,
+        text,
+        parsed: null,
+        networkOrTimeoutError: false,
+        timedOut: relayUpstreamTimeout || res.status === 504,
+        relayUpstreamTimeout,
+      };
     }
 
     try {
       const parsed = JSON.parse(text) as UpstreamEnvelope<unknown>;
       const valid = parsed != null && parsed.code === "SUCCESS";
-      return { ok: valid, status: res.status, text, parsed, networkOrTimeoutError: false };
+      return {
+        ok: valid,
+        status: res.status,
+        text,
+        parsed,
+        networkOrTimeoutError: false,
+        timedOut: false,
+        relayUpstreamTimeout: false,
+      };
     } catch {
       if (attempt < maxRetries) continue;
-      return { ok: false, status: 502, text, parsed: null, networkOrTimeoutError: false };
+      return {
+        ok: false,
+        status: 502,
+        text,
+        parsed: null,
+        networkOrTimeoutError: false,
+        timedOut: false,
+        relayUpstreamTimeout: false,
+      };
     }
   }
 
-  return { ok: false, status: 502, text: "", parsed: null, networkOrTimeoutError: true };
+  return {
+    ok: false,
+    status: 502,
+    text: "",
+    parsed: null,
+    networkOrTimeoutError: true,
+    timedOut: false,
+    relayUpstreamTimeout: false,
+  };
 }
 
 async function performUpstreamFetch(
@@ -313,10 +398,17 @@ async function performUpstreamFetch(
 
   const scope: CircuitScope = options?.circuitScope ?? "interactive";
   if (isUpstreamCircuitOpen(scope)) {
-    return { ok: false, status: 429, text: "", parsed: null, circuitOpen: true };
+    return {
+      ok: false,
+      status: 429,
+      text: "",
+      parsed: null,
+      circuitOpen: true,
+      reason: "circuit_open",
+    };
   }
 
-  const timeoutMs = options?.timeoutMs ?? 7000;
+  const timeoutMs = options?.timeoutMs ?? 9000;
   const maxRetries = Math.max(0, options?.retries ?? 1);
   const baseHeaders: Record<string, string> = {
     Accept: "application/json",
@@ -331,17 +423,50 @@ async function performUpstreamFetch(
     if (relaySecret) {
       relayHeaders["X-Relay-Secret"] = relaySecret;
     }
-    const relayRes = await fetchSingleTarget(relayUrl, relayHeaders, timeoutMs, 0, options?.signal);
+    // Give Relay a slightly larger deadline than its own internal upstream timeout (11s) to avoid timeout inversion
+    const relayTimeoutMs = Math.max(timeoutMs + 3000, 14_000);
+    const relayRes = await fetchSingleTarget(
+      relayUrl,
+      relayHeaders,
+      relayTimeoutMs,
+      0,
+      options?.signal,
+    );
     if (relayRes.ok) {
-      return { ...relayRes, viaRelay: true };
+      return { ok: true, status: relayRes.status, text: relayRes.text, parsed: relayRes.parsed, viaRelay: true };
     }
     if (relayRes.status === 429 || relayRes.status === 403) {
       circuitOpenUntil[scope] = Date.now() + CIRCUIT_COOLDOWN_MS;
-      return { ...relayRes, viaRelay: true };
+      return {
+        ok: false,
+        status: relayRes.status,
+        text: relayRes.text,
+        parsed: null,
+        viaRelay: true,
+        reason: classifyFailureReason(relayRes.status, false),
+      };
+    }
+    // If Relay itself is healthy and reported upstream timeout, do NOT fall back to CF IP
+    if (relayRes.relayUpstreamTimeout) {
+      return {
+        ok: false,
+        status: 504,
+        text: relayRes.text,
+        parsed: null,
+        viaRelay: true,
+        reason: "timeout",
+      };
     }
     // Only fall back to direct upstream when relay itself appears offline/unreachable
     if (!relayRes.networkOrTimeoutError && !isRelayFallbackStatus(relayRes.status)) {
-      return { ...relayRes, viaRelay: true };
+      return {
+        ok: false,
+        status: relayRes.status,
+        text: relayRes.text,
+        parsed: null,
+        viaRelay: true,
+        reason: classifyFailureReason(relayRes.status, relayRes.timedOut),
+      };
     }
     if (options?.signal?.aborted) {
       return { ok: false, status: 499, text: "", parsed: null, viaRelay: true };
@@ -358,6 +483,7 @@ async function performUpstreamFetch(
     text: directRes.text,
     parsed: directRes.parsed,
     viaRelay: false,
+    reason: directRes.ok ? undefined : classifyFailureReason(directRes.status, directRes.timedOut),
   };
 }
 
@@ -544,14 +670,38 @@ export async function handleMarketProxy(
     }
   }
 
-  const upstream = await fetchUpstreamJson(upstreamUrl, { retries: 1, env });
+  const hasOptionFilter = reqUrl.searchParams.has("option");
+  const timeoutMs =
+    (subPath === "items/grouped" || subPath === "items/grouped/options") && hasOptionFilter
+      ? 12_000
+      : 9_000;
+
+  const upstream = await fetchUpstreamJson(upstreamUrl, {
+    retries: 1,
+    timeoutMs,
+    env,
+    signal: request.signal,
+  });
+  if (request.signal.aborted || upstream.status === 499) {
+    return jsonResponse({ error: "Request aborted", reason: "aborted" }, 499);
+  }
   if (!upstream.ok) {
+    const httpStatus =
+      upstream.status === 429
+        ? 429
+        : upstream.status === 504
+          ? 504
+          : upstream.status === 400
+            ? 400
+            : 502;
     return jsonResponse(
       {
         error: "Upstream marketplace request failed",
+        reason: upstream.reason ?? "upstream_error",
         upstreamStatus: upstream.status,
+        viaRelay: Boolean(upstream.viaRelay),
       },
-      upstream.status === 429 ? 429 : 502,
+      httpStatus,
     );
   }
 

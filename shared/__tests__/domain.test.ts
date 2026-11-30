@@ -17,7 +17,7 @@ import {
   parseEquipmentMetadata,
 } from "../extraKeys.ts";
 import { canonicalizeItemKey, floor15MinBucket } from "../itemKey.ts";
-import { FALLBACK_CATEGORY_TREE, resolveCategoryApiParams } from "../categories.ts";
+import { FALLBACK_CATEGORY_TREE, mergeCategoryTree, resolveCategoryApiParams } from "../categories.ts";
 import { formatRelativeTime } from "../../src/lib/format.ts";
 
 describe("optionCodes (67 official codes)", () => {
@@ -221,5 +221,31 @@ describe("shared parity & math helpers (v0.1.0)", () => {
     const kstTwoMinAgo = now + 9 * 3600 * 1000 - 120_000;
     const utcMs = toEpochMs(String(kstTwoMinAgo));
     expect(Math.abs(utcMs - (now - 120_000))).toBeLessThan(2000);
+  });
+
+  it("recursively preserves fallback apiCategory and apiMainType when merging upstream category tree", () => {
+    const merged = mergeCategoryTree([
+      {
+        label: "장비",
+        value: "EQUIPMENT",
+        children: [
+          {
+            label: "방어구",
+            value: "ARMOUR",
+            children: [
+              { label: "모자", value: "Helmet" },
+              { label: "전신", value: "Longcoat" },
+            ],
+          },
+        ],
+      },
+    ]);
+    const armourParams = resolveCategoryApiParams(merged, "ARMOUR");
+    expect(armourParams.itemCategory).toBe("EQUIPMENT_ARMOUR");
+    expect(armourParams.itemMainType).toBeUndefined();
+
+    const helmetParams = resolveCategoryApiParams(merged, "Helmet");
+    expect(helmetParams.itemMainType).toBe("ACCESSORY");
+    expect(helmetParams.itemSubType).toBe("Helmet");
   });
 });

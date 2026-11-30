@@ -192,6 +192,45 @@ function mergeCashOrder(nodes: CategoryNode[]): CategoryNode[] {
   return copy;
 }
 
+function mergeCategoryNode(
+  fallback: CategoryNode | undefined,
+  upstream: CategoryNode,
+): CategoryNode {
+  const mergedChildren = mergeChildList(fallback?.children, upstream.children, upstream.value === "CASH");
+  return {
+    ...fallback,
+    ...upstream,
+    apiCategory: upstream.apiCategory ?? fallback?.apiCategory,
+    apiMainType: upstream.apiMainType ?? fallback?.apiMainType,
+    children: mergedChildren,
+  };
+}
+
+function mergeChildList(
+  fallbackChildren: CategoryNode[] | undefined,
+  upstreamChildren: CategoryNode[] | undefined,
+  isCashRoot: boolean,
+): CategoryNode[] | undefined {
+  if (!upstreamChildren || upstreamChildren.length === 0) {
+    return fallbackChildren;
+  }
+  const fallbackByValue = new Map((fallbackChildren ?? []).map((c) => [c.value, c]));
+  const seen = new Set<string>();
+  const merged: CategoryNode[] = [];
+
+  for (const child of upstreamChildren) {
+    seen.add(child.value);
+    merged.push(mergeCategoryNode(fallbackByValue.get(child.value), child));
+  }
+  if (isCashRoot && fallbackChildren) {
+    for (const fb of fallbackChildren) {
+      if (!seen.has(fb.value)) merged.push(fb);
+    }
+    return mergeCashOrder(merged);
+  }
+  return merged;
+}
+
 export function mergeCategoryTree(upstreamCategories: CategoryNode[] | undefined): CategoryNode[] {
   if (!upstreamCategories || upstreamCategories.length === 0) {
     return FALLBACK_CATEGORY_TREE;
@@ -202,21 +241,7 @@ export function mergeCategoryTree(upstreamCategories: CategoryNode[] | undefined
   }
   for (const node of upstreamCategories) {
     const fallback = byValue.get(node.value);
-    if (node.value === "CASH" && node.children) {
-      const mergedChildren = new Map((fallback?.children ?? []).map((c) => [c.value, c]));
-      for (const child of node.children) mergedChildren.set(child.value, child);
-      byValue.set(node.value, {
-        ...fallback,
-        ...node,
-        children: mergeCashOrder([...mergedChildren.values()]),
-      });
-    } else {
-      byValue.set(node.value, {
-        ...fallback,
-        ...node,
-        children: node.children?.length ? node.children : fallback?.children,
-      });
-    }
+    byValue.set(node.value, mergeCategoryNode(fallback, node));
   }
   return [...byValue.values()].sort((a, b) => {
     const ia = TOP_CATEGORY_ORDER.indexOf(a.value.toUpperCase());

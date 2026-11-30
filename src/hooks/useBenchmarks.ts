@@ -12,7 +12,7 @@ export interface BenchmarkTargetItem {
 }
 
 const BATCH_SIZE = 4;
-const INITIAL_DELAY_MS = 220;
+const INITIAL_DELAY_MS = 1000;
 const INTER_BATCH_DELAY_MS = 650;
 const BASE_BACKOFF_MS = 5000;
 const MAX_BACKOFF_MS = 20000;

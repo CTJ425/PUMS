@@ -21,7 +21,7 @@ const MAX_CONCURRENCY = Math.max(1, Number(process.env.RELAY_MAX_CONCURRENCY || 
 const CACHE_TTL_MS = Math.max(0, Number(process.env.RELAY_CACHE_TTL_MS || 15_000));
 const CACHE_MAX_ENTRIES = Math.max(50, Number(process.env.RELAY_CACHE_MAX_ENTRIES || 500));
 const COOLDOWN_MS = Math.max(1000, Number(process.env.RELAY_COOLDOWN_MS || 15_000));
-const TIMEOUT_MS = Math.max(1000, Number(process.env.RELAY_TIMEOUT_MS || 8000));
+const TIMEOUT_MS = Math.max(1000, Number(process.env.RELAY_TIMEOUT_MS || 11_000));
 
 const ALLOWED_PREFIXES = [
   "/api/marketplace/",
@@ -152,9 +152,11 @@ async function fetchUpstream(pathAndQuery) {
 
     return { status: res.status, contentType, body };
   } catch (err) {
+    const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
     return {
-      status: 502,
+      status: timedOut ? 504 : 502,
       contentType: "application/json; charset=utf-8",
+      relayError: timedOut ? "upstream-timeout" : "upstream-error",
       body: Buffer.from(
         JSON.stringify({ error: err instanceof Error ? err.message : "Upstream fetch failed" }),
       ),
@@ -221,10 +223,14 @@ const server = http.createServer(async (req, res) => {
   }
 
   const result = await promise;
-  res.writeHead(result.status, {
+  const outHeaders = {
     "Content-Type": result.contentType,
     "X-Relay-Cache": coalesced ? "COALESCED" : "MISS",
-  });
+  };
+  if (result.relayError) {
+    outHeaders["X-Relay-Error"] = result.relayError;
+  }
+  res.writeHead(result.status, outHeaders);
   res.end(result.body);
 });
 

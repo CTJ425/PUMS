@@ -148,7 +148,8 @@ describe("upstream cache, single-flight, circuit breaker & relay (EGM Phase 1 & 
       timeoutMs: 1000,
     });
     expect(res.ok).toBe(false);
-    expect(res.status).toBe(502);
+    expect(res.status).toBe(504);
+    expect(res.reason).toBe("timeout");
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 

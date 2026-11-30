@@ -50,6 +50,30 @@ export function setStoredWatchlistKey(key: string): void {
   }
 }
 
+function formatProxyErrorMessage(
+  errObj: { error?: string; reason?: string; upstreamStatus?: number } | null,
+  httpStatus: number,
+): string {
+  const reason = errObj?.reason;
+  const upstreamStatus = errObj?.upstreamStatus ?? httpStatus;
+  switch (reason) {
+    case "timeout":
+      return "上游交易所查詢逾時（超過 12 秒），建議縮小至單一裝備部位或稍後重試。";
+    case "circuit_open":
+      return "上游交易所冷卻中（剛觸發限流），請約 15 秒後再點擊重試。";
+    case "rate_limited":
+      return "官方交易所查詢較頻繁（429），請稍候幾秒後重試。";
+    case "waf_blocked":
+      return "上游交易所暫時封鎖雲端節點（403），請稍候重試或啟用 CF Tunnel Relay。";
+    case "bad_request":
+      return "查詢條件不被上游接受（400），請調整篩選條件後重試。";
+    case "upstream_error":
+      return `官方交易所暫時忙碌或無回應（HTTP ${upstreamStatus}），請稍後重試。`;
+    default:
+      return errObj?.error ?? `HTTP ${httpStatus}`;
+  }
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   const text = await res.text();
@@ -60,9 +84,15 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(`HTTP ${res.status}: invalid JSON response`);
   }
   if (!res.ok) {
-    const errObj = parsed as { error?: string } | null;
-    const err = new Error(errObj?.error ?? `HTTP ${res.status}`) as Error & { status?: number };
+    const errObj = parsed as { error?: string; reason?: string; upstreamStatus?: number } | null;
+    const err = new Error(formatProxyErrorMessage(errObj, res.status)) as Error & {
+      status?: number;
+      reason?: string;
+      upstreamStatus?: number;
+    };
     err.status = res.status;
+    err.reason = errObj?.reason;
+    err.upstreamStatus = errObj?.upstreamStatus;
     throw err;
   }
   return parsed as T;

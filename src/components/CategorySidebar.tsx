@@ -118,16 +118,32 @@ export function CategorySidebar({
         const stripSet = new Set<number>([code]);
         if (replaceCode != null) stripSet.add(replaceCode);
         const base = prev.filter((item) => !stripSet.has(item.code));
-        if (normalizedMin == null && normalizedMax == null) return base;
-        if (
+        let next: SelectedOptionFilter[];
+        if (normalizedMin == null && normalizedMax == null) {
+          next = base;
+        } else if (
           hasAllStatConflict(code, base.map((i) => i.code)) ||
           base.length >= MAX_OPTION_FILTERS
         ) {
           return prev;
+        } else {
+          next = [...base, { code, min: normalizedMin, max: normalizedMax }].toSorted(
+            (a, b) => a.code - b.code,
+          );
         }
-        return [...base, { code, min: normalizedMin, max: normalizedMax }].toSorted(
-          (a, b) => a.code - b.code,
-        );
+        // Preserve referential equality if values are identical (prevents redundant fetch on blur/Enter)
+        if (
+          next.length === prev.length &&
+          next.every(
+            (item, idx) =>
+              item.code === prev[idx].code &&
+              item.min === prev[idx].min &&
+              item.max === prev[idx].max,
+          )
+        ) {
+          return prev;
+        }
+        return next;
       });
     },
     [onChangeOptionFilters],
@@ -139,7 +155,7 @@ export function CategorySidebar({
     ref.current = window.setTimeout(() => {
       ref.current = null;
       commitSlotRange(code, nextDraft);
-    }, 450);
+    }, 650);
   };
 
   const commitImmediately = (
