@@ -6,7 +6,10 @@ import {
 } from "../../shared/categories.ts";
 import { canonicalizeItemKey } from "../../shared/itemKey.ts";
 import { toEpochMs } from "../../shared/marketMath.ts";
-import type { SelectedOptionFilter } from "../../shared/optionCodes.ts";
+import {
+  pruneUnavailableOptionFilters,
+  type SelectedOptionFilter,
+} from "../../shared/optionCodes.ts";
 import { SPOTLIGHT_JOBS, type SpotlightJobId } from "../../shared/spotlight.ts";
 import type { CategoryNode, GroupedItem, MarketStatus } from "../../shared/types.ts";
 import { fetchCategories, fetchGroupedItems, fetchMarketStatus } from "../lib/api.ts";
@@ -126,8 +129,11 @@ export function useMarketSearch(
   }, [dict, pickedKoName, queryText]);
 
   const effectiveOptions = useMemo(
-    () => (supportsOptionFilters ? optionFilters : []),
-    [supportsOptionFilters, optionFilters],
+    () =>
+      supportsOptionFilters
+        ? pruneUnavailableOptionFilters(optionFilters, selectedCategory, categories)
+        : [],
+    [supportsOptionFilters, optionFilters, selectedCategory, categories],
   );
 
   const apiName = searchResolution.mode === "direct" ? searchResolution.apiName : undefined;
@@ -453,7 +459,7 @@ export function useMarketSearch(
     pickCandidate,
     submitMultiSearch,
     searchResolution,
-    optionFilters,
+    optionFilters: effectiveOptions,
     setOptionFilters,
     sortedItems,
     hasNext,

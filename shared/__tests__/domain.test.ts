@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   OPTION_CODE_DEFS,
   hasAllStatConflict,
+  isOptionAvailableForContext,
   isValidOptionFilter,
   parseOptionQuery,
+  pruneUnavailableOptionFilters,
+  resolveAllowedPotentialSlotTypes,
   serializeOptionQuery,
   serializeOptionUrlQuery,
 } from "../optionCodes.ts";
@@ -254,5 +257,76 @@ describe("shared parity & math helpers (v0.1.0)", () => {
     const helmetParams = resolveCategoryApiParams(merged, "Helmet");
     expect(helmetParams.itemMainType).toBe("ACCESSORY");
     expect(helmetParams.itemSubType).toBe("Helmet");
+  });
+});
+
+describe("context-aware potential filtering (v0.4.0)", () => {
+  it("restricts Weapon slots to weapon + universal potentials and excludes armour/accessory lines", () => {
+    const allowed = resolveAllowedPotentialSlotTypes("OnehandedSword", FALLBACK_CATEGORY_TREE);
+    expect(allowed?.has(0)).toBe(true);
+    expect(allowed?.has(10)).toBe(true);
+    expect(allowed?.has(11)).toBe(false);
+    expect(allowed?.has(40)).toBe(false);
+
+    // Weapon-only lines allowed at grade 3 (or unset)
+    expect(isOptionAvailableForContext(20111, "WEAPON", FALLBACK_CATEGORY_TREE, 1)).toBe(true); // 潛能物攻%
+    expect(isOptionAvailableForContext(20149, "OnehandedSword", FALLBACK_CATEGORY_TREE, 3)).toBe(true); // BOSS%
+    expect(isOptionAvailableForContext(20149, "Blade", FALLBACK_CATEGORY_TREE, 3)).toBe(true);
+    // Armour/accessory lines hidden on Weapon
+    expect(isOptionAvailableForContext(20013, "WEAPON", FALLBACK_CATEGORY_TREE, 3)).toBe(false); // 潛能物防
+    expect(isOptionAvailableForContext(20145, "WEAPON", FALLBACK_CATEGORY_TREE, 3)).toBe(false); // 掉寶%
+    expect(isOptionAvailableForContext(20201, "WEAPON", FALLBACK_CATEGORY_TREE, 3)).toBe(false); // PK 冰凍免疫
+  });
+
+  it("restricts specific Armour and Accessory slots to their exact official optionType buckets", () => {
+    // Helmet: 20201 (PK 冰凍免疫, ot=51) allowed; 20143 (Shoes ot=55) & 20149 (Weapon ot=10) hidden
+    expect(isOptionAvailableForContext(20201, "Helmet", FALLBACK_CATEGORY_TREE, 3)).toBe(true);
+    expect(isOptionAvailableForContext(20143, "Helmet", FALLBACK_CATEGORY_TREE, 3)).toBe(false);
+    expect(isOptionAvailableForContext(20149, "Helmet", FALLBACK_CATEGORY_TREE, 3)).toBe(false);
+
+    // Top / Longcoat: 20142 (PK 異常狀態持續減少%, ot=52, grade>=2) allowed; Bottom: hidden
+    expect(isOptionAvailableForContext(20142, "Top", FALLBACK_CATEGORY_TREE, 2)).toBe(true);
+    expect(isOptionAvailableForContext(20142, "Longcoat", FALLBACK_CATEGORY_TREE, 2)).toBe(true);
+    expect(isOptionAvailableForContext(20142, "Bottom", FALLBACK_CATEGORY_TREE, 2)).toBe(false);
+
+    // Shoes: 20033 (潛能移速, ot=55, grade>=1) & 20143 (PK 擊退抵抗%, ot=55, grade>=3)
+    expect(isOptionAvailableForContext(20033, "Shoes", FALLBACK_CATEGORY_TREE, 1)).toBe(true);
+    expect(isOptionAvailableForContext(20143, "Shoes", FALLBACK_CATEGORY_TREE, 3)).toBe(true);
+    expect(isOptionAvailableForContext(20143, "Shoes", FALLBACK_CATEGORY_TREE, 2)).toBe(false);
+
+    // Accessory: Earring/FaceAccessory/Pendant allow drop/meso (ot=40); Ring/Medal do not
+    expect(isOptionAvailableForContext(20145, "Earring", FALLBACK_CATEGORY_TREE, 3)).toBe(true);
+    expect(isOptionAvailableForContext(20146, "Pendant", FALLBACK_CATEGORY_TREE, 3)).toBe(true);
+    expect(isOptionAvailableForContext(20145, "FaceAccessory", FALLBACK_CATEGORY_TREE, 3)).toBe(true);
+    expect(isOptionAvailableForContext(20145, "Ring", FALLBACK_CATEGORY_TREE, 3)).toBe(false);
+    expect(isOptionAvailableForContext(20145, "ARMOUR", FALLBACK_CATEGORY_TREE, 3)).toBe(false);
+    expect(isOptionAvailableForContext(20145, "ACCESSORY", FALLBACK_CATEGORY_TREE, 3)).toBe(true);
+  });
+
+  it("enforces minimum potential grade and prunes incompatible filters cleanly", () => {
+    // Grade 1 (特殊): 20105 (allStat%, minGrade=2) & 20149 (BOSS%, minGrade=3) hidden; 20101 (STR%, minGrade=1) shown
+    expect(isOptionAvailableForContext(20101, "WEAPON", FALLBACK_CATEGORY_TREE, 1)).toBe(true);
+    expect(isOptionAvailableForContext(20105, "WEAPON", FALLBACK_CATEGORY_TREE, 1)).toBe(false);
+    expect(isOptionAvailableForContext(20105, "WEAPON", FALLBACK_CATEGORY_TREE, 2)).toBe(true);
+    expect(isOptionAvailableForContext(20149, "WEAPON", FALLBACK_CATEGORY_TREE, 2)).toBe(false);
+
+    // Grade 0 (無潛能): all potential lines hidden except 20301 itself; basic stats remain available
+    expect(isOptionAvailableForContext(20301, "WEAPON", FALLBACK_CATEGORY_TREE, 0)).toBe(true);
+    expect(isOptionAvailableForContext(20101, "WEAPON", FALLBACK_CATEGORY_TREE, 0)).toBe(false);
+    expect(isOptionAvailableForContext(10011, "WEAPON", FALLBACK_CATEGORY_TREE, 0)).toBe(true);
+
+    // Prune incompatible filters when grade drops or category mismatches
+    const pruned = pruneUnavailableOptionFilters(
+      [
+        { code: 10011, min: 100 }, // basic watt (kept)
+        { code: 20101, min: 6 }, // pot STR% grade>=1 (kept)
+        { code: 20105, min: 6 }, // pot allStat% grade>=2 (pruned at grade 1)
+        { code: 20149, min: 20 }, // weapon BOSS% (pruned on Helmet & at grade 1)
+        { code: 20301, min: 1, max: 1 }, // grade=1 (kept)
+      ],
+      "Helmet",
+      FALLBACK_CATEGORY_TREE,
+    );
+    expect(pruned.map((f) => f.code)).toEqual([10011, 20101, 20301]);
   });
 });

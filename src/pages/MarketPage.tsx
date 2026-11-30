@@ -725,6 +725,13 @@ export function MarketPage() {
       <AdvancedOptionsDialog
         open={advOpen}
         initialFilters={market.optionFilters}
+        selectedCategory={market.selectedCategory}
+        categories={market.categories}
+        selectedCategoryLabel={
+          selectedCategoryTrail && selectedCategoryTrail.length > 0
+            ? getCategoryLabelZhTw(selectedCategoryTrail[selectedCategoryTrail.length - 1])
+            : null
+        }
         onClose={() => setAdvOpen(false)}
         onApply={market.setOptionFilters}
       />

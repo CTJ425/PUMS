@@ -155,6 +155,11 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;

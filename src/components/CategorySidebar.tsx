@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Plus, SlidersHorizontal } from "lucide-react";
 import { findCategoryPath, getCategoryLabelZhTw } from "../../shared/categories.ts";
 import {
   ALL_STAT_PERCENT_CODE,
   MAX_OPTION_FILTERS,
+  POTENTIAL_GRADE_CODE,
+  getSelectedPotentialGrade,
   hasAllStatConflict,
+  isOptionAvailableForContext,
+  pruneUnavailableOptionFilters,
   type SelectedOptionFilter,
 } from "../../shared/optionCodes.ts";
 import {
@@ -14,11 +18,11 @@ import {
 } from "../../shared/spotlight.ts";
 import type { CategoryNode } from "../../shared/types.ts";
 
-const POTENTIAL_GRADE_CODE = 20301;
-
 const QUICK_METRIC_CHOICES: ReadonlyArray<{ code: number; label: string }> = [
   { code: 10011, label: "物理攻擊力" },
   { code: 10012, label: "魔法攻擊力" },
+  { code: 20111, label: "潛能物理攻擊力 %" },
+  { code: 20112, label: "潛能魔法攻擊力 %" },
   { code: ALL_STAT_PERCENT_CODE, label: "潛能全屬性 %" },
   { code: 20101, label: "潛能 STR %" },
   { code: 20102, label: "潛能 DEX %" },
@@ -26,6 +30,8 @@ const QUICK_METRIC_CHOICES: ReadonlyArray<{ code: number; label: string }> = [
   { code: 20104, label: "潛能 LUK %" },
   { code: 20149, label: "BOSS 傷害 %" },
   { code: 20141, label: "無視防禦率 %" },
+  { code: 20145, label: "道具掉落率 %" },
+  { code: 20146, label: "楓幣掉落率 %" },
   { code: 10001, label: "基礎 STR" },
   { code: 10002, label: "基礎 DEX" },
   { code: 10003, label: "基礎 INT" },
@@ -90,6 +96,46 @@ export function CategorySidebar({
   }, [categories, selectedCategory]);
 
   const gradeFilter = optionFilters.find((f) => f.code === POTENTIAL_GRADE_CODE);
+  const selectedPotentialGrade = getSelectedPotentialGrade(optionFilters);
+
+  const availableQuickChoices = useMemo(
+    () =>
+      QUICK_METRIC_CHOICES.filter((m) =>
+        isOptionAvailableForContext(m.code, selectedCategory, categories, selectedPotentialGrade),
+      ),
+    [selectedCategory, categories, selectedPotentialGrade],
+  );
+
+  // Auto-switch quick slot defaults if the selected metric is no longer valid for the active slot/grade
+  useEffect(() => {
+    const validCodes = new Set(availableQuickChoices.map((m) => m.code));
+    const next1 = validCodes.has(slot1Code)
+      ? slot1Code
+      : (availableQuickChoices.find((m) => m.code !== slot2Code)?.code ??
+        availableQuickChoices[0]?.code ??
+        10011);
+    if (next1 !== slot1Code) {
+      if (debounceSlot1Ref.current != null) {
+        window.clearTimeout(debounceSlot1Ref.current);
+        debounceSlot1Ref.current = null;
+      }
+      setSlot1Code(next1);
+    }
+
+    const next2 =
+      validCodes.has(slot2Code) && slot2Code !== next1
+        ? slot2Code
+        : (availableQuickChoices.find((m) => m.code !== next1)?.code ??
+          availableQuickChoices[0]?.code ??
+          10001);
+    if (next2 !== slot2Code) {
+      if (debounceSlot2Ref.current != null) {
+        window.clearTimeout(debounceSlot2Ref.current);
+        debounceSlot2Ref.current = null;
+      }
+      setSlot2Code(next2);
+    }
+  }, [availableQuickChoices, slot1Code, slot2Code]);
 
   // Sync local draft strings whenever external filters change (chips removed, reset, or dialog applied)
   useEffect(() => {
@@ -129,10 +175,12 @@ export function CategorySidebar({
         const stripSet = new Set<number>([code]);
         if (replaceCode != null) stripSet.add(replaceCode);
         const base = prev.filter((item) => !stripSet.has(item.code));
+        const grade = getSelectedPotentialGrade(base);
         let next: SelectedOptionFilter[];
         if (normalizedMin == null && normalizedMax == null) {
           next = base;
         } else if (
+          !isOptionAvailableForContext(code, selectedCategory, categories, grade) ||
           hasAllStatConflict(code, base.map((i) => i.code)) ||
           base.length >= MAX_OPTION_FILTERS
         ) {
@@ -157,7 +205,7 @@ export function CategorySidebar({
         return next;
       });
     },
-    [onChangeOptionFilters],
+    [onChangeOptionFilters, selectedCategory, categories],
   );
 
   const scheduleCommit = (slotIdx: 1 | 2, code: number, nextDraft: DraftRange) => {
@@ -275,7 +323,7 @@ export function CategorySidebar({
           color: "var(--text-primary)",
         }}
       >
-        {QUICK_METRIC_CHOICES.filter((m) => m.code !== otherCode).map((m) => (
+        {availableQuickChoices.filter((m) => m.code !== otherCode).map((m) => (
           <option key={m.code} value={m.code}>
             {m.label}
           </option>
@@ -485,11 +533,14 @@ export function CategorySidebar({
                   onChangeOptionFilters((prev) => {
                     const base = prev.filter((f) => f.code !== POTENTIAL_GRADE_CODE);
                     if (!raw) return base;
-                    if (base.length >= MAX_OPTION_FILTERS) return prev;
                     const val = Number(raw);
-                    return [...base, { code: POTENTIAL_GRADE_CODE, min: val, max: val }].toSorted(
-                      (a, b) => a.code - b.code,
+                    const prunedBase = pruneUnavailableOptionFilters(
+                      [...base, { code: POTENTIAL_GRADE_CODE, min: val, max: val }],
+                      selectedCategory,
+                      categories,
                     );
+                    if (prunedBase.length > MAX_OPTION_FILTERS) return prev;
+                    return prunedBase.toSorted((a, b) => a.code - b.code);
                   });
                 }}
                 className="w-32 rounded-md border px-2 py-1 text-xs"
@@ -522,7 +573,7 @@ export function CategorySidebar({
               }}
             >
               <Plus size={13} aria-hidden="true" />
-              <span>進階 67 項能力條件</span>
+              <span>進階能力與潛能條件</span>
             </button>
           </div>
         )}

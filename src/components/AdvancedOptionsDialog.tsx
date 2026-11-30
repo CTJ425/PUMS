@@ -3,16 +3,26 @@ import { Search, X } from "lucide-react";
 import {
   MAX_OPTION_FILTERS,
   OPTION_CODE_DEFS,
+  OPTION_DEF_MAP,
+  POTENTIAL_GRADE_CODE,
   getOptionMaxBound,
+  getSelectedPotentialGrade,
   hasAllStatConflict,
+  isOptionAvailableForContext,
   isValidOptionFilter,
+  pruneUnavailableOptionFilters,
+  resolveAllowedPotentialSlotTypes,
   type OptionGroup,
   type SelectedOptionFilter,
 } from "../../shared/optionCodes.ts";
+import type { CategoryNode } from "../../shared/types.ts";
 
 interface AdvancedOptionsDialogProps {
   open: boolean;
   initialFilters: SelectedOptionFilter[];
+  selectedCategory: string | null;
+  categories: CategoryNode[];
+  selectedCategoryLabel?: string | null;
   onClose: () => void;
   onApply: (filters: SelectedOptionFilter[]) => void;
 }
@@ -24,13 +34,30 @@ const GROUPS: { key: OptionGroup; label: string }[] = [
   { key: "REQUIRE", label: "裝備條件" },
 ];
 
+const TOTAL_POTENTIAL_LINES = OPTION_CODE_DEFS.filter(
+  (d) => d.group === "POTENTIAL" && d.code !== POTENTIAL_GRADE_CODE,
+).length;
+
+const GRADE_LABEL_MAP: Record<number, string> = {
+  0: "無潛能",
+  1: "特殊",
+  2: "稀有",
+  3: "罕見",
+};
+
 export function AdvancedOptionsDialog({
   open,
   initialFilters,
+  selectedCategory,
+  categories,
+  selectedCategoryLabel,
   onClose,
   onApply,
 }: AdvancedOptionsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const wasOpenRef = useRef(false);
   const [activeGroup, setActiveGroup] = useState<OptionGroup>("BASIC");
   const [searchQuery, setSearchQuery] = useState("");
   const [draft, setDraft] = useState<SelectedOptionFilter[]>(initialFilters);
@@ -40,18 +67,25 @@ export function AdvancedOptionsDialog({
     const dialog = dialogRef.current;
     if (!dialog) return;
     if (open) {
-      setDraft(initialFilters);
-      setSearchQuery("");
-      setErrorMsg(null);
+      if (!wasOpenRef.current) {
+        setDraft(pruneUnavailableOptionFilters(initialFilters, selectedCategory, categories));
+        setSearchQuery("");
+        setErrorMsg(null);
+      }
       if (!dialog.open) dialog.showModal();
     } else if (dialog.open) {
       dialog.close();
     }
-  }, [open, initialFilters]);
+    wasOpenRef.current = open;
+  }, [open, initialFilters, selectedCategory, categories]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
+    dialog.setAttribute("closedby", "any");
+    // Progressive enhancement: skip manual backdrop click listener when native closedby is supported
+    if ("closedBy" in HTMLDialogElement.prototype) return;
+
     let pressedOutside = false;
     const isOutside = (e: PointerEvent) => {
       const r = dialog.getBoundingClientRect();
@@ -85,40 +119,94 @@ export function AdvancedOptionsDialog({
   );
 
   const existingCodes = useMemo(() => draft.map((f) => f.code), [draft]);
+  const draftPotentialGrade = useMemo(() => getSelectedPotentialGrade(draft), [draft]);
+
+  const availableDefs = useMemo(
+    () =>
+      OPTION_CODE_DEFS.filter((d) =>
+        isOptionAvailableForContext(d.code, selectedCategory, categories, draftPotentialGrade),
+      ),
+    [selectedCategory, categories, draftPotentialGrade],
+  );
+
+  const availablePotentialLineCount = useMemo(
+    () =>
+      availableDefs.filter(
+        (d) => d.group === "POTENTIAL" && d.code !== POTENTIAL_GRADE_CODE,
+      ).length,
+    [availableDefs],
+  );
+
+  const hasSlotFilter = useMemo(
+    () => resolveAllowedPotentialSlotTypes(selectedCategory, categories) !== null,
+    [selectedCategory, categories],
+  );
 
   const visibleDefs = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) {
-      return OPTION_CODE_DEFS.filter((d) => d.group === activeGroup);
+      return availableDefs.filter((d) => d.group === activeGroup);
     }
-    return OPTION_CODE_DEFS.filter(
+    return availableDefs.filter(
       (d) =>
         d.labelZhTw.toLowerCase().includes(q) ||
         d.name.toLowerCase().includes(q) ||
         String(d.code).includes(q),
     );
-  }, [activeGroup, searchQuery]);
+  }, [availableDefs, activeGroup, searchQuery]);
+
+  const potentialScopeNotice = useMemo(() => {
+    if (!hasSlotFilter && draftPotentialGrade == null) return null;
+    if (draftPotentialGrade === 0) {
+      return "目前已選擇「無潛能」，因此不顯示潛能詞條。";
+    }
+    const parts: string[] = [];
+    if (hasSlotFilter && selectedCategoryLabel) parts.push(selectedCategoryLabel);
+    if (draftPotentialGrade != null) parts.push(GRADE_LABEL_MAP[draftPotentialGrade] ?? "");
+    const scopeLabel = parts.filter(Boolean).join("・");
+    return `已依「${scopeLabel}」過濾出 ${availablePotentialLineCount} / ${TOTAL_POTENTIAL_LINES} 項可洗潛能`;
+  }, [hasSlotFilter, selectedCategoryLabel, draftPotentialGrade, availablePotentialLineCount]);
 
   const upsertFilter = (code: number, next: SelectedOptionFilter | null) => {
-    setErrorMsg(null);
-    setDraft((prev) => {
-      const without = prev.filter((item) => item.code !== code);
-      if (!next) return without;
-      if (without.length >= MAX_OPTION_FILTERS) {
+    const without = draft.filter((item) => item.code !== code);
+    if (!next) {
+      setErrorMsg(null);
+      setDraft(without);
+      return;
+    }
+
+    if (code === POTENTIAL_GRADE_CODE) {
+      const candidate = [...without, next].sort((a, b) => a.code - b.code);
+      const pruned = pruneUnavailableOptionFilters(candidate, selectedCategory, categories);
+      if (pruned.length > MAX_OPTION_FILTERS) {
         setErrorMsg(`最多僅能同時設定 ${MAX_OPTION_FILTERS} 個詳細條件。`);
-        return prev;
+        return;
       }
-      return [...without, next].sort((a, b) => a.code - b.code);
-    });
+      setErrorMsg(
+        pruned.length < candidate.length
+          ? "已自動移除與新潛能階級不相容的潛能條件。"
+          : null,
+      );
+      setDraft(pruned);
+      return;
+    }
+
+    if (without.length >= MAX_OPTION_FILTERS) {
+      setErrorMsg(`最多僅能同時設定 ${MAX_OPTION_FILTERS} 個詳細條件。`);
+      return;
+    }
+    setErrorMsg(null);
+    setDraft([...without, next].sort((a, b) => a.code - b.code));
   };
 
   const handleApply = () => {
-    const invalid = draft.find((f) => !isValidOptionFilter(f));
+    const pruned = pruneUnavailableOptionFilters(draft, selectedCategory, categories);
+    const invalid = pruned.find((f) => !isValidOptionFilter(f));
     if (invalid) {
       setErrorMsg("請確認最小值不大於最大值，且數值在合法範圍內。");
       return;
     }
-    onApply(draft);
+    onApply(pruned);
     onClose();
   };
 
@@ -126,6 +214,9 @@ export function AdvancedOptionsDialog({
     <dialog
       ref={dialogRef}
       aria-labelledby="adv-options-title"
+      onClose={() => {
+        if (openRef.current) onClose();
+      }}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
@@ -136,9 +227,9 @@ export function AdvancedOptionsDialog({
           className="flex shrink-0 items-center justify-between border-b px-4 py-3"
           style={{ borderColor: "var(--border)" }}
         >
-          <h2 id="adv-options-title" className="text-base font-bold">
+          <h1 id="adv-options-title" className="text-base font-bold">
             詳細能力／潛能條件（{draft.length}/{MAX_OPTION_FILTERS}）
-          </h2>
+          </h1>
           <button
             type="button"
             onClick={onClose}
@@ -150,7 +241,7 @@ export function AdvancedOptionsDialog({
           </button>
         </div>
 
-        {/* Keyword search bar across all 67 official options */}
+        {/* Keyword search bar across currently eligible options */}
         <div
           className="shrink-0 border-b px-4 py-2.5"
           style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
@@ -164,6 +255,9 @@ export function AdvancedOptionsDialog({
             />
             <input
               type="search"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="搜尋能力名稱（例如：物攻、BOSS、掉寶、無視防禦、STR）..."
@@ -198,7 +292,7 @@ export function AdvancedOptionsDialog({
           >
             {GROUPS.map((g, idx) => {
               const count = draft.filter(
-                (f) => OPTION_CODE_DEFS.find((d) => d.code === f.code)?.group === g.key,
+                (f) => OPTION_DEF_MAP.get(f.code)?.group === g.key,
               ).length;
               const active = activeGroup === g.key;
               return (
@@ -209,6 +303,7 @@ export function AdvancedOptionsDialog({
                   role="tab"
                   tabIndex={active ? 0 : -1}
                   aria-selected={active}
+                  aria-controls="adv-options-tabpanel"
                   onClick={() => setActiveGroup(g.key)}
                   onKeyDown={(e) => {
                     if (
@@ -247,11 +342,29 @@ export function AdvancedOptionsDialog({
         )}
 
         <div
+          id={searchQuery.trim() ? undefined : "adv-options-tabpanel"}
           role={searchQuery.trim() ? "region" : "tabpanel"}
           aria-labelledby={searchQuery.trim() ? undefined : `adv-tab-${activeGroup}`}
           aria-label={searchQuery.trim() ? "能力搜尋結果" : undefined}
           className="min-h-0 flex-1 overflow-y-auto p-4"
         >
+          <div
+            role="status"
+            className={
+              potentialScopeNotice && (activeGroup === "POTENTIAL" || searchQuery.trim() !== "")
+                ? "mb-3 rounded-lg border px-3 py-2 text-xs font-medium"
+                : "visually-hidden"
+            }
+            style={{
+              borderColor: "var(--border)",
+              backgroundColor: "var(--accent-soft)",
+              color: "var(--accent-text)",
+            }}
+          >
+            {potentialScopeNotice && (activeGroup === "POTENTIAL" || searchQuery.trim() !== "")
+              ? potentialScopeNotice
+              : ""}
+          </div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           {visibleDefs.length === 0 ? (
             <p className="col-span-full py-6 text-center text-xs" style={{ color: "var(--text-secondary)" }}>
@@ -261,7 +374,10 @@ export function AdvancedOptionsDialog({
             visibleDefs.map((def) => {
               const current = draftMap.get(def.code);
               const conflict = !current && hasAllStatConflict(def.code, existingCodes);
-              const atLimit = !current && draft.length >= MAX_OPTION_FILTERS;
+              const atLimit =
+                !current &&
+                def.code !== POTENTIAL_GRADE_CODE &&
+                draft.length >= MAX_OPTION_FILTERS;
               const disabled = conflict || atLimit;
               const maxBound = getOptionMaxBound(def);
 
@@ -400,7 +516,7 @@ export function AdvancedOptionsDialog({
           className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t px-4 py-3"
           style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
         >
-          <span className="text-xs" style={{ color: "var(--negative)" }}>
+          <span role="status" className="text-xs" style={{ color: "var(--negative)" }}>
             {errorMsg ?? ""}
           </span>
           <div className="flex items-center gap-2">
