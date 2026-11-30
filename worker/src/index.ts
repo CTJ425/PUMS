@@ -33,6 +33,7 @@ export interface CronEnv {
 
 const UPSTREAM_HOST = "https://rebirth-maple.com";
 const UPSTREAM_BASE = `${UPSTREAM_HOST}/api/marketplace`;
+const UPSTREAM_UA = "PUMS-Market-Companion/1.0";
 const MAX_ITEMS_PER_RUN = 20;
 const REQUEST_SPACING_MS = 400;
 const RETENTION_DAYS = 30;
@@ -108,12 +109,13 @@ async function fetchJson<T>(
 }
 
 function supabaseHeaders(env: CronEnv): Record<string, string> {
+  const key = (env.SUPABASE_SERVICE_ROLE_KEY ?? "").trim();
   const headers: Record<string, string> = {
-    apikey: env.SUPABASE_SERVICE_ROLE_KEY,
+    apikey: key,
     "Content-Type": "application/json",
   };
-  if (!env.SUPABASE_SERVICE_ROLE_KEY.startsWith("sb_")) {
-    headers.Authorization = `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`;
+  if (!key.startsWith("sb_")) {
+    headers.Authorization = `Bearer ${key}`;
   }
   return headers;
 }
@@ -150,6 +152,7 @@ async function prewarmOneSpotlightPreset(
         );
 
   const candidateMap = new Map<string, { base: GroupedItem; options: Set<string> }>();
+  let groupedSucceeded = 0;
 
   for (let i = 0; i < queries.length; i++) {
     if (i > 0) await sleep(REQUEST_SPACING_MS);
@@ -162,13 +165,14 @@ async function prewarmOneSpotlightPreset(
     });
     const res = await fetchJson<UpstreamEnvelope<PagedResponse<GroupedItem>>>(
       `${UPSTREAM_BASE}/items/grouped?${qs.toString()}`,
-      { headers: { Accept: "application/json", "User-Agent": "PUMS-Cron/1.0" } },
+      { headers: { Accept: "application/json", "User-Agent": UPSTREAM_UA } },
       env,
     );
     if (res.status === 403 || res.status === 429 || res.status === 503) {
       return { scopeKey, matches: 0, skipped: `rate_limited_${res.status}` };
     }
     if (!res.ok || res.data?.code !== "SUCCESS") continue;
+    groupedSucceeded += 1;
     for (const item of res.data.data.items ?? []) {
       if (!matchesJobRequirement(item.itemRequirement?.jobs, job, slot, item.itemSubType)) continue;
       const baseKey = `${item.itemMainType}:${item.itemSubType ?? ""}:${item.itemCode}`;
@@ -182,12 +186,17 @@ async function prewarmOneSpotlightPreset(
     }
   }
 
+  if (groupedSucceeded === 0) {
+    return { scopeKey, matches: 0, skipped: "grouped_all_failed" };
+  }
+
   const sortedCandidates = [...candidateMap.values()].sort(
     (a, b) => a.base.minPrice - b.base.minPrice,
   );
   const maxCandidates = job === "magician" && slot === "weapon" ? 12 : 10;
   const picked = sortedCandidates.slice(0, maxCandidates);
   const variantMap = new Map<string, SpotlightVariant>();
+  let transientFailures = 0;
 
   for (let i = 0; i < picked.length; i++) {
     await sleep(REQUEST_SPACING_MS);
@@ -203,11 +212,18 @@ async function prewarmOneSpotlightPreset(
 
     const res = await fetchJson<UpstreamEnvelope<PagedResponse<GroupedItem>>>(
       `${UPSTREAM_BASE}/items/grouped/options?${qs.toString()}`,
-      { headers: { Accept: "application/json", "User-Agent": "PUMS-Cron/1.0" } },
+      { headers: { Accept: "application/json", "User-Agent": UPSTREAM_UA } },
       env,
     );
-    if (res.status === 403 || res.status === 429 || res.status === 503 || !res.ok || res.data?.code !== "SUCCESS") {
-      return { scopeKey, matches: 0, skipped: `options_aborted_${res.status}` };
+    if (res.status === 403 || res.status === 429 || res.status === 503) {
+      return { scopeKey, matches: 0, skipped: `options_rate_limited_${res.status}` };
+    }
+    if (!res.ok || res.data?.code !== "SUCCESS") {
+      transientFailures += 1;
+      if (transientFailures > 1) {
+        return { scopeKey, matches: 0, skipped: `options_aborted_${res.status}` };
+      }
+      continue;
     }
 
     for (const item of res.data.data.items ?? []) {
@@ -267,13 +283,15 @@ async function prewarmOneSpotlightPreset(
     variants,
   };
 
-  const baseDb = env.SUPABASE_URL.replace(/\/+$/, "");
+  const baseDb = env.SUPABASE_URL.trim().replace(/\/+$/, "");
   const upsertRes = await fetch(`${baseDb}/rest/v1/spotlight_snapshots?on_conflict=scope_key`, {
     method: "POST",
     headers: { ...supabaseHeaders(env), Prefer: "resolution=merge-duplicates,return=minimal" },
     body: JSON.stringify({ scope_key: scopeKey, payload, fetched_at: fetchedAt }),
   });
   if (!upsertRes.ok) {
+    const errBody = await upsertRes.text().catch(() => "");
+    console.error(`[cron] spotlight upsert failed (${upsertRes.status}): ${errBody.slice(0, 300)}`);
     return { scopeKey, matches: variants.length, skipped: `db_upsert_${upsertRes.status}` };
   }
   return { scopeKey, matches: variants.length };
@@ -286,11 +304,13 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
   pruned: boolean;
   spotlight?: { scopeKey: string; matches: number; skipped?: string };
 }> {
-  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
+  const supabaseUrl = env.SUPABASE_URL?.trim();
+  const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!supabaseUrl || !serviceKey) {
     throw new Error("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY");
   }
 
-  const baseDb = env.SUPABASE_URL.replace(/\/+$/, "");
+  const baseDb = supabaseUrl.replace(/\/+$/, "");
   const dbHeaders = supabaseHeaders(env);
 
   // Daily retention cleanup at 00:00–00:09 UTC (runs even if market is closed or watchlist empty)
@@ -320,7 +340,7 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
   // 1. Check upstream market maintenance status (1 subrequest)
   const statusRes = await fetchJson<UpstreamEnvelope<MarketStatus>>(
     `${UPSTREAM_BASE}/status`,
-    { headers: { Accept: "application/json", "User-Agent": "PUMS-Cron/1.0" } },
+    { headers: { Accept: "application/json", "User-Agent": UPSTREAM_UA } },
     env,
   );
   if (!statusRes.ok || statusRes.data?.code !== "SUCCESS") {
@@ -367,7 +387,7 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
 
     const listRes = await fetchJson<UpstreamEnvelope<PagedResponse<SellerListing>>>(
       `${UPSTREAM_BASE}/items/itemOption?${qs.toString()}`,
-      { headers: { Accept: "application/json", "User-Agent": "PUMS-Cron/1.0" } },
+      { headers: { Accept: "application/json", "User-Agent": UPSTREAM_UA } },
       env,
     );
 
@@ -461,9 +481,13 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
 export default {
   async scheduled(_event: ScheduledEvent, env: CronEnv, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
-      runWatchlistSync(env).then((summary) => {
-        console.log("[cron] sync summary:", JSON.stringify(summary));
-      }),
+      runWatchlistSync(env)
+        .then((summary) => {
+          console.log("[cron] sync summary:", JSON.stringify(summary));
+        })
+        .catch((err) => {
+          console.error("[cron] fatal error:", err instanceof Error ? err.message : String(err));
+        }),
     );
   },
 };
