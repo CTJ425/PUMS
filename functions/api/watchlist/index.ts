@@ -2,8 +2,12 @@ import { canonicalizeItemKey } from "../../../shared/itemKey.ts";
 import { normalizeExtra } from "../../../shared/extraKeys.ts";
 import type { PriceSnapshotSummary, WatchlistItem } from "../../../shared/types.ts";
 import { jsonResponse, type PagesEnv } from "../_lib/upstream.ts";
-import { verifySameOrigin, verifyWatchlistWriteAuth } from "../_lib/discordAuth.ts";
-import { isSupabaseConfigured, supabaseFetch } from "../_lib/supabase.ts";
+import {
+  isSupabaseConfigured,
+  supabaseFetch,
+  verifySameOrigin,
+  verifyWatchlistWriteKey,
+} from "../_lib/supabase.ts";
 
 const MAX_WATCHLIST_ITEMS = 20;
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -68,12 +72,9 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
   if (!verifySameOrigin(request)) {
     return jsonResponse({ error: "Invalid request origin" }, 403);
   }
-  const auth = await verifyWatchlistWriteAuth(request, env);
+  const auth = await verifyWatchlistWriteKey(request, env);
   if (!auth.ok) {
-    return jsonResponse(
-      { error: auth.reason, requiresAuth: Boolean(auth.requiresDiscordAuth) },
-      auth.status,
-    );
+    return jsonResponse({ error: auth.reason }, auth.status);
   }
   if (!isSupabaseConfigured(env)) {
     return jsonResponse({ error: "Supabase is not configured" }, 503);

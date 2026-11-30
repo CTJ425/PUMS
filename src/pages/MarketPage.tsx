@@ -25,7 +25,7 @@ import {
 import { AdvancedOptionsDialog } from "../components/AdvancedOptionsDialog.tsx";
 import { CategorySidebar } from "../components/CategorySidebar.tsx";
 import { CommandBar } from "../components/CommandBar.tsx";
-import { DiscordWebhookDialog } from "../components/DiscordWebhookDialog.tsx";
+import { DiscordPushSettingsDialog } from "../components/DiscordPushSettingsDialog.tsx";
 import { ItemInspector, type InspectTarget } from "../components/ItemInspector.tsx";
 import { JobSpotlightPanel } from "../components/JobSpotlightPanel.tsx";
 import { MarketCardList, type FilterChipItem } from "../components/MarketCardList.tsx";
@@ -33,7 +33,6 @@ import { MobileBottomNav, type MobileNavTab } from "../components/MobileBottomNa
 import { WatchlistKeyDialog } from "../components/WatchlistKeyDialog.tsx";
 import { WatchlistSidebar } from "../components/WatchlistSidebar.tsx";
 import { useDictionary } from "../hooks/useDictionary.ts";
-import { useDiscordAuth } from "../hooks/useDiscordAuth.ts";
 import { useMarketSearch } from "../hooks/useMarketSearch.ts";
 import { useWatchlist } from "../hooks/useWatchlist.ts";
 
@@ -55,15 +54,11 @@ export function MarketPage() {
     }
   }, []);
   const market = useMarketSearch(dict, dictReady, initialSearch);
-  const discord = useDiscordAuth();
-  const watchlist = useWatchlist({
-    discordConfigured: discord.auth.configured,
-    discordAuthenticated: discord.auth.authenticated,
-    onRequireDiscordLogin: discord.login,
-  });
+  const watchlist = useWatchlist();
 
   const [advOpen, setAdvOpen] = useState(false);
-  const [webhookDialogOpen, setWebhookDialogOpen] = useState(false);
+  const [pushDialogOpen, setPushDialogOpen] = useState(false);
+  const [pendingOpenPushAfterKey, setPendingOpenPushAfterKey] = useState(false);
   const [watchlistOpen, setWatchlistOpen] = useState(false);
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
 
@@ -209,13 +204,13 @@ export function MarketPage() {
   }, [applyColorSchemeMeta]);
 
   useEffect(() => {
-    if (!watchlistOpen || advOpen || webhookDialogOpen || watchlist.writeKeyModalOpen) return;
+    if (!watchlistOpen || advOpen || pushDialogOpen || watchlist.writeKeyModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setWatchlistOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [watchlistOpen, advOpen, webhookDialogOpen, watchlist.writeKeyModalOpen]);
+  }, [watchlistOpen, advOpen, pushDialogOpen, watchlist.writeKeyModalOpen]);
 
   useEffect(() => {
     const sp = new URLSearchParams();
@@ -433,34 +428,17 @@ export function MarketPage() {
         watchlistCount={watchlist.items.length}
         watchlistOpen={watchlistOpen}
         onToggleWatchlist={() => setWatchlistOpen((o) => !o)}
+        onOpenDiscordPush={() => {
+          if (watchlist.hasWriteKey) {
+            setPushDialogOpen(true);
+          } else {
+            setPendingOpenPushAfterKey(true);
+            watchlist.setWriteKeyModalOpen(true);
+          }
+        }}
         theme={theme}
         onCycleTheme={cycleTheme}
-        discordAuth={discord.auth}
-        onDiscordLogin={discord.login}
-        onDiscordLogout={() => void discord.logout()}
       />
-
-      {discord.authBannerError && (
-        <div
-          className="flex items-center justify-center gap-2 border-b px-4 py-2 text-xs font-semibold"
-          style={{
-            borderColor: "var(--negative)",
-            color: "var(--negative)",
-            backgroundColor: "var(--negative-soft)",
-          }}
-          role="alert"
-        >
-          <span>{discord.authBannerError}</span>
-          <button
-            type="button"
-            onClick={discord.dismissAuthBannerError}
-            aria-label="關閉登入錯誤訊息"
-            className="rounded p-0.5 hover:bg-black/10"
-          >
-            <X size={13} aria-hidden="true" />
-          </button>
-        </div>
-      )}
 
       {market.status?.closed && (
         <div
@@ -536,12 +514,8 @@ export function MarketPage() {
                 configured={watchlist.configured}
                 loading={watchlist.loading}
                 hasWriteKey={watchlist.hasWriteKey}
-                discordAuth={discord.auth}
-                discordWebhook={discord.webhook}
                 dict={dict}
                 onOpenWriteKey={() => watchlist.setWriteKeyModalOpen(true)}
-                onDiscordLogin={discord.login}
-                onOpenDiscordWebhook={() => setWebhookDialogOpen(true)}
                 onRefresh={() => void watchlist.reload()}
                 onSelect={(wl) =>
                   setInspectTarget({
@@ -699,7 +673,7 @@ export function MarketPage() {
           optionFilters={viewMode === "spotlight" ? [] : market.optionFilters}
           watchlistItems={watchlist.items}
           escapeBlocked={
-            advOpen || webhookDialogOpen || watchlistOpen || watchlist.writeKeyModalOpen
+            advOpen || pushDialogOpen || watchlistOpen || watchlist.writeKeyModalOpen
           }
           dict={dict}
           onClose={() => setInspectTarget(null)}
@@ -740,12 +714,8 @@ export function MarketPage() {
                 configured={watchlist.configured}
                 loading={watchlist.loading}
                 hasWriteKey={watchlist.hasWriteKey}
-                discordAuth={discord.auth}
-                discordWebhook={discord.webhook}
                 dict={dict}
                 onOpenWriteKey={() => watchlist.setWriteKeyModalOpen(true)}
-                onDiscordLogin={discord.login}
-                onOpenDiscordWebhook={() => setWebhookDialogOpen(true)}
                 onRefresh={() => void watchlist.reload()}
                 onSelect={(wl) => {
                   setWatchlistOpen(false);
@@ -782,19 +752,27 @@ export function MarketPage() {
       <WatchlistKeyDialog
         open={watchlist.writeKeyModalOpen}
         errorMessage={watchlist.authError}
-        onClose={() => watchlist.setWriteKeyModalOpen(false)}
-        onSave={watchlist.saveWriteKey}
+        onClose={() => {
+          setPendingOpenPushAfterKey(false);
+          watchlist.setWriteKeyModalOpen(false);
+        }}
+        onSave={(key) => {
+          watchlist.saveWriteKey(key);
+          if (pendingOpenPushAfterKey && key.trim()) {
+            setPendingOpenPushAfterKey(false);
+            setPushDialogOpen(true);
+          }
+        }}
       />
 
-      <DiscordWebhookDialog
-        open={webhookDialogOpen}
-        user={discord.auth.user}
-        webhook={discord.webhook}
-        onClose={() => setWebhookDialogOpen(false)}
-        onRequestVerify={discord.requestVerify}
-        onConfirmVerify={discord.confirmVerify}
-        onToggleEnabled={discord.toggleEnabled}
-        onRemoveWebhook={discord.removeWebhook}
+      <DiscordPushSettingsDialog
+        open={pushDialogOpen}
+        onClose={() => setPushDialogOpen(false)}
+        onAuthError={(err) => {
+          const handled = watchlist.handleAuthError(err);
+          if (handled) setPendingOpenPushAfterKey(true);
+          return handled;
+        }}
       />
 
       <MobileBottomNav

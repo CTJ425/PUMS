@@ -4,6 +4,23 @@ export function isSupabaseConfigured(env: PagesEnv): boolean {
   return Boolean(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY);
 }
 
+/** Dedicated 32+ char AES-GCM key for encrypting Discord Webhook URLs at rest. */
+export function getWebhookEncryptionKey(env: PagesEnv): string | null {
+  const key = env.WEBHOOK_ENCRYPTION_KEY?.trim();
+  return key && key.length >= 16 ? key : null;
+}
+
+/** Defense-in-depth CSRF Origin check for mutating admin endpoints. */
+export function verifySameOrigin(request: Request): boolean {
+  const origin = request.headers.get("Origin");
+  if (!origin) return true;
+  try {
+    return origin === new URL(request.url).origin;
+  } catch {
+    return false;
+  }
+}
+
 /** Constant-time equality via SHA-256 digests so secret length/prefix never leaks. */
 export async function verifyWatchlistWriteKey(
   request: Request,

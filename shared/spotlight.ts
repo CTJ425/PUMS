@@ -199,6 +199,69 @@ export function buildSpotlightScopeKey(
  * Filter a cached broader `gte` superset (for BOTH `armour_accessory` and `weapon`) in memory
  * for any stricter user query (`gte >= base`, `gt + 1 >= base`, `eq >= base`) with 0 upstream calls.
  */
+export interface SpotlightGroupedQuerySpec {
+  itemCategory: string;
+  option: string;
+}
+
+export function buildStatOptionRange(
+  optionCode: string,
+  op: SpotlightStatOp,
+  pct: number,
+): string | null {
+  switch (op) {
+    case "gte":
+      return `${optionCode}:${pct}:`;
+    case "gt":
+      return `${optionCode}:${pct + 1}:`;
+    case "eq":
+      return `${optionCode}:${pct}:${pct}`;
+    case "lt":
+      return pct <= 1 ? null : `${optionCode}:1:${pct - 1}`;
+  }
+}
+
+export function buildSpotlightGroupedQueries(
+  job: SpotlightJobId,
+  slot: SpotlightSlot,
+  statOp: SpotlightStatOp,
+  statPct: number,
+): SpotlightGroupedQuerySpec[] {
+  if (slot === "weapon") {
+    const optionCode = job === "magician" ? "20112" : "20011";
+    const range = buildStatOptionRange(optionCode, statOp, statPct);
+    if (!range) return [];
+    return [{ itemCategory: "EQUIPMENT_WEAPON", option: `${range},20301:2:3` }];
+  }
+
+  const queries: SpotlightGroupedQuerySpec[] = [];
+  for (const cat of ["EQUIPMENT_ARMOUR", "EQUIPMENT_ACCESSORY"]) {
+    for (const stat of SPOTLIGHT_JOBS[job].stats) {
+      const option = buildStatOptionRange(stat.optionCode, statOp, statPct);
+      if (option) queries.push({ itemCategory: cat, option });
+    }
+  }
+  return queries;
+}
+
+/**
+ * Returns true when a custom (op, threshold) rule is strictly covered by the default
+ * `gte:defaultThreshold` superset, allowing Cron to warm the default web UI cache and
+ * filter in-memory for Discord push in a single scan.
+ */
+export function isCoveredByDefaultSuperset(
+  job: SpotlightJobId,
+  slot: SpotlightSlot,
+  op: SpotlightStatOp,
+  threshold: number,
+): boolean {
+  const def = defaultSpotlightThreshold(job, slot);
+  if (op === "gte") return threshold >= def;
+  if (op === "gt") return threshold + 1 >= def;
+  if (op === "eq") return threshold >= def;
+  return false;
+}
+
 export function filterSpotlightSuperset(
   superset: SpotlightResponse,
   targetOp: SpotlightStatOp,

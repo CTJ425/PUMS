@@ -1,7 +1,11 @@
 import type { WatchlistItem } from "../../../../shared/types.ts";
-import { verifySameOrigin, verifyWatchlistWriteAuth } from "../../_lib/discordAuth.ts";
 import { jsonResponse, type PagesEnv } from "../../_lib/upstream.ts";
-import { isSupabaseConfigured, supabaseFetch } from "../../_lib/supabase.ts";
+import {
+  isSupabaseConfigured,
+  supabaseFetch,
+  verifySameOrigin,
+  verifyWatchlistWriteKey,
+} from "../../_lib/supabase.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_TARGET_PRICE = 9_000_000_000_000;
@@ -19,12 +23,9 @@ export const onRequestPatch: PagesFunction<PagesEnv> = async ({
     return jsonResponse({ error: "Invalid watchlist ID" }, 400);
   }
 
-  const auth = await verifyWatchlistWriteAuth(request, env);
+  const auth = await verifyWatchlistWriteKey(request, env);
   if (!auth.ok) {
-    return jsonResponse(
-      { error: auth.reason, requiresAuth: Boolean(auth.requiresDiscordAuth) },
-      auth.status,
-    );
+    return jsonResponse({ error: auth.reason }, auth.status);
   }
   if (!isSupabaseConfigured(env)) {
     return jsonResponse({ error: "Supabase is not configured" }, 503);
@@ -91,12 +92,9 @@ export const onRequestDelete: PagesFunction<PagesEnv> = async ({
     return jsonResponse({ error: "Invalid watchlist ID" }, 400);
   }
 
-  const auth = await verifyWatchlistWriteAuth(request, env);
+  const auth = await verifyWatchlistWriteKey(request, env);
   if (!auth.ok) {
-    return jsonResponse(
-      { error: auth.reason, requiresAuth: Boolean(auth.requiresDiscordAuth) },
-      auth.status,
-    );
+    return jsonResponse({ error: auth.reason }, auth.status);
   }
   if (!isSupabaseConfigured(env)) {
     return jsonResponse({ error: "Supabase is not configured" }, 503);

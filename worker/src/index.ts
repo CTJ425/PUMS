@@ -3,6 +3,15 @@ import {
   evaluatePriceAlertDecision,
 } from "../../shared/discord.ts";
 import {
+  buildSpotlightDiscordEmbeds,
+  classifyDiscordError,
+  compactKoKey,
+  pickNextScanTarget,
+  resolveJobWebhookTarget,
+  selectDealsToPush,
+  type DiscordPushHistoryEntry,
+} from "../../shared/discordPush.ts";
+import {
   buildItemOptionExtraParams,
   decodePotentials,
   matchesTargetExtra,
@@ -12,18 +21,23 @@ import { canonicalizeItemKey, floor5MinBucket } from "../../shared/itemKey.ts";
 import {
   SPOTLIGHT_JOBS,
   SPOTLIGHT_JOB_ORDER,
+  buildSpotlightGroupedQueries,
   buildSpotlightScopeKey,
   defaultSpotlightThreshold,
   evaluateSpotlightVariant,
+  filterSpotlightSuperset,
+  isCoveredByDefaultSuperset,
   matchesJobRequirement,
   type SpotlightJobId,
   type SpotlightResponse,
   type SpotlightSlot,
+  type SpotlightStatOp,
   type SpotlightVariant,
 } from "../../shared/spotlight.ts";
 import type {
   GroupedItem,
   MarketStatus,
+  NameLocaleDictionary,
   PagedResponse,
   SellerListing,
   UpstreamEnvelope,
@@ -35,21 +49,65 @@ export interface CronEnv {
   SUPABASE_SERVICE_ROLE_KEY: string;
   UPSTREAM_RELAY_URL?: string;
   UPSTREAM_RELAY_SECRET?: string;
-  /** Optional dedicated 32+ char key for decrypting Discord Webhook URLs (falls back to DISCORD_SESSION_SECRET) */
+  /** Dedicated 32+ char key matching Pages WEBHOOK_ENCRYPTION_KEY for AES-GCM decryption */
   WEBHOOK_ENCRYPTION_KEY?: string;
-  /** Same 32+ char secret as Pages DISCORD_SESSION_SECRET to decrypt per-user Discord Webhook URLs */
-  DISCORD_SESSION_SECRET?: string;
   /** Optional public URL of the PUMS web app (e.g. https://pums.pages.dev) for Discord Embed links/icons */
   PUBLIC_APP_URL?: string;
+}
+
+interface DiscordPushConfigRow {
+  id: string;
+  default_webhook_url_enc: string | null;
+  enabled: boolean;
+  cooldown_minutes: number;
+  top_n: number;
+}
+
+interface DiscordJobRuleRow {
+  job_id: SpotlightJobId;
+  enabled: boolean;
+  webhook_url_enc: string | null;
+  thread_id: string | null;
+  push_weapon: boolean;
+  weapon_op: SpotlightStatOp;
+  weapon_threshold: number;
+  weapon_max_price: number | null;
+  push_armour: boolean;
+  armour_op: SpotlightStatOp;
+  armour_threshold: number;
+  armour_max_price: number | null;
+  last_weapon_scanned_at: string | null;
+  last_armour_scanned_at: string | null;
+}
+
+interface DiscordPushHistoryRow {
+  variant_id: string;
+  last_pushed_price: number;
+  last_pushed_at: string;
+}
+
+interface BenchmarkCacheRow {
+  item_key: string;
+  avg_price_30d: number | null;
+}
+
+interface PendingWatchlistAlert {
+  item: WatchlistItem;
+  minPrice: number;
+  onSaleCount: number;
+  hasMore: boolean;
 }
 
 const UPSTREAM_HOST = "https://rebirth-maple.com";
 const UPSTREAM_BASE = `${UPSTREAM_HOST}/api/marketplace`;
 const UPSTREAM_UA = "PUMS-Market-Companion/1.0";
-const MAX_ITEMS_PER_RUN = 20;
+const MAX_WATCHLIST_ITEMS_DEFAULT = 20;
+const MAX_WATCHLIST_ITEMS_WITH_PUSH = 10;
+const SUBREQUEST_HARD_CAP = 44;
 const REQUEST_SPACING_MS = 400;
 const RETENTION_DAYS = 30;
 const BENCHMARK_CACHE_RETENTION_DAYS = 7;
+const LOCALE_CACHE_TTL_MS = 6 * 3600 * 1000;
 
 const SPOTLIGHT_PRESETS: ReadonlyArray<{ job: SpotlightJobId; slot: SpotlightSlot }> =
   SPOTLIGHT_JOB_ORDER.flatMap((job) => [
@@ -57,7 +115,27 @@ const SPOTLIGHT_PRESETS: ReadonlyArray<{ job: SpotlightJobId; slot: SpotlightSlo
     { job, slot: "armour_accessory" as const },
   ]);
 
+let cachedLocaleMap: Map<string, string> | null = null;
+let cachedLocaleFetchedAt = 0;
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+class SubrequestBudget {
+  used = 0;
+  readonly limit: number;
+  constructor(limit = SUBREQUEST_HARD_CAP) {
+    this.limit = limit;
+  }
+  remaining(): number {
+    return Math.max(0, this.limit - this.used);
+  }
+  consume(count = 1): void {
+    this.used += count;
+  }
+  canSpend(count = 1): boolean {
+    return this.used + count <= this.limit;
+  }
+}
 
 function isRelayFallbackStatus(status: number): boolean {
   return (
@@ -71,8 +149,28 @@ function isRelayFallbackStatus(status: number): boolean {
   );
 }
 
+function supabaseHeaders(env: CronEnv): Record<string, string> {
+  const key = env.SUPABASE_SERVICE_ROLE_KEY.trim();
+  return {
+    apikey: key,
+    ...(key.startsWith("sb_") ? {} : { Authorization: `Bearer ${key}` }),
+    "Content-Type": "application/json",
+  };
+}
+
+function escapePostgrestInToken(val: string): string {
+  return `"${val.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+function formatMesoZh(val: number): string {
+  if (val >= 1e8) return `${(val / 1e8).toFixed(2).replace(/\.?0+$/, "")} 億`;
+  if (val >= 1e4) return `${(val / 1e4).toFixed(1).replace(/\.0$/, "")} 萬`;
+  return val.toLocaleString("en-US");
+}
+
 async function fetchJson<T>(
   url: string,
+  budget: SubrequestBudget,
   init?: RequestInit,
   env?: CronEnv,
 ): Promise<{
@@ -80,6 +178,10 @@ async function fetchJson<T>(
   status: number;
   data: T | null;
 }> {
+  if (!budget.canSpend(1)) {
+    return { ok: false, status: 0, data: null };
+  }
+
   const relayBase = env?.UPSTREAM_RELAY_URL?.trim().replace(/\/+$/, "");
   if (relayBase && url.startsWith(UPSTREAM_HOST)) {
     const relayUrl = `${relayBase}${url.slice(UPSTREAM_HOST.length)}`;
@@ -87,6 +189,7 @@ async function fetchJson<T>(
     const secret = env?.UPSTREAM_RELAY_SECRET?.trim();
     if (secret) relayHeaders.set("X-Relay-Secret", secret);
     try {
+      budget.consume(1);
       const rRes = await fetch(relayUrl, {
         ...init,
         headers: relayHeaders,
@@ -101,71 +204,132 @@ async function fetchJson<T>(
     } catch {
       // Relay unreachable — fall back to direct upstream
     }
+    if (!budget.canSpend(1)) {
+      return { ok: false, status: 0, data: null };
+    }
   }
 
   let res: Response;
   try {
+    budget.consume(1);
     res = await fetch(url, {
       ...init,
       signal: init?.signal ?? AbortSignal.timeout(8000),
     });
   } catch {
-    return { ok: false, status: 502, data: null };
+    return { ok: false, status: 0, data: null };
   }
-  if (!res.ok) return { ok: false, status: res.status, data: null };
+  if (!res.ok) {
+    return { ok: false, status: res.status, data: null };
+  }
   try {
     return { ok: true, status: res.status, data: (await res.json()) as T };
   } catch {
-    return { ok: false, status: 502, data: null };
+    return { ok: false, status: res.status, data: null };
   }
 }
 
-function supabaseHeaders(env: CronEnv): Record<string, string> {
-  const key = (env.SUPABASE_SERVICE_ROLE_KEY ?? "").trim();
-  const headers: Record<string, string> = {
-    apikey: key,
-    "Content-Type": "application/json",
-  };
-  if (!key.startsWith("sb_")) {
-    headers.Authorization = `Bearer ${key}`;
-  }
-  return headers;
-}
-
-/**
- * Pre-warm 1 default Spotlight preset per 5-minute run into Supabase `spotlight_snapshots`
- * so interactive Spotlight views read from DB in <50ms with 0 upstream fan-out.
- */
-async function prewarmOneSpotlightPreset(
+async function loadZhTwLocaleMap(
   env: CronEnv,
-  now: Date,
-): Promise<{ scopeKey: string; matches: number; skipped?: string }> {
-  const slotIndex = Math.floor(now.getTime() / (5 * 60 * 1000)) % SPOTLIGHT_PRESETS.length;
-  const preset = SPOTLIGHT_PRESETS[slotIndex];
-  const { job, slot } = preset;
-  const statOp = "gte" as const;
-  const statPct = defaultSpotlightThreshold(job, slot);
-  const scopeKey = buildSpotlightScopeKey(job, slot, statOp, statPct);
+  budget: SubrequestBudget,
+  nowMs: number,
+): Promise<Map<string, string>> {
+  if (cachedLocaleMap && nowMs - cachedLocaleFetchedAt < LOCALE_CACHE_TTL_MS) {
+    return cachedLocaleMap;
+  }
+  if (!budget.canSpend(1)) {
+    return cachedLocaleMap ?? new Map();
+  }
 
-  const queries: Array<{ itemCategory: string; option: string }> =
-    slot === "weapon"
-      ? [
-          {
-            itemCategory: "EQUIPMENT_WEAPON",
-            option: `${job === "magician" ? "20112" : "20011"}:${statPct}:,20301:2:3`,
-          },
-        ]
-      : ["EQUIPMENT_ARMOUR", "EQUIPMENT_ACCESSORY"].flatMap((itemCategory) =>
-          SPOTLIGHT_JOBS[job].stats.map((stat) => ({
-            itemCategory,
-            option: `${stat.optionCode}:${statPct}:`,
-          })),
-        );
+  const publicBase = env.PUBLIC_APP_URL?.trim().replace(/\/+$/, "");
+  const targetUrl = publicBase
+    ? `${publicBase}/api/dict/name-locale`
+    : `${UPSTREAM_HOST}/gameinfo/name-locale.json`;
+
+  const res = await fetchJson<NameLocaleDictionary>(
+    targetUrl,
+    budget,
+    { headers: { Accept: "application/json", "User-Agent": UPSTREAM_UA } },
+    publicBase ? undefined : env,
+  );
+  if (res.ok && res.data && typeof res.data === "object") {
+    const map = new Map<string, string>();
+    for (const entry of Object.values(res.data)) {
+      if (entry?.ko && entry?.zhTw) {
+        map.set(compactKoKey(entry.ko), entry.zhTw);
+      }
+    }
+    cachedLocaleMap = map;
+    cachedLocaleFetchedAt = nowMs;
+    return map;
+  }
+  return cachedLocaleMap ?? new Map();
+}
+
+async function postToDiscordWebhook(
+  webhookUrl: string,
+  payload: Record<string, unknown>,
+  budget: SubrequestBudget,
+): Promise<{ ok: boolean; status: number; bodyText: string }> {
+  if (!budget.canSpend(1)) {
+    return { ok: false, status: 0, bodyText: "budget_exhausted" };
+  }
+
+  const sendOnce = async () => {
+    budget.consume(1);
+    return fetch(webhookUrl, {
+      method: "POST",
+      redirect: "error",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8000),
+    });
+  };
+
+  try {
+    let res = await sendOnce();
+    if (res.status === 429 && budget.canSpend(1)) {
+      const retryAfterSec = Number(res.headers.get("Retry-After") ?? "0");
+      if (Number.isFinite(retryAfterSec) && retryAfterSec > 0 && retryAfterSec <= 2) {
+        await sleep(Math.ceil(retryAfterSec * 1000));
+        res = await sendOnce();
+      }
+    }
+    const bodyText = res.ok ? "" : await res.text().catch(() => "");
+    return { ok: res.ok, status: res.status, bodyText };
+  } catch {
+    return { ok: false, status: 0, bodyText: "network_error" };
+  }
+}
+
+async function scanSpotlightVariants(params: {
+  env: CronEnv;
+  budget: SubrequestBudget;
+  job: SpotlightJobId;
+  slot: SpotlightSlot;
+  statOp: SpotlightStatOp;
+  statPct: number;
+  reservedAfterScan: number;
+  now: Date;
+}): Promise<{
+  ok: true;
+  response: SpotlightResponse;
+  scopeKey: string;
+} | { ok: false; skipped: string; scopeKey: string }> {
+  const { env, budget, job, slot, statOp, statPct, reservedAfterScan, now } = params;
+  const scopeKey = buildSpotlightScopeKey(job, slot, statOp, statPct);
+  const queries = buildSpotlightGroupedQueries(job, slot, statOp, statPct);
+  if (queries.length === 0) {
+    return { ok: false, skipped: "empty_query_spec", scopeKey };
+  }
 
   const candidateMap = new Map<string, { base: GroupedItem; options: Set<string> }>();
   let groupedSucceeded = 0;
 
   for (let i = 0; i < queries.length; i++) {
+    if (!budget.canSpend(1 + reservedAfterScan)) {
+      return { ok: false, skipped: "budget_exhausted_grouped", scopeKey };
+    }
     if (i > 0) await sleep(REQUEST_SPACING_MS);
     const spec = queries[i];
     const qs = new URLSearchParams({
@@ -176,11 +340,12 @@ async function prewarmOneSpotlightPreset(
     });
     const res = await fetchJson<UpstreamEnvelope<PagedResponse<GroupedItem>>>(
       `${UPSTREAM_BASE}/items/grouped?${qs.toString()}`,
+      budget,
       { headers: { Accept: "application/json", "User-Agent": UPSTREAM_UA } },
       env,
     );
     if (res.status === 403 || res.status === 429 || res.status === 503) {
-      return { scopeKey, matches: 0, skipped: `rate_limited_${res.status}` };
+      return { ok: false, skipped: `rate_limited_${res.status}`, scopeKey };
     }
     if (!res.ok || res.data?.code !== "SUCCESS") continue;
     groupedSucceeded += 1;
@@ -198,13 +363,17 @@ async function prewarmOneSpotlightPreset(
   }
 
   if (groupedSucceeded === 0) {
-    return { scopeKey, matches: 0, skipped: "grouped_all_failed" };
+    return { ok: false, skipped: "grouped_all_failed", scopeKey };
   }
 
   const sortedCandidates = [...candidateMap.values()].sort(
     (a, b) => a.base.minPrice - b.base.minPrice,
   );
-  const maxCandidates = job === "magician" && slot === "weapon" ? 12 : 10;
+  const defaultMax = job === "magician" && slot === "weapon" ? 12 : 10;
+  const maxCandidates = Math.min(
+    defaultMax,
+    Math.max(0, budget.remaining() - reservedAfterScan),
+  );
   const picked = sortedCandidates.slice(0, maxCandidates);
   const variantMap = new Map<string, SpotlightVariant>();
   let transientFailures = 0;
@@ -223,16 +392,17 @@ async function prewarmOneSpotlightPreset(
 
     const res = await fetchJson<UpstreamEnvelope<PagedResponse<GroupedItem>>>(
       `${UPSTREAM_BASE}/items/grouped/options?${qs.toString()}`,
+      budget,
       { headers: { Accept: "application/json", "User-Agent": UPSTREAM_UA } },
       env,
     );
     if (res.status === 403 || res.status === 429 || res.status === 503) {
-      return { scopeKey, matches: 0, skipped: `options_rate_limited_${res.status}` };
+      return { ok: false, skipped: `options_rate_limited_${res.status}`, scopeKey };
     }
     if (!res.ok || res.data?.code !== "SUCCESS") {
       transientFailures += 1;
       if (transientFailures > 1) {
-        return { scopeKey, matches: 0, skipped: `options_aborted_${res.status}` };
+        return { ok: false, skipped: `options_aborted_${res.status}`, scopeKey };
       }
       continue;
     }
@@ -282,76 +452,35 @@ async function prewarmOneSpotlightPreset(
     (a, b) => a.minPrice - b.minPrice || b.onSaleCount - a.onSaleCount,
   );
   const fetchedAt = now.toISOString();
-  const payload: SpotlightResponse = {
-    job,
-    slot,
-    statOp,
-    statPct,
-    fetchedAt,
-    totalMatches: variants.length,
-    truncated: sortedCandidates.length > maxCandidates,
-    candidatesScanned: picked.length,
-    variants,
+  return {
+    ok: true,
+    scopeKey,
+    response: {
+      job,
+      slot,
+      statOp,
+      statPct,
+      fetchedAt,
+      totalMatches: variants.length,
+      truncated: sortedCandidates.length > picked.length,
+      candidatesScanned: picked.length,
+      variants,
+    },
   };
-
-  const baseDb = env.SUPABASE_URL.trim().replace(/\/+$/, "");
-  const upsertRes = await fetch(`${baseDb}/rest/v1/spotlight_snapshots?on_conflict=scope_key`, {
-    method: "POST",
-    headers: { ...supabaseHeaders(env), Prefer: "resolution=merge-duplicates,return=minimal" },
-    body: JSON.stringify({ scope_key: scopeKey, payload, fetched_at: fetchedAt }),
-  });
-  if (!upsertRes.ok) {
-    const errBody = await upsertRes.text().catch(() => "");
-    console.error(`[cron] spotlight upsert failed (${upsertRes.status}): ${errBody.slice(0, 300)}`);
-    return { scopeKey, matches: variants.length, skipped: `db_upsert_${upsertRes.status}` };
-  }
-  return { scopeKey, matches: variants.length };
 }
 
-interface DiscordWebhookSecretRow {
-  id: string;
-  webhook_url_enc: string;
-  enabled: boolean;
-  verified_at: string | null;
-}
-
-interface PendingAlert {
-  item: WatchlistItem;
-  minPrice: number;
-  onSaleCount: number;
-  hasMore: boolean;
-}
-
-function formatMesoZh(val: number): string {
-  if (val >= 1e8) return `${(val / 1e8).toFixed(2).replace(/\.?0+$/, "")} 億`;
-  if (val >= 1e4) return `${(val / 1e4).toFixed(1).replace(/\.0$/, "")} 萬`;
-  return val.toLocaleString("en-US");
-}
-
-async function dispatchSharedDiscordAlerts(
-  env: CronEnv,
-  baseDb: string,
-  dbHeaders: Record<string, string>,
-  alerts: PendingAlert[],
-  nowIso: string,
-): Promise<{ webhooksSent: number; alertsDelivered: number }> {
-  const secret = env.WEBHOOK_ENCRYPTION_KEY?.trim() || env.DISCORD_SESSION_SECRET?.trim();
-  if (!secret || alerts.length === 0) {
-    return { webhooksSent: 0, alertsDelivered: 0 };
-  }
-
-  const whRes = await fetchJson<DiscordWebhookSecretRow[]>(
-    `${baseDb}/rest/v1/discord_webhooks?select=id,webhook_url_enc,enabled,verified_at&id=eq.default&enabled=eq.true&verified_at=not.is.null&limit=1`,
-    { headers: dbHeaders },
-  );
-  const row = whRes.ok ? whRes.data?.[0] : null;
-  if (!row) {
-    return { webhooksSent: 0, alertsDelivered: 0 };
-  }
-
-  const webhookUrl = await decryptSecret(row.webhook_url_enc, secret);
-  if (!webhookUrl) {
-    return { webhooksSent: 0, alertsDelivered: 0 };
+async function dispatchWatchlistDiscordAlerts(params: {
+  env: CronEnv;
+  baseDb: string;
+  dbHeaders: Record<string, string>;
+  defaultWebhookUrl: string | null;
+  alerts: PendingWatchlistAlert[];
+  budget: SubrequestBudget;
+  nowIso: string;
+}): Promise<number> {
+  const { env, baseDb, dbHeaders, defaultWebhookUrl, alerts, budget, nowIso } = params;
+  if (!defaultWebhookUrl || alerts.length === 0 || !budget.canSpend(2)) {
+    return 0;
   }
 
   const publicUrl = env.PUBLIC_APP_URL?.trim().replace(/\/+$/, "") || "";
@@ -380,7 +509,7 @@ async function dispatchSharedDiscordAlerts(
 
     const fileParam = encodeURIComponent(`${item.item_name_ko}.png`);
     const embed: Record<string, unknown> = {
-      title: `🔔 低價達標：${displayName}`,
+      title: `🔔 追蹤清單低價達標：${displayName}`,
       color: 0x15803d,
       fields,
       thumbnail: {
@@ -396,47 +525,16 @@ async function dispatchSharedDiscordAlerts(
     return embed;
   });
 
-  const sendOnce = () =>
-    fetch(webhookUrl, {
-      method: "POST",
-      redirect: "error",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        username: "PUMS 交易所低價提醒",
-        embeds,
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
-
-  let res: Response;
-  try {
-    res = await sendOnce();
-    if (res.status === 429) {
-      const retryAfterSec = Number(res.headers.get("Retry-After") ?? "0");
-      if (Number.isFinite(retryAfterSec) && retryAfterSec > 0 && retryAfterSec <= 2) {
-        await sleep(Math.ceil(retryAfterSec * 1000));
-        res = await sendOnce();
-      }
-    }
-  } catch {
-    return { webhooksSent: 0, alertsDelivered: 0 };
+  const postRes = await postToDiscordWebhook(
+    defaultWebhookUrl,
+    { username: "PUMS 交易所低價提醒", embeds },
+    budget,
+  );
+  if (!postRes.ok) {
+    return 0;
   }
 
-  if (res.status === 401 || res.status === 404) {
-    await fetch(`${baseDb}/rest/v1/discord_webhooks?id=eq.default`, {
-      method: "PATCH",
-      headers: dbHeaders,
-      body: JSON.stringify({ enabled: false, invalid_reason: `discord_http_${res.status}` }),
-    }).catch(() => {});
-    return { webhooksSent: 0, alertsDelivered: 0 };
-  }
-
-  if (!res.ok) {
-    return { webhooksSent: 0, alertsDelivered: 0 };
-  }
-
-  // Single bulk upsert for all delivered alerts (1 subrequest total)
-  const deliveredRowsToUpdate = batch.map((alerted) => ({
+  const rowsToUpdate = batch.map((alerted) => ({
     id: alerted.item.id,
     item_key: alerted.item.item_key,
     item_code: alerted.item.item_code,
@@ -452,18 +550,15 @@ async function dispatchSharedDiscordAlerts(
     last_alerted_price: alerted.minPrice,
   }));
 
-  const bulkRes = await fetch(`${baseDb}/rest/v1/watchlist_items?on_conflict=id`, {
-    method: "POST",
-    headers: { ...dbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
-    body: JSON.stringify(deliveredRowsToUpdate),
-  });
-  if (!bulkRes.ok) {
-    console.error(
-      `[cron] Failed to persist alert state (${bulkRes.status}): ${await bulkRes.text().catch(() => "")}`,
-    );
+  if (budget.canSpend(1)) {
+    budget.consume(1);
+    await fetch(`${baseDb}/rest/v1/watchlist_items?on_conflict=id`, {
+      method: "POST",
+      headers: { ...dbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify(rowsToUpdate),
+    }).catch(() => {});
   }
-
-  return { webhooksSent: 1, alertsDelivered: batch.length };
+  return batch.length;
 }
 
 export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<{
@@ -471,7 +566,9 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
   attempted: number;
   written: number;
   pruned: boolean;
-  alertsDelivered?: number;
+  watchlistAlertsDelivered?: number;
+  spotlightDealsPushed?: number;
+  subrequestsUsed?: number;
   spotlight?: { scopeKey: string; matches: number; skipped?: string };
 }> {
   const supabaseUrl = env.SUPABASE_URL?.trim();
@@ -482,64 +579,131 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
 
   const baseDb = supabaseUrl.replace(/\/+$/, "");
   const dbHeaders = supabaseHeaders(env);
+  const budget = new SubrequestBudget(SUBREQUEST_HARD_CAP);
+  const nowIso = now.toISOString();
+  const nowMs = now.getTime();
 
-  // Daily retention cleanup at 00:00–00:09 UTC (runs even if market is closed or watchlist empty)
+  // Daily retention cleanup at 00:00–00:09 UTC
   let pruned = false;
   if (now.getUTCHours() === 0 && now.getUTCMinutes() < 10) {
-    const cutoff = new Date(now.getTime() - RETENTION_DAYS * 86400 * 1000).toISOString();
+    const cutoff = new Date(nowMs - RETENTION_DAYS * 86400 * 1000).toISOString();
+    budget.consume(1);
     const pruneRes = await fetch(
       `${baseDb}/rest/v1/price_snapshots?captured_at=lt.${encodeURIComponent(cutoff)}`,
       { method: "DELETE", headers: dbHeaders },
     );
-    if (!pruneRes.ok) {
-      console.error(`[cron] Retention DELETE failed (${pruneRes.status}): ${await pruneRes.text()}`);
-    } else {
-      pruned = true;
-    }
+    if (pruneRes.ok) pruned = true;
 
-    // Also prune stale benchmark_cache rows (> 7 days)
     const benchCutoff = new Date(
-      now.getTime() - BENCHMARK_CACHE_RETENTION_DAYS * 86400 * 1000,
+      nowMs - BENCHMARK_CACHE_RETENTION_DAYS * 86400 * 1000,
     ).toISOString();
+    budget.consume(1);
     await fetch(
       `${baseDb}/rest/v1/benchmark_cache?updated_at=lt.${encodeURIComponent(benchCutoff)}`,
       { method: "DELETE", headers: dbHeaders },
     ).catch(() => {});
+
+    budget.consume(1);
+    await fetch(
+      `${baseDb}/rest/v1/discord_push_history?last_pushed_at=lt.${encodeURIComponent(cutoff)}`,
+      { method: "DELETE", headers: dbHeaders },
+    ).catch(() => {});
   }
 
-  // 1. Check upstream market maintenance status (1 subrequest)
+  // 1. Check upstream market maintenance status
   const statusRes = await fetchJson<UpstreamEnvelope<MarketStatus>>(
     `${UPSTREAM_BASE}/status`,
+    budget,
     { headers: { Accept: "application/json", "User-Agent": UPSTREAM_UA } },
     env,
   );
   if (!statusRes.ok || statusRes.data?.code !== "SUCCESS") {
-    return { skippedReason: `status_error_${statusRes.status}`, attempted: 0, written: 0, pruned };
+    return {
+      skippedReason: `status_error_${statusRes.status}`,
+      attempted: 0,
+      written: 0,
+      pruned,
+      subrequestsUsed: budget.used,
+    };
   }
   if (statusRes.data.data.closed) {
-    return { skippedReason: "market_closed", attempted: 0, written: 0, pruned };
+    return {
+      skippedReason: "market_closed",
+      attempted: 0,
+      written: 0,
+      pruned,
+      subrequestsUsed: budget.used,
+    };
   }
 
-  // 2. Bulk read <= 20 oldest-synced active watchlist items (1 subrequest)
+  // 2. Read Discord Spotlight push config & job rules (2 subrequests)
+  const [pushCfgRes, pushRulesRes] = await Promise.all([
+    fetchJson<DiscordPushConfigRow[]>(
+      `${baseDb}/rest/v1/discord_push_config?select=*&id=eq.default&limit=1`,
+      budget,
+      { headers: dbHeaders },
+    ),
+    fetchJson<DiscordJobRuleRow[]>(
+      `${baseDb}/rest/v1/discord_job_rules?select=*`,
+      budget,
+      { headers: dbHeaders },
+    ),
+  ]);
+  const pushCfg = pushCfgRes.ok ? (pushCfgRes.data?.[0] ?? null) : null;
+  const pushRules = pushRulesRes.ok ? (pushRulesRes.data ?? []) : [];
+  const encKey = env.WEBHOOK_ENCRYPTION_KEY?.trim() || null;
+  const defaultWebhookUrl =
+    encKey && pushCfg?.default_webhook_url_enc
+      ? await decryptSecret(pushCfg.default_webhook_url_enc, encKey)
+      : null;
+
+  const nextPushTarget =
+    pushCfg?.enabled && encKey
+      ? pickNextScanTarget(
+          pushRules.map((r) => ({
+            jobId: r.job_id,
+            enabled: r.enabled,
+            hasWebhook: Boolean(r.webhook_url_enc),
+            pushWeapon: r.push_weapon,
+            pushArmour: r.push_armour,
+            lastWeaponScannedAt: r.last_weapon_scanned_at,
+            lastArmourScannedAt: r.last_armour_scanned_at,
+          })),
+          Boolean(defaultWebhookUrl),
+        )
+      : null;
+
+  // Cap watchlist items per run to 10 when Spotlight push is active so Spotlight is never starved
+  const watchlistLimit = nextPushTarget
+    ? MAX_WATCHLIST_ITEMS_WITH_PUSH
+    : MAX_WATCHLIST_ITEMS_DEFAULT;
+
+  // 3. Bulk read oldest-synced active watchlist items
   const wlRes = await fetchJson<WatchlistItem[]>(
-    `${baseDb}/rest/v1/watchlist_items?select=*&is_active=eq.true&order=last_synced_at.asc.nullsfirst&limit=${MAX_ITEMS_PER_RUN}`,
+    `${baseDb}/rest/v1/watchlist_items?select=*&is_active=eq.true&order=last_synced_at.asc.nullsfirst&limit=${watchlistLimit}`,
+    budget,
     { headers: dbHeaders },
   );
   if (!wlRes.ok) {
-    return { skippedReason: `watchlist_read_error_${wlRes.status}`, attempted: 0, written: 0, pruned };
+    return {
+      skippedReason: `watchlist_read_error_${wlRes.status}`,
+      attempted: 0,
+      written: 0,
+      pruned,
+      subrequestsUsed: budget.used,
+    };
   }
   const items = wlRes.data ?? [];
   const bucketTs = floor5MinBucket(now);
-  const nowIso = now.toISOString();
-  const nowMs = now.getTime();
   const snapshotsToInsert: Record<string, unknown>[] = [];
   const syncedIds: string[] = [];
   const rearmIds: string[] = [];
-  const triggeredAlerts: PendingAlert[] = [];
+  const triggeredWatchlistAlerts: PendingWatchlistAlert[] = [];
   let hitRateLimit = false;
 
-  // 3. Poll /itemOption (PRICE_ASC) for each item with 400ms spacing (<= 20 subrequests)
+  // 4. Poll /itemOption (PRICE_ASC) for each watchlist item
   for (let idx = 0; idx < items.length; idx++) {
+    if (!budget.canSpend(4)) break;
     const item = items[idx];
     if (idx > 0) await sleep(REQUEST_SPACING_MS);
 
@@ -561,12 +725,13 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
 
     const listRes = await fetchJson<UpstreamEnvelope<PagedResponse<SellerListing>>>(
       `${UPSTREAM_BASE}/items/itemOption?${qs.toString()}`,
+      budget,
       { headers: { Accept: "application/json", "User-Agent": UPSTREAM_UA } },
       env,
     );
 
     if (listRes.status === 403 || listRes.status === 429 || listRes.status === 503) {
-      console.warn(`[cron] Stopping early on upstream status ${listRes.status}`);
+      console.warn(`[cron] Stopping watchlist early on upstream status ${listRes.status}`);
       hitRateLimit = true;
       break;
     }
@@ -614,7 +779,7 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
       nowMs,
     });
     if (decision === "trigger" && lowest) {
-      triggeredAlerts.push({
+      triggeredWatchlistAlerts.push({
         item,
         minPrice: lowest.price,
         onSaleCount: filtered.length,
@@ -625,8 +790,9 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
     }
   }
 
-  // 4. Bulk insert snapshots atomically ignoring duplicate buckets (1 subrequest)
-  if (snapshotsToInsert.length > 0) {
+  // 5. Bulk insert watchlist snapshots & update sync/rearm timestamps
+  if (snapshotsToInsert.length > 0 && budget.canSpend(1)) {
+    budget.consume(1);
     const insertRes = await fetch(
       `${baseDb}/rest/v1/price_snapshots?on_conflict=item_key,bucket_ts`,
       {
@@ -640,19 +806,16 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
     }
   }
 
-  // 5. Bulk update last_synced_at (1 subrequest) and re-arm recovered alerts (<= 1 subrequest)
-  if (syncedIds.length > 0) {
-    const idList = syncedIds.join(",");
-    const patchRes = await fetch(`${baseDb}/rest/v1/watchlist_items?id=in.(${idList})`, {
+  if (syncedIds.length > 0 && budget.canSpend(1)) {
+    budget.consume(1);
+    await fetch(`${baseDb}/rest/v1/watchlist_items?id=in.(${syncedIds.join(",")})`, {
       method: "PATCH",
       headers: dbHeaders,
       body: JSON.stringify({ last_synced_at: nowIso }),
-    });
-    if (!patchRes.ok) {
-      console.error(`[cron] Watchlist PATCH failed (${patchRes.status}): ${await patchRes.text()}`);
-    }
+    }).catch(() => {});
   }
-  if (rearmIds.length > 0) {
+  if (rearmIds.length > 0 && budget.canSpend(1)) {
+    budget.consume(1);
     await fetch(`${baseDb}/rest/v1/watchlist_items?id=in.(${rearmIds.join(",")})`, {
       method: "PATCH",
       headers: dbHeaders,
@@ -660,30 +823,254 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
     }).catch(() => {});
   }
 
-  // 6. Dispatch 1 batched Discord Webhook alert for triggered watchlist items
-  const alertResult = await dispatchSharedDiscordAlerts(
-    env,
-    baseDb,
-    dbHeaders,
-    triggeredAlerts,
-    nowIso,
-  );
+  // 6. Dispatch Watchlist target-price alerts via default Discord Webhook (if enabled)
+  const watchlistAlertsDelivered =
+    pushCfg?.enabled && defaultWebhookUrl
+      ? await dispatchWatchlistDiscordAlerts({
+          env,
+          baseDb,
+          dbHeaders,
+          defaultWebhookUrl,
+          alerts: triggeredWatchlistAlerts,
+          budget,
+          nowIso,
+        })
+      : 0;
 
-  // 7. Pre-warm 1 rotating Spotlight preset if upstream wasn't rate-limited and subrequest budget allows
+  // 7. Run Spotlight Deal Push (if enabled) or fallback 10-preset cache prewarm
   let spotlight: { scopeKey: string; matches: number; skipped?: string } | undefined;
-  if (!hitRateLimit && items.length <= 12 && alertResult.webhooksSent === 0) {
-    spotlight = await prewarmOneSpotlightPreset(env, now).catch((err) => ({
-      scopeKey: "unknown",
-      matches: 0,
-      skipped: err instanceof Error ? err.message : "error",
-    }));
+  let spotlightDealsPushed = 0;
+
+  if (!hitRateLimit && budget.canSpend(8)) {
+    if (nextPushTarget && pushCfg && encKey) {
+      const rule = pushRules.find((r) => r.job_id === nextPushTarget.jobId)!;
+      const isWeapon = nextPushTarget.slot === "weapon";
+      const ruleOp = isWeapon ? rule.weapon_op : rule.armour_op;
+      const ruleThreshold = isWeapon ? rule.weapon_threshold : rule.armour_threshold;
+      const ruleMaxPrice = isWeapon ? rule.weapon_max_price : rule.armour_max_price;
+
+      // Scan default superset when rule is covered so web UI cache stays warm in the same scan
+      const useSuperset = isCoveredByDefaultSuperset(
+        nextPushTarget.jobId,
+        nextPushTarget.slot,
+        ruleOp,
+        ruleThreshold,
+      );
+      const scanOp: SpotlightStatOp = useSuperset ? "gte" : ruleOp;
+      const scanPct = useSuperset
+        ? defaultSpotlightThreshold(nextPushTarget.jobId, nextPushTarget.slot)
+        : ruleThreshold;
+
+      // Reserve 7 subrequests: snapshot upsert + history read + benchmark read + locale + Discord POST + history upsert + rule PATCH
+      const scanRes = await scanSpotlightVariants({
+        env,
+        budget,
+        job: nextPushTarget.jobId,
+        slot: nextPushTarget.slot,
+        statOp: scanOp,
+        statPct: scanPct,
+        reservedAfterScan: 7,
+        now,
+      });
+
+      if (!scanRes.ok) {
+        spotlight = { scopeKey: scanRes.scopeKey, matches: 0, skipped: scanRes.skipped };
+      } else {
+        // Persist spotlight_snapshots cache for Web UI
+        if (budget.canSpend(1)) {
+          budget.consume(1);
+          await fetch(`${baseDb}/rest/v1/spotlight_snapshots?on_conflict=scope_key`, {
+            method: "POST",
+            headers: { ...dbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
+            body: JSON.stringify({
+              scope_key: scanRes.scopeKey,
+              payload: scanRes.response,
+              fetched_at: scanRes.response.fetchedAt,
+            }),
+          }).catch(() => {});
+        }
+
+        const effectiveResponse =
+          (useSuperset
+            ? filterSpotlightSuperset(scanRes.response, ruleOp, ruleThreshold)
+            : scanRes.response) ?? scanRes.response;
+
+        // Read dedupe history for this (job, slot)
+        const histRes = await fetchJson<DiscordPushHistoryRow[]>(
+          `${baseDb}/rest/v1/discord_push_history?select=variant_id,last_pushed_price,last_pushed_at&job_id=eq.${encodeURIComponent(nextPushTarget.jobId)}&slot=eq.${encodeURIComponent(nextPushTarget.slot)}`,
+          budget,
+          { headers: dbHeaders },
+        );
+        const historyMap = new Map<string, DiscordPushHistoryEntry>();
+        for (const h of histRes.data ?? []) {
+          historyMap.set(h.variant_id, {
+            variantId: h.variant_id,
+            lastPushedPrice: h.last_pushed_price,
+            lastPushedAt: h.last_pushed_at,
+          });
+        }
+
+        const deals = selectDealsToPush({
+          variants: effectiveResponse.variants,
+          historyByVariantId: historyMap,
+          maxPrice: ruleMaxPrice,
+          topN: pushCfg.top_n,
+          cooldownMinutes: pushCfg.cooldown_minutes,
+          nowMs,
+        });
+
+        let jobErrorPatch: string | null | undefined = undefined;
+        let disableJob = false;
+        let disableDefaultWebhook = false;
+
+        if (deals.length > 0) {
+          const jobUrl = rule.webhook_url_enc
+            ? await decryptSecret(rule.webhook_url_enc, encKey)
+            : null;
+          const target = resolveJobWebhookTarget(defaultWebhookUrl, {
+            webhookUrl: jobUrl,
+            threadId: rule.thread_id,
+          });
+
+          if (target) {
+            // Fetch 30d avg benchmarks for the <=5 selected deals
+            const avgMap = new Map<string, number | null>();
+            const inKeys = deals.map((d) => escapePostgrestInToken(d.variant.variantId)).join(",");
+            const benchRes = await fetchJson<BenchmarkCacheRow[]>(
+              `${baseDb}/rest/v1/benchmark_cache?select=item_key,avg_price_30d&item_key=in.(${encodeURIComponent(inKeys)})`,
+              budget,
+              { headers: dbHeaders },
+            );
+            for (const b of benchRes.data ?? []) {
+              avgMap.set(b.item_key, b.avg_price_30d);
+            }
+
+            // Resolve zh-TW names (cached 6h in isolate)
+            const localeMap = await loadZhTwLocaleMap(env, budget, nowMs);
+            const embeds = buildSpotlightDiscordEmbeds({
+              jobId: nextPushTarget.jobId,
+              slot: nextPushTarget.slot,
+              op: ruleOp,
+              threshold: ruleThreshold,
+              deals,
+              resolveZhTwName: (ko) => localeMap.get(compactKoKey(ko)) ?? ko,
+              avgPriceByVariantId: avgMap,
+              publicAppUrl: env.PUBLIC_APP_URL,
+              nowIso,
+            });
+
+            const postRes = await postToDiscordWebhook(
+              target.url,
+              {
+                username: `PUMS ${SPOTLIGHT_JOBS[nextPushTarget.jobId].labelZh}撿便宜快報`,
+                embeds,
+              },
+              budget,
+            );
+
+            if (postRes.ok) {
+              spotlightDealsPushed = deals.length;
+              jobErrorPatch = null;
+              if (budget.canSpend(1)) {
+                budget.consume(1);
+                await fetch(
+                  `${baseDb}/rest/v1/discord_push_history?on_conflict=job_id,slot,variant_id`,
+                  {
+                    method: "POST",
+                    headers: { ...dbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
+                    body: JSON.stringify(
+                      deals.map((d) => ({
+                        job_id: nextPushTarget.jobId,
+                        slot: nextPushTarget.slot,
+                        variant_id: d.variant.variantId,
+                        last_pushed_price: d.variant.minPrice,
+                        last_pushed_at: nowIso,
+                      })),
+                    ),
+                  },
+                ).catch(() => {});
+              }
+            } else {
+              const classified = classifyDiscordError(postRes.status, postRes.bodyText, target.via);
+              jobErrorPatch = classified.codeKey;
+              disableJob = classified.disableJob;
+              disableDefaultWebhook = classified.disableDefaultWebhook;
+            }
+          }
+        }
+
+        // Advance rotation timestamp (and persist error/disable status if any)
+        if (budget.canSpend(1)) {
+          budget.consume(1);
+          const rulePatch: Record<string, unknown> = isWeapon
+            ? { last_weapon_scanned_at: nowIso }
+            : { last_armour_scanned_at: nowIso };
+          if (jobErrorPatch !== undefined) rulePatch.last_error = jobErrorPatch;
+          if (disableJob) rulePatch.enabled = false;
+          await fetch(
+            `${baseDb}/rest/v1/discord_job_rules?job_id=eq.${encodeURIComponent(nextPushTarget.jobId)}`,
+            {
+              method: "PATCH",
+              headers: dbHeaders,
+              body: JSON.stringify(rulePatch),
+            },
+          ).catch(() => {});
+        }
+        if (disableDefaultWebhook && budget.canSpend(1)) {
+          budget.consume(1);
+          await fetch(`${baseDb}/rest/v1/discord_push_config?id=eq.default`, {
+            method: "PATCH",
+            headers: dbHeaders,
+            body: JSON.stringify({ enabled: false }),
+          }).catch(() => {});
+        }
+
+        spotlight = {
+          scopeKey: scanRes.scopeKey,
+          matches: effectiveResponse.totalMatches,
+        };
+      }
+    } else {
+      // Fallback: rotate 10 default Spotlight presets to keep Web UI warm when Discord push is off
+      const slotIdx = Math.floor(nowMs / 300_000) % SPOTLIGHT_PRESETS.length;
+      const { job, slot } = SPOTLIGHT_PRESETS[slotIdx];
+      const scanRes = await scanSpotlightVariants({
+        env,
+        budget,
+        job,
+        slot,
+        statOp: "gte",
+        statPct: defaultSpotlightThreshold(job, slot),
+        reservedAfterScan: 1,
+        now,
+      });
+      if (!scanRes.ok) {
+        spotlight = { scopeKey: scanRes.scopeKey, matches: 0, skipped: scanRes.skipped };
+      } else {
+        if (budget.canSpend(1)) {
+          budget.consume(1);
+          await fetch(`${baseDb}/rest/v1/spotlight_snapshots?on_conflict=scope_key`, {
+            method: "POST",
+            headers: { ...dbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
+            body: JSON.stringify({
+              scope_key: scanRes.scopeKey,
+              payload: scanRes.response,
+              fetched_at: scanRes.response.fetchedAt,
+            }),
+          }).catch(() => {});
+        }
+        spotlight = { scopeKey: scanRes.scopeKey, matches: scanRes.response.totalMatches };
+      }
+    }
   }
 
   return {
     attempted: items.length,
     written: snapshotsToInsert.length,
     pruned,
-    alertsDelivered: alertResult.alertsDelivered,
+    watchlistAlertsDelivered,
+    spotlightDealsPushed,
+    subrequestsUsed: budget.used,
     spotlight,
   };
 }

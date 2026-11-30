@@ -1,6 +1,6 @@
 import { canonicalizeItemKey } from "../../../shared/itemKey.ts";
 import {
-  SPOTLIGHT_JOBS,
+  buildSpotlightGroupedQueries,
   buildSpotlightScopeKey,
   clampSpotlightThreshold,
   defaultSpotlightThreshold,
@@ -44,11 +44,6 @@ const OPTIONS_GAP_MS = 220;
 
 const revalidatingScopes = new Map<string, number>();
 
-interface GroupedQuerySpec {
-  itemCategory: string;
-  option: string;
-}
-
 interface CandidateEntry {
   base: GroupedItem;
   options: Set<string>;
@@ -65,42 +60,6 @@ function buildEdgeCacheKey(
 ): Request {
   const path = `/api/market/spotlight?job=${job}&slot=${slot}&statOp=${statOp}&statPct=${statPct}`;
   return new Request(new URL(path, origin).toString(), { method: "GET" });
-}
-
-function buildStatOptionRange(optionCode: string, op: SpotlightStatOp, pct: number): string | null {
-  switch (op) {
-    case "gte":
-      return `${optionCode}:${pct}:`;
-    case "gt":
-      return `${optionCode}:${pct + 1}:`;
-    case "eq":
-      return `${optionCode}:${pct}:${pct}`;
-    case "lt":
-      return pct <= 1 ? null : `${optionCode}:1:${pct - 1}`;
-  }
-}
-
-function buildGroupedQueries(
-  job: SpotlightJobId,
-  slot: SpotlightSlot,
-  statOp: SpotlightStatOp,
-  statPct: number,
-): GroupedQuerySpec[] {
-  if (slot === "weapon") {
-    const optionCode = job === "magician" ? "20112" : "20011";
-    const range = buildStatOptionRange(optionCode, statOp, statPct);
-    if (!range) return [];
-    return [{ itemCategory: "EQUIPMENT_WEAPON", option: `${range},20301:2:3` }];
-  }
-
-  const queries: GroupedQuerySpec[] = [];
-  for (const cat of ["EQUIPMENT_ARMOUR", "EQUIPMENT_ACCESSORY"]) {
-    for (const stat of SPOTLIGHT_JOBS[job].stats) {
-      const option = buildStatOptionRange(stat.optionCode, statOp, statPct);
-      if (option) queries.push({ itemCategory: cat, option });
-    }
-  }
-  return queries;
 }
 
 function parseCachedSpotlight(raw: string | null): SpotlightResponse | null {
@@ -162,7 +121,7 @@ async function runLiveSpotlightScan(params: {
   circuitScope: CircuitScope;
 }): Promise<LiveScanResult> {
   const { job, slot, statOp, statPct, env, signal, circuitScope } = params;
-  const queries = buildGroupedQueries(job, slot, statOp, statPct);
+  const queries = buildSpotlightGroupedQueries(job, slot, statOp, statPct);
   const candidateMap = new Map<string, CandidateEntry>();
   let rateLimitedStatus: number | null = null;
 

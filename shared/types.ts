@@ -144,30 +144,6 @@ export interface WatchlistItem {
   latest_snapshot?: PriceSnapshotSummary | null;
 }
 
-export interface DiscordUser {
-  id: string;
-  username: string;
-  globalName: string | null;
-  avatarUrl: string | null;
-}
-
-export interface DiscordAuthStatus {
-  configured: boolean;
-  authenticated: boolean;
-  user: DiscordUser | null;
-  guildRestricted?: boolean;
-}
-
-export interface DiscordWebhookStatus {
-  configured: boolean;
-  verified: boolean;
-  enabled: boolean;
-  preview: string | null;
-  invalidReason: string | null;
-  pendingVerification: boolean;
-  lastVerifySentAt: string | null;
-}
-
 export interface PriceSnapshotSummary {
   id?: number;
   item_key: string;

@@ -6,6 +6,9 @@ import {
 import { canonicalizeItemKey } from "../../shared/itemKey.ts";
 import { serializeOptionQuery, type SelectedOptionFilter } from "../../shared/optionCodes.ts";
 import type {
+  DiscordPushAdminState,
+} from "../../shared/discordPush.ts";
+import type {
   SpotlightJobId,
   SpotlightResponse,
   SpotlightSlot,
@@ -15,8 +18,6 @@ import type {
   BenchmarkEntry,
   BenchmarksResponse,
   CategoriesResponse,
-  DiscordAuthStatus,
-  DiscordWebhookStatus,
   ExtraRecord,
   GameInfoItemsFile,
   GroupedItem,
@@ -245,56 +246,66 @@ export async function fetchGameInfoItems(): Promise<GameInfoItemsFile> {
 
 export async function fetchWatchlist(): Promise<{
   configured: boolean;
-  requiresAuth?: boolean;
   items: WatchlistItem[];
 }> {
   return fetchJson("/api/watchlist");
 }
 
-export async function fetchDiscordAuthStatus(): Promise<DiscordAuthStatus> {
-  return fetchJson("/api/auth/me");
+export async function fetchDiscordPushAdminState(): Promise<DiscordPushAdminState> {
+  return fetchJson("/api/admin/discord-push", {
+    headers: { "X-Watchlist-Key": getStoredWatchlistKey() },
+  });
 }
 
-export async function logoutDiscord(): Promise<void> {
-  await fetchJson("/api/auth/logout", { method: "POST" });
+export interface SaveDiscordPushPayload {
+  config: {
+    enabled: boolean;
+    defaultWebhookUrl?: string;
+    clearDefaultWebhook?: boolean;
+    cooldownMinutes: number;
+    topN: number;
+  };
+  jobs: Array<{
+    jobId: SpotlightJobId;
+    enabled: boolean;
+    webhookUrl?: string;
+    clearWebhook?: boolean;
+    threadId: string | null;
+    pushWeapon: boolean;
+    weaponOp: SpotlightStatOp;
+    weaponThreshold: number;
+    weaponMaxPrice: number | null;
+    pushArmour: boolean;
+    armourOp: SpotlightStatOp;
+    armourThreshold: number;
+    armourMaxPrice: number | null;
+  }>;
 }
 
-export async function fetchDiscordWebhookStatus(): Promise<DiscordWebhookStatus> {
-  return fetchJson("/api/notifications/webhook");
+export async function saveDiscordPushAdminState(
+  payload: SaveDiscordPushPayload,
+): Promise<DiscordPushAdminState> {
+  return fetchJson("/api/admin/discord-push", {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Watchlist-Key": getStoredWatchlistKey(),
+    },
+    body: JSON.stringify(payload),
+  });
 }
 
-export async function requestDiscordWebhookVerify(
-  webhookUrl: string,
-): Promise<DiscordWebhookStatus> {
-  return fetchJson("/api/notifications/webhook/request-verify", {
+export async function testDiscordPushJob(
+  jobId: SpotlightJobId,
+): Promise<{ ok: boolean; sentAt: string; via: "job_webhook" | "default_webhook" }> {
+  return fetchJson("/api/admin/discord-push/test", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ webhookUrl }),
+    headers: {
+      "Content-Type": "application/json",
+      "X-Watchlist-Key": getStoredWatchlistKey(),
+    },
+    body: JSON.stringify({ jobId }),
   });
-}
-
-export async function confirmDiscordWebhookVerify(
-  code: string,
-): Promise<DiscordWebhookStatus> {
-  return fetchJson("/api/notifications/webhook/confirm", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code }),
-  });
-}
-
-export async function setDiscordWebhookEnabled(
-  enabled: boolean,
-): Promise<DiscordWebhookStatus> {
-  return fetchJson("/api/notifications/webhook", {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ enabled }),
-  });
-}
-
-export async function deleteDiscordWebhook(): Promise<DiscordWebhookStatus> {
-  return fetchJson("/api/notifications/webhook", { method: "DELETE" });
 }
 
 export async function fetchWatchlistHistory(

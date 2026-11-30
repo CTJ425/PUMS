@@ -9,17 +9,9 @@ import {
   updateWatchlistItem,
 } from "../lib/api.ts";
 
-export interface UseWatchlistAuthOptions {
-  discordConfigured?: boolean;
-  discordAuthenticated?: boolean;
-  onRequireDiscordLogin?: () => void;
-}
-
-export function useWatchlist(authOpts: UseWatchlistAuthOptions = {}) {
-  const { discordConfigured = false, discordAuthenticated = false, onRequireDiscordLogin } = authOpts;
+export function useWatchlist() {
   const [items, setItems] = useState<WatchlistItem[]>([]);
   const [configured, setConfigured] = useState(true);
-  const [requiresAuth, setRequiresAuth] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -35,7 +27,6 @@ export function useWatchlist(authOpts: UseWatchlistAuthOptions = {}) {
       const res = await fetchWatchlist();
       if (seq !== reloadSeqRef.current) return;
       setConfigured(res.configured);
-      setRequiresAuth(Boolean(res.requiresAuth));
       setItems(res.items);
     } catch (err) {
       if (seq !== reloadSeqRef.current) return;
@@ -49,45 +40,30 @@ export function useWatchlist(authOpts: UseWatchlistAuthOptions = {}) {
 
   useEffect(() => {
     void reload();
-  }, [reload, discordAuthenticated]);
+  }, [reload]);
 
-  const handleAuthError = useCallback(
-    (err: unknown): boolean => {
-      const status = (err as { status?: number } | null)?.status;
-      if (status === 401 || status === 403) {
-        if (discordConfigured) {
-          setRequiresAuth(true);
-          onRequireDiscordLogin?.();
-          return true;
-        }
-        setStoredWatchlistKey("");
-        setHasWriteKey(false);
-        setAuthError(
-          status === 403 ? "密鑰驗證失敗，請確認密碼是否正確。" : "請先設定管理密鑰後再操作。",
-        );
-        setWriteKeyModalOpen(true);
-        return true;
-      }
-      return false;
-    },
-    [discordConfigured, onRequireDiscordLogin],
-  );
-
-  const ensureCanWrite = useCallback((): boolean => {
-    if (discordConfigured) {
-      if (!discordAuthenticated) {
-        onRequireDiscordLogin?.();
-        return false;
-      }
+  const handleAuthError = useCallback((err: unknown): boolean => {
+    const status = (err as { status?: number } | null)?.status;
+    if (status === 401 || status === 403) {
+      setStoredWatchlistKey("");
+      setHasWriteKey(false);
+      setAuthError(
+        status === 403 ? "密鑰驗證失敗，請確認密碼是否正確。" : "請先設定管理密鑰後再操作。",
+      );
+      setWriteKeyModalOpen(true);
       return true;
     }
+    return false;
+  }, []);
+
+  const ensureCanWrite = useCallback((): boolean => {
     if (!getStoredWatchlistKey()) {
       setAuthError(null);
       setWriteKeyModalOpen(true);
       return false;
     }
     return true;
-  }, [discordConfigured, discordAuthenticated, onRequireDiscordLogin]);
+  }, []);
 
   const saveWriteKey = useCallback((key: string) => {
     setStoredWatchlistKey(key);
@@ -158,13 +134,13 @@ export function useWatchlist(authOpts: UseWatchlistAuthOptions = {}) {
   return {
     items,
     configured,
-    requiresAuth,
     loading,
     error,
     authError,
     hasWriteKey,
     writeKeyModalOpen,
     setWriteKeyModalOpen: setWriteKeyDialogOpen,
+    handleAuthError,
     saveWriteKey,
     reload,
     addItem,
