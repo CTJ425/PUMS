@@ -32,8 +32,8 @@ export function useAdminAuth() {
     void reload();
   }, [reload]);
 
-  const login = useCallback(async (username: string, password: string) => {
-    const res = await adminLogin(username, password);
+  const login = useCallback(async (username: string, password: string, rememberMe = true) => {
+    const res = await adminLogin(username, password, rememberMe);
     setStatus({ configured: true, authenticated: true, username: res.username });
     return res;
   }, []);

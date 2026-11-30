@@ -80,6 +80,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
   // Inline Login Form State (when visiting /admin unauthenticated)
   const [loginUser, setLoginUser] = useState("");
   const [loginPass, setLoginPass] = useState("");
+  const [rememberMe, setRememberMe] = useState(true);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
@@ -173,7 +174,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
     setLoginBusy(true);
     setLoginError(null);
     try {
-      await admin.login(loginUser.trim(), loginPass);
+      await admin.login(loginUser.trim(), loginPass, rememberMe);
       setLoginPass("");
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : "登入失敗，請檢查帳號密碼。");
@@ -408,6 +409,17 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
                   className="w-full rounded-lg border px-3 py-2 text-xs"
                   style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
                 />
+              </label>
+              <label className="flex cursor-pointer select-none items-center gap-2 pt-0.5">
+                <input
+                  type="checkbox"
+                  checked={rememberMe}
+                  onChange={(e) => setRememberMe(e.target.checked)}
+                />
+                <span className="font-medium">保持登入 7 天</span>
+                <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  （未勾選則關閉瀏覽器後需重新登入）
+                </span>
               </label>
               <div
                 role="status"

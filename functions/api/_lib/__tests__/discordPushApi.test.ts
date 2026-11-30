@@ -212,7 +212,7 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
       return new Response("Not found", { status: 404 });
     });
 
-    // 1. Login succeeds and sets __Host-pums_admin_session cookie
+    // 1. Login succeeds with default rememberMe=true and sets 7-day Max-Age=604800 cookie
     const loginRes = await adminLogin(
       makeCtx(
         new Request("https://pums.pages.dev/api/admin/login", {
@@ -221,16 +221,38 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
             "Content-Type": "application/json",
             Origin: "https://pums.pages.dev",
           },
-          body: JSON.stringify({ username: "admin", password: "correct-pass" }),
+          body: JSON.stringify({ username: "admin", password: "correct-pass", rememberMe: true }),
         }),
       ),
     );
     expect(loginRes.status).toBe(200);
     const setCookie = loginRes.headers.get("Set-Cookie") ?? "";
     expect(setCookie).toContain("__Host-pums_admin_session=");
+    expect(setCookie).toContain("Max-Age=604800");
     const cookiePair = setCookie.split(";")[0];
     const rawToken = cookiePair.split("=")[1];
     expect(sessions.has(await sha256Hex(rawToken))).toBe(true);
+
+    // 1b. Login with rememberMe=false sets a browser session cookie (no Max-Age)
+    const shortLoginRes = await adminLogin(
+      makeCtx(
+        new Request("https://pums.pages.dev/api/admin/login", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Origin: "https://pums.pages.dev",
+          },
+          body: JSON.stringify({ username: "admin", password: "correct-pass", rememberMe: false }),
+        }),
+      ),
+    );
+    expect(shortLoginRes.status).toBe(200);
+    const shortSetCookie = shortLoginRes.headers.get("Set-Cookie") ?? "";
+    expect(shortSetCookie).toContain("__Host-pums_admin_session=");
+    expect(shortSetCookie).not.toContain("Max-Age=");
+    const shortCookiePair = shortSetCookie.split(";")[0];
+    const shortRawToken = shortCookiePair.split("=")[1];
+    sessions.delete(await sha256Hex(shortRawToken));
 
     // 2. /api/admin/me confirms authenticated
     const meRes = await adminMe(

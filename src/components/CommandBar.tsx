@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Bookmark, Lock, Moon, Search, ShieldCheck, Store, Sun, X } from "lucide-react";
+import { Bookmark, Moon, Search, Store, Sun, X } from "lucide-react";
 import type { SearchCandidate } from "../lib/dictionary.ts";
 import { formatMesoCompact } from "../lib/format.ts";
 
@@ -17,8 +17,6 @@ interface CommandBarProps {
   watchlistCount: number;
   watchlistOpen: boolean;
   onToggleWatchlist: () => void;
-  isAdmin: boolean;
-  onOpenAdminAction: () => void;
   theme: "system" | "light" | "dark";
   onCycleTheme: () => void;
 }
@@ -37,8 +35,6 @@ export function CommandBar({
   watchlistCount,
   watchlistOpen,
   onToggleWatchlist,
-  isAdmin,
-  onOpenAdminAction,
   theme,
   onCycleTheme,
 }: CommandBarProps) {
@@ -284,32 +280,8 @@ export function CommandBar({
           )}
         </div>
 
-        {/* Right: Admin Login/Console, Watchlist Drawer Trigger, Theme Toggle, Subtle Version Tag */}
+        {/* Right: Watchlist Drawer Trigger, Theme Toggle, Subtle Version Tag */}
         <div className="order-2 flex items-center gap-2 text-xs md:order-3">
-          <button
-            type="button"
-            onClick={onOpenAdminAction}
-            className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium transition-colors hover:bg-[var(--bg-subtle)]"
-            style={{
-              borderColor: isAdmin ? "var(--positive)" : "var(--border)",
-              backgroundColor: isAdmin ? "var(--positive-soft)" : "var(--bg-surface)",
-              color: isAdmin ? "var(--positive-ink)" : "var(--text-primary)",
-            }}
-            title={isAdmin ? "開啟管理後台（Discord 推送與效能監控）" : "管理員登入"}
-          >
-            {isAdmin ? (
-              <>
-                <ShieldCheck size={13} aria-hidden="true" />
-                <span>管理後台</span>
-              </>
-            ) : (
-              <>
-                <Lock size={13} aria-hidden="true" />
-                <span>管理員登入</span>
-              </>
-            )}
-          </button>
-
           <button
             type="button"
             onClick={onToggleWatchlist}

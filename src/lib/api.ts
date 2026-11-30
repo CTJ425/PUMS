@@ -319,11 +319,12 @@ export async function fetchAdminMe(): Promise<AdminAuthStatus> {
 export async function adminLogin(
   username: string,
   password: string,
+  rememberMe = true,
 ): Promise<{ ok: boolean; username: string }> {
   return fetchJson("/api/admin/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({ username, password, rememberMe }),
   });
 }
 

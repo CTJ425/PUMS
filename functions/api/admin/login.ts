@@ -1,6 +1,7 @@
 import { sha256Hex } from "../../../shared/discord.ts";
 import {
-  ADMIN_SESSION_TTL_SECONDS,
+  ADMIN_SESSION_REMEMBER_SECONDS,
+  ADMIN_SESSION_SHORT_SECONDS,
   buildAdminSessionCookie,
   isHttpsRequest,
   isSupabaseConfigured,
@@ -27,15 +28,20 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
     return privateJsonResponse({ error: "資料庫尚未設定，無法登入。" }, 503);
   }
 
-  let body: { username?: unknown; password?: unknown };
+  let body: { username?: unknown; password?: unknown; rememberMe?: unknown };
   try {
-    body = (await request.json()) as { username?: unknown; password?: unknown };
+    body = (await request.json()) as {
+      username?: unknown;
+      password?: unknown;
+      rememberMe?: unknown;
+    };
   } catch {
     return privateJsonResponse({ error: "Invalid JSON body" }, 400);
   }
 
   const username = typeof body.username === "string" ? body.username.trim() : "";
   const password = typeof body.password === "string" ? body.password : "";
+  const rememberMe = body.rememberMe !== false;
   if (!username || !password || username.length > 64 || password.length > 128) {
     return privateJsonResponse({ error: "請輸入管理員帳號與密碼。" }, 400);
   }
@@ -70,7 +76,8 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
   const rawBytes = crypto.getRandomValues(new Uint8Array(32));
   const token = [...rawBytes].map((b) => b.toString(16).padStart(2, "0")).join("");
   const tokenHash = await sha256Hex(token);
-  const expiresAt = new Date(Date.now() + ADMIN_SESSION_TTL_SECONDS * 1000).toISOString();
+  const ttlSeconds = rememberMe ? ADMIN_SESSION_REMEMBER_SECONDS : ADMIN_SESSION_SHORT_SECONDS;
+  const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
 
   const sessRes = await supabaseFetch<unknown>(env, "admin_sessions", {
     method: "POST",
@@ -88,8 +95,14 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
   }
 
   return privateJsonResponse(
-    { ok: true, username: result.username ?? username },
+    { ok: true, username: result.username ?? username, rememberMe },
     200,
-    { "Set-Cookie": buildAdminSessionCookie(token, isHttpsRequest(request)) },
+    {
+      "Set-Cookie": buildAdminSessionCookie(
+        token,
+        isHttpsRequest(request),
+        rememberMe ? ADMIN_SESSION_REMEMBER_SECONDS : undefined,
+      ),
+    },
   );
 };

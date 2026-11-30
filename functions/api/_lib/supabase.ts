@@ -2,7 +2,8 @@ import { sha256Hex } from "../../../shared/discord.ts";
 import type { PagesEnv } from "./upstream.ts";
 
 export const ADMIN_SESSION_COOKIE = "pums_admin_session";
-export const ADMIN_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
+export const ADMIN_SESSION_REMEMBER_SECONDS = 7 * 24 * 60 * 60; // 7 days
+export const ADMIN_SESSION_SHORT_SECONDS = 12 * 60 * 60; // 12 hours (browser session cookie)
 
 export function isSupabaseConfigured(env: PagesEnv): boolean {
   return Boolean(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY);
@@ -70,13 +71,17 @@ export function readAdminSessionToken(request: Request): string | null {
   );
 }
 
-export function buildAdminSessionCookie(token: string, secure: boolean): string {
+export function buildAdminSessionCookie(
+  token: string,
+  secure: boolean,
+  persistentMaxAgeSeconds?: number,
+): string {
   return [
     `${getSessionCookieName(secure)}=${token}`,
     "Path=/",
     "HttpOnly",
     "SameSite=Lax",
-    `Max-Age=${ADMIN_SESSION_TTL_SECONDS}`,
+    ...(persistentMaxAgeSeconds != null ? [`Max-Age=${persistentMaxAgeSeconds}`] : []),
     ...(secure ? ["Secure"] : []),
   ].join("; ");
 }

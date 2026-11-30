@@ -1,6 +1,6 @@
 # 玩樂宇宙交易所看板（Rebirth Maple Market Companion）
 
-> 目前版本：**`v0.8.1`**（修復 `/admin` 登入後無限重載迴圈 + 獨立 `/admin` 管理後台與 24h 圖表儀表板）
+> 目前版本：**`v0.8.2`**（管理員登入完全獨立至 `/admin` 並新增「保持登入 7 天」選項）
 
 整合 **繁體中文雙語詞典**、**67 項官方能力與潛能進階篩選**、**各職業重點裝備即時掃描**、**30 日歷史均價價差比較（方案 A）** 與 **5 分鐘定時低價追蹤看板** 的全端 Web 應用，部署架構採用 **Cloudflare Pages（靜態前端 + Pages Functions）**、**Cloudflare Workers Cron** 與 **Supabase（PostgreSQL）**。
 

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Bell, Lock, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
+import { Bell, RefreshCw, Trash2 } from "lucide-react";
 import type { WatchlistItem } from "../../shared/types.ts";
 import type { BilingualDictionary } from "../lib/dictionary.ts";
 import { formatMesoCompact, formatMesoExact, formatRelativeTime } from "../lib/format.ts";
@@ -10,9 +10,7 @@ interface WatchlistSidebarProps {
   items: WatchlistItem[];
   configured: boolean;
   loading: boolean;
-  isAdmin: boolean;
   dict: BilingualDictionary;
-  onOpenAdminAction: () => void;
   onRefresh: () => void;
   onSelect: (item: WatchlistItem) => void;
   onUpdateTarget: (id: string, targetPrice: number | null) => Promise<boolean>;
@@ -23,9 +21,7 @@ export function WatchlistSidebar({
   items,
   configured,
   loading,
-  isAdmin,
   dict,
-  onOpenAdminAction,
   onRefresh,
   onSelect,
   onUpdateTarget,
@@ -230,28 +226,6 @@ export function WatchlistSidebar({
           每 5 分鐘自動紀錄最低價（最多 20 筆）
         </p>
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={onOpenAdminAction}
-            className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium hover:bg-[var(--bg-subtle)]"
-            style={{
-              borderColor: isAdmin ? "var(--positive)" : "var(--border)",
-              color: isAdmin ? "var(--positive-ink)" : "var(--text-secondary)",
-            }}
-            title={isAdmin ? "開啟管理後台" : "登入管理員以編輯追蹤清單"}
-          >
-            {isAdmin ? (
-              <>
-                <ShieldCheck size={12} aria-hidden="true" />
-                <span>管理後台</span>
-              </>
-            ) : (
-              <>
-                <Lock size={12} aria-hidden="true" />
-                <span>管理員登入</span>
-              </>
-            )}
-          </button>
           <button
             type="button"
             onClick={onRefresh}

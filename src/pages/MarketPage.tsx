@@ -22,7 +22,6 @@ import {
   type SpotlightSlot,
   type SpotlightStatOp,
 } from "../../shared/spotlight.ts";
-import { AdminLoginDialog } from "../components/AdminLoginDialog.tsx";
 import { AdvancedOptionsDialog } from "../components/AdvancedOptionsDialog.tsx";
 import { CategorySidebar } from "../components/CategorySidebar.tsx";
 import { CommandBar } from "../components/CommandBar.tsx";
@@ -55,29 +54,18 @@ export function MarketPage({ onOpenAdminPage }: { onOpenAdminPage?: () => void }
   }, []);
   const market = useMarketSearch(dict, dictReady, initialSearch);
   const admin = useAdminAuth();
-  const [loginDialogOpen, setLoginDialogOpen] = useState(false);
-  const [loginPromptError, setLoginPromptError] = useState<string | null>(null);
 
-  const openLoginModal = useCallback((reason?: string) => {
-    setLoginPromptError(reason ?? null);
-    setLoginDialogOpen(true);
-  }, []);
-
-  const openAdminAction = useCallback(() => {
-    if (admin.status.authenticated) {
-      if (onOpenAdminPage) {
-        onOpenAdminPage();
-      } else {
-        window.location.href = "/admin";
-      }
+  const redirectToAdminLogin = useCallback(() => {
+    if (onOpenAdminPage) {
+      onOpenAdminPage();
     } else {
-      openLoginModal();
+      window.location.href = "/admin";
     }
-  }, [admin.status.authenticated, onOpenAdminPage, openLoginModal]);
+  }, [onOpenAdminPage]);
 
   const watchlist = useWatchlist({
     isAdmin: admin.status.authenticated,
-    onRequireLogin: openLoginModal,
+    onRequireLogin: redirectToAdminLogin,
   });
 
   const [advOpen, setAdvOpen] = useState(false);
@@ -226,13 +214,13 @@ export function MarketPage({ onOpenAdminPage }: { onOpenAdminPage?: () => void }
   }, [applyColorSchemeMeta]);
 
   useEffect(() => {
-    if (!watchlistOpen || advOpen || loginDialogOpen) return;
+    if (!watchlistOpen || advOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setWatchlistOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [watchlistOpen, advOpen, loginDialogOpen]);
+  }, [watchlistOpen, advOpen]);
 
   useEffect(() => {
     const sp = new URLSearchParams();
@@ -450,8 +438,6 @@ export function MarketPage({ onOpenAdminPage }: { onOpenAdminPage?: () => void }
         watchlistCount={watchlist.items.length}
         watchlistOpen={watchlistOpen}
         onToggleWatchlist={() => setWatchlistOpen((o) => !o)}
-        isAdmin={admin.status.authenticated}
-        onOpenAdminAction={openAdminAction}
         theme={theme}
         onCycleTheme={cycleTheme}
       />
@@ -529,9 +515,7 @@ export function MarketPage({ onOpenAdminPage }: { onOpenAdminPage?: () => void }
                 items={watchlist.items}
                 configured={watchlist.configured}
                 loading={watchlist.loading}
-                isAdmin={admin.status.authenticated}
                 dict={dict}
-                onOpenAdminAction={openAdminAction}
                 onRefresh={() => void watchlist.reload()}
                 onSelect={(wl) =>
                   setInspectTarget({
@@ -688,9 +672,7 @@ export function MarketPage({ onOpenAdminPage }: { onOpenAdminPage?: () => void }
           target={inspectTarget}
           optionFilters={viewMode === "spotlight" ? [] : market.optionFilters}
           watchlistItems={watchlist.items}
-          escapeBlocked={
-            advOpen || watchlistOpen || loginDialogOpen
-          }
+          escapeBlocked={advOpen || watchlistOpen}
           dict={dict}
           onClose={() => setInspectTarget(null)}
           onAddWatchlist={watchlist.addItem}
@@ -729,9 +711,7 @@ export function MarketPage({ onOpenAdminPage }: { onOpenAdminPage?: () => void }
                 items={watchlist.items}
                 configured={watchlist.configured}
                 loading={watchlist.loading}
-                isAdmin={admin.status.authenticated}
                 dict={dict}
-                onOpenAdminAction={openAdminAction}
                 onRefresh={() => void watchlist.reload()}
                 onSelect={(wl) => {
                   setWatchlistOpen(false);
@@ -763,19 +743,6 @@ export function MarketPage({ onOpenAdminPage }: { onOpenAdminPage?: () => void }
         }
         onClose={() => setAdvOpen(false)}
         onApply={market.setOptionFilters}
-      />
-
-      <AdminLoginDialog
-        open={loginDialogOpen}
-        initialError={loginPromptError}
-        onClose={() => {
-          setLoginDialogOpen(false);
-          setLoginPromptError(null);
-        }}
-        onLogin={async (u, p) => {
-          await admin.login(u, p);
-          setLoginPromptError(null);
-        }}
       />
 
       <MobileBottomNav
