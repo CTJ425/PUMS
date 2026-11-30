@@ -1,4 +1,6 @@
+import { CATEGORY_LABELS_ZHTW } from "./categories.ts";
 import { parseDiscordWebhookUrl } from "./discord.ts";
+import { parseEquipmentMetadata } from "./extraKeys.ts";
 import {
   SPOTLIGHT_JOBS,
   SPOTLIGHT_JOB_ORDER,
@@ -248,6 +250,28 @@ export function buildSpotlightDiscordEmbeds(params: {
     const zhName = resolveZhTwName(variant.nameKo);
     const prefix = reason === "price_drop" ? "📉 降價撿便宜" : "🔥 撿便宜快報";
     const avg30 = avgPriceByVariantId?.get(variant.variantId) ?? null;
+    const subTypeLabel = (variant.subType && CATEGORY_LABELS_ZHTW[variant.subType]) || slotLabel;
+    const meta = parseEquipmentMetadata(variant.extra);
+
+    const scrollCraftParts: string[] = [];
+    if (meta.upgradeRemaining != null) {
+      scrollCraftParts.push(`可用 ${meta.upgradeRemaining} 卷`);
+    }
+    if (meta.scrollApplied != null && meta.scrollApplied > 0) {
+      scrollCraftParts.push(`已衝 +${meta.scrollApplied}`);
+    } else if (meta.scrollAttempts != null && meta.scrollAttempts > 0) {
+      scrollCraftParts.push(`已衝 ${meta.scrollAttempts} 次`);
+    }
+    if (meta.makerGemCodes.length > 0) {
+      scrollCraftParts.push(`結晶加工 ${meta.makerGemCodes.length} 顆`);
+    } else if (meta.isCrafted) {
+      scrollCraftParts.push("已加工");
+    } else {
+      scrollCraftParts.push("未加工");
+    }
+    if (meta.refined != null) {
+      scrollCraftParts.push(`精煉 +${meta.refined}`);
+    }
 
     const priceLine =
       reason === "price_drop" && previousPrice != null
@@ -256,8 +280,10 @@ export function buildSpotlightDiscordEmbeds(params: {
 
     const fields: Array<{ name: string; value: string; inline: boolean }> = [
       { name: "目前最低價", value: priceLine, inline: true },
-      { name: "達標強度", value: `${variant.metricLabel}（門檻 ${opSym} ${threshold}）`, inline: true },
+      { name: "裝備部位", value: subTypeLabel, inline: true },
       { name: "在售件數", value: `${variant.onSaleCount} 件`, inline: true },
+      { name: "達標強度", value: `${variant.metricLabel}（門檻 ${opSym} ${threshold}）`, inline: true },
+      { name: "卷軸／加工", value: scrollCraftParts.join("・"), inline: true },
     ];
 
     if (avg30 != null && avg30 > 0) {
@@ -271,11 +297,19 @@ export function buildSpotlightDiscordEmbeds(params: {
       });
     }
 
+    if (meta.stats.length > 0) {
+      fields.push({
+        name: "基礎能力",
+        value: meta.stats.join(" / ").slice(0, 1024),
+        inline: false,
+      });
+    }
+
     if (variant.potentials.length > 0) {
       const gradeTag = variant.gradeLabel ? `[${variant.gradeLabel}] ` : "";
       fields.push({
         name: "潛能明細",
-        value: `${gradeTag}${variant.potentials.join(" / ")}`,
+        value: `${gradeTag}${variant.potentials.join(" / ")}`.slice(0, 1024),
         inline: false,
       });
     }

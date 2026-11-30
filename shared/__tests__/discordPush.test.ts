@@ -194,4 +194,55 @@ describe("discordPush pure rule engine", () => {
     expect(embeds[0].url).toBeUndefined(); // Avoids Discord 400 on relative URL
     expect((embeds[0].thumbnail as { url: string }).url).toContain("https://rebirth-maple.com/images/items/");
   });
+
+  it("includes equipment subType, scroll/crafting status, and base stats in Discord Embed fields", () => {
+    const richVariant: SpotlightVariant = {
+      ...makeVariant("v-rich", 88_000_000),
+      subType: "TwohandedSword",
+      extra: {
+        b1: "18",
+        b2: "6",
+        c1: "112",
+        e1: "5",
+        e3: "2",
+        e5: "1",
+        m1: '__json__:["4250001","4250002"]',
+        g1: "3",
+      },
+    };
+    const fallbackVariant: SpotlightVariant = {
+      ...makeVariant("v-fallback", 40_000_000),
+      subType: null,
+      extra: null,
+    };
+
+    const embeds = buildSpotlightDiscordEmbeds({
+      jobId: "warrior",
+      slot: "weapon",
+      op: "gte",
+      threshold: 28,
+      deals: [
+        { variant: richVariant, reason: "new" },
+        { variant: fallbackVariant, reason: "new" },
+      ],
+      resolveZhTwName: (ko) => ko,
+      nowIso: "2026-11-30T13:20:00.000Z",
+    });
+
+    expect(embeds).toHaveLength(2);
+    const richFields = embeds[0].fields as Array<{ name: string; value: string; inline: boolean }>;
+    expect(richFields.find((f) => f.name === "裝備部位")?.value).toBe("雙手劍");
+    expect(richFields.find((f) => f.name === "卷軸／加工")?.value).toBe(
+      "可用 2 卷・已衝 +5・結晶加工 2 顆・精煉 +1",
+    );
+    const baseStatField = richFields.find((f) => f.name === "基礎能力");
+    expect(baseStatField?.value).toContain("物攻 +112");
+    expect(baseStatField?.value).toContain("STR +18");
+    expect(baseStatField?.value).toContain("DEX +6");
+
+    const fbFields = embeds[1].fields as Array<{ name: string; value: string; inline: boolean }>;
+    expect(fbFields.find((f) => f.name === "裝備部位")?.value).toBe("武器");
+    expect(fbFields.find((f) => f.name === "卷軸／加工")?.value).toBe("未加工");
+    expect(fbFields.find((f) => f.name === "基礎能力")).toBeUndefined();
+  });
 });
