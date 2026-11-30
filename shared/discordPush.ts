@@ -170,6 +170,12 @@ export function classifyDiscordError(status: number, bodyText: string): Classifi
     // Non-JSON error body
   }
 
+  const trimmed = bodyText.trim();
+  const isHtmlOrCf =
+    /^<!doctype\s+html/i.test(trimmed) ||
+    /^<html[\s>]/i.test(trimmed) ||
+    /\bcloudflare\b/i.test(trimmed);
+
   if (status === 401 || (status === 404 && discordCode === 10015)) {
     return {
       codeKey: "webhook_invalid",
@@ -177,10 +183,24 @@ export function classifyDiscordError(status: number, bodyText: string): Classifi
       disableJob: true,
     };
   }
-  if (status === 429) {
+  if (status === 429 || /\berror\s*1015\b/i.test(trimmed)) {
     return {
       codeKey: "discord_rate_limited",
-      userMessageZh: "Discord 暫時限流（429），系統將於下次排程重試。",
+      userMessageZh: "Discord 暫時限流（429 / CF 1015），系統將於下次排程重試。",
+      disableJob: false,
+    };
+  }
+  if ((status === 403 && isHtmlOrCf) || /\berror\s*1010\b/i.test(trimmed)) {
+    return {
+      codeKey: "discord_cf_blocked",
+      userMessageZh: "Discord 邊緣防護暫時攔截請求（HTTP 403 / Cloudflare），請稍後再試。",
+      disableJob: false,
+    };
+  }
+  if (status >= 500) {
+    return {
+      codeKey: `discord_http_${status}`,
+      userMessageZh: `Discord 伺服器暫時異常（HTTP ${status}），請稍後再試。`,
       disableJob: false,
     };
   }

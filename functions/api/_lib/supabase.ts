@@ -6,7 +6,7 @@ export const ADMIN_SESSION_REMEMBER_SECONDS = 7 * 24 * 60 * 60; // 7 days
 export const ADMIN_SESSION_SHORT_SECONDS = 12 * 60 * 60; // 12 hours (browser session cookie)
 
 export function isSupabaseConfigured(env: PagesEnv): boolean {
-  return Boolean(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY);
+  return Boolean(env.SUPABASE_URL?.trim() && env.SUPABASE_SERVICE_ROLE_KEY?.trim());
 }
 
 export function isHttpsRequest(request: Request): boolean {
@@ -161,13 +161,15 @@ export async function verifyAdminSession(
   };
 }
 
+const SUPABASE_FETCH_TIMEOUT_MS = 8_000;
+
 export async function supabaseFetch<T>(
   env: PagesEnv,
   pathAndQuery: string,
   init: RequestInit = {},
 ): Promise<{ ok: boolean; status: number; data: T | null; errorText?: string }> {
-  const baseUrl = env.SUPABASE_URL?.replace(/\/+$/, "");
-  const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY;
+  const baseUrl = env.SUPABASE_URL?.trim().replace(/\/+$/, "");
+  const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY?.trim();
   if (!baseUrl || !serviceKey) {
     return {
       ok: false,
@@ -177,26 +179,41 @@ export async function supabaseFetch<T>(
     };
   }
 
-  const headers = new Headers(init.headers);
-  headers.set("apikey", serviceKey);
-  if (!serviceKey.startsWith("sb_")) {
-    headers.set("Authorization", `Bearer ${serviceKey}`);
-  }
-  if (!headers.has("Content-Type") && init.body) {
-    headers.set("Content-Type", "application/json");
-  }
+  const controller = init.signal ? null : new AbortController();
+  const timer = controller
+    ? setTimeout(() => controller.abort(), SUPABASE_FETCH_TIMEOUT_MS)
+    : null;
 
   let res: Response;
   let text = "";
   try {
+    const headers = new Headers(init.headers);
+    headers.set("apikey", serviceKey);
+    if (!serviceKey.startsWith("sb_")) {
+      headers.set("Authorization", `Bearer ${serviceKey}`);
+    }
+    if (!headers.has("Content-Type") && init.body) {
+      headers.set("Content-Type", "application/json");
+    }
+
     res = await fetch(`${baseUrl}/rest/v1/${pathAndQuery}`, {
       ...init,
       headers,
+      signal: init.signal ?? controller?.signal,
     });
     text = await res.text();
   } catch (err) {
-    console.error("[supabase] fetch error:", err);
-    return { ok: false, status: 502, data: null, errorText: "Database connection failed." };
+    const isTimeout =
+      err instanceof Error && (err.name === "AbortError" || err.name === "TimeoutError");
+    console.error("[supabase] fetch error:", isTimeout ? "timeout" : err);
+    return {
+      ok: false,
+      status: isTimeout ? 504 : 502,
+      data: null,
+      errorText: isTimeout ? "Database request timed out." : "Database connection failed.",
+    };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
 
   if (!res.ok) {

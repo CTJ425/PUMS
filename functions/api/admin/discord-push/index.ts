@@ -191,19 +191,24 @@ function validateThreshold(
 }
 
 export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env }) => {
-  const auth = await verifyAdminSession(request, env);
-  if (!auth.ok) {
-    return privateJsonResponse({ error: auth.reason }, auth.status);
-  }
-  if (!isSupabaseConfigured(env)) {
-    return privateJsonResponse({ error: "Supabase is not configured" }, 503);
-  }
+  try {
+    const auth = await verifyAdminSession(request, env);
+    if (!auth.ok) {
+      return privateJsonResponse({ error: auth.reason }, auth.status);
+    }
+    if (!isSupabaseConfigured(env)) {
+      return privateJsonResponse({ error: "Supabase is not configured" }, 503);
+    }
 
-  const loaded = await readAdminState(env, false);
-  if (!loaded.ok) {
-    return privateJsonResponse({ error: loaded.error }, 502);
+    const loaded = await readAdminState(env, false);
+    if (!loaded.ok) {
+      return privateJsonResponse({ error: loaded.error }, 502);
+    }
+    return privateJsonResponse(loaded.state, 200);
+  } catch (err) {
+    console.error("[discord-push] GET unhandled error:", err instanceof Error ? err.message : err);
+    return privateJsonResponse({ error: "伺服器發生未預期錯誤，請稍後再試。", code: "internal_error" }, 500);
   }
-  return privateJsonResponse(loaded.state, 200);
 };
 
 interface PutPayload {
@@ -229,165 +234,170 @@ interface PutPayload {
 }
 
 export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) => {
-  if (!verifySameOrigin(request)) {
-    return privateJsonResponse({ error: "Invalid request origin" }, 403);
-  }
-  const auth = await verifyAdminSession(request, env);
-  if (!auth.ok) {
-    return privateJsonResponse({ error: auth.reason }, auth.status);
-  }
-  if (!isSupabaseConfigured(env)) {
-    return privateJsonResponse({ error: "Supabase is not configured" }, 503);
-  }
-
-  let body: PutPayload;
   try {
-    body = (await request.json()) as PutPayload;
-  } catch {
-    return privateJsonResponse({ error: "Invalid JSON body" }, 400);
-  }
-
-  const current = await readAdminState(env, true);
-  if (!current.ok) {
-    return privateJsonResponse({ error: current.error }, 502);
-  }
-
-  const cfgIn = body.config ?? {};
-  const enabled = typeof cfgIn.enabled === "boolean" ? cfgIn.enabled : current.state.config.enabled;
-  const cooldownMinutes =
-    typeof cfgIn.cooldownMinutes === "number"
-      ? cfgIn.cooldownMinutes
-      : current.state.config.cooldownMinutes;
-  const topN = typeof cfgIn.topN === "number" ? cfgIn.topN : current.state.config.topN;
-
-  if (!Number.isInteger(cooldownMinutes) || cooldownMinutes < 5 || cooldownMinutes > 10080) {
-    return privateJsonResponse({ error: "冷卻時間須為 5 ~ 10080 分鐘之間的整數。" }, 400);
-  }
-  if (!Number.isInteger(topN) || topN < 1 || topN > 5) {
-    return privateJsonResponse({ error: "單次推送筆數須介於 1 ~ 5 之間。" }, 400);
-  }
-
-  const jobsInput = Array.isArray(body.jobs) ? body.jobs : [];
-  const jobUpserts: Record<string, unknown>[] = [];
-
-  for (const item of jobsInput) {
-    if (typeof item.jobId !== "string" || !isSpotlightJobId(item.jobId)) {
-      return privateJsonResponse({ error: "包含不支援的職業代碼。" }, 400);
+    if (!verifySameOrigin(request)) {
+      return privateJsonResponse({ error: "Invalid request origin" }, 403);
     }
-    const jobId = item.jobId;
-    const prevRow = current.jobRowsById.get(jobId);
-
-    const weaponOp = isSpotlightStatOp(typeof item.weaponOp === "string" ? item.weaponOp : null)
-      ? (item.weaponOp as SpotlightStatOp)
-      : (prevRow?.weapon_op ?? "gte");
-    const armourOp = isSpotlightStatOp(typeof item.armourOp === "string" ? item.armourOp : null)
-      ? (item.armourOp as SpotlightStatOp)
-      : (prevRow?.armour_op ?? "gte");
-
-    const wThreshold = validateThreshold(
-      item.weaponThreshold ?? prevRow?.weapon_threshold ?? defaultSpotlightThreshold(jobId, "weapon"),
-      weaponOp,
-      jobId,
-      "weapon",
-    );
-    if (!wThreshold.ok) {
-      return privateJsonResponse({ error: `${jobId} 武器門檻錯誤：${wThreshold.error}` }, 400);
+    const auth = await verifyAdminSession(request, env);
+    if (!auth.ok) {
+      return privateJsonResponse({ error: auth.reason }, auth.status);
+    }
+    if (!isSupabaseConfigured(env)) {
+      return privateJsonResponse({ error: "Supabase is not configured" }, 503);
     }
 
-    const aThreshold = validateThreshold(
-      item.armourThreshold ??
-        prevRow?.armour_threshold ??
-        defaultSpotlightThreshold(jobId, "armour_accessory"),
-      armourOp,
-      jobId,
-      "armour_accessory",
-    );
-    if (!aThreshold.ok) {
-      return privateJsonResponse({ error: `${jobId} 防具門檻錯誤：${aThreshold.error}` }, 400);
+    let body: PutPayload;
+    try {
+      body = (await request.json()) as PutPayload;
+    } catch {
+      return privateJsonResponse({ error: "Invalid JSON body" }, 400);
     }
 
-    const wMaxPrice = validateMaxPrice(
-      "weaponMaxPrice" in item ? item.weaponMaxPrice : prevRow?.weapon_max_price ?? null,
-    );
-    const aMaxPrice = validateMaxPrice(
-      "armourMaxPrice" in item ? item.armourMaxPrice : prevRow?.armour_max_price ?? null,
-    );
-    if (!wMaxPrice.ok || !aMaxPrice.ok) {
-      return privateJsonResponse({ error: "單價上限須為非負整數或留空。" }, 400);
+    const current = await readAdminState(env, true);
+    if (!current.ok) {
+      return privateJsonResponse({ error: current.error }, 502);
     }
 
-    let jobWebhookUrl = prevRow?.webhook_url ?? null;
-    let jobWebhookPreview = prevRow?.webhook_preview ?? null;
+    const cfgIn = body.config ?? {};
+    const enabled = typeof cfgIn.enabled === "boolean" ? cfgIn.enabled : current.state.config.enabled;
+    const cooldownMinutes =
+      typeof cfgIn.cooldownMinutes === "number"
+        ? cfgIn.cooldownMinutes
+        : current.state.config.cooldownMinutes;
+    const topN = typeof cfgIn.topN === "number" ? cfgIn.topN : current.state.config.topN;
 
-    if (item.clearWebhook === true) {
-      jobWebhookUrl = null;
-      jobWebhookPreview = null;
-    } else if (typeof item.webhookUrl === "string" && item.webhookUrl.trim()) {
-      const parsed = parseDiscordWebhookUrl(item.webhookUrl);
-      if (!parsed.ok) {
-        return privateJsonResponse({ error: `${jobId} Webhook 無效：${parsed.error}` }, 400);
+    if (!Number.isInteger(cooldownMinutes) || cooldownMinutes < 5 || cooldownMinutes > 10080) {
+      return privateJsonResponse({ error: "冷卻時間須為 5 ~ 10080 分鐘之間的整數。" }, 400);
+    }
+    if (!Number.isInteger(topN) || topN < 1 || topN > 5) {
+      return privateJsonResponse({ error: "單次推送筆數須介於 1 ~ 5 之間。" }, 400);
+    }
+
+    const jobsInput = Array.isArray(body.jobs) ? body.jobs : [];
+    const jobUpserts: Record<string, unknown>[] = [];
+
+    for (const item of jobsInput) {
+      if (typeof item.jobId !== "string" || !isSpotlightJobId(item.jobId)) {
+        return privateJsonResponse({ error: "包含不支援的職業代碼。" }, 400);
       }
-      jobWebhookUrl = parsed.url;
-      jobWebhookPreview = parsed.preview;
+      const jobId = item.jobId;
+      const prevRow = current.jobRowsById.get(jobId);
+
+      const weaponOp = isSpotlightStatOp(typeof item.weaponOp === "string" ? item.weaponOp : null)
+        ? (item.weaponOp as SpotlightStatOp)
+        : (prevRow?.weapon_op ?? "gte");
+      const armourOp = isSpotlightStatOp(typeof item.armourOp === "string" ? item.armourOp : null)
+        ? (item.armourOp as SpotlightStatOp)
+        : (prevRow?.armour_op ?? "gte");
+
+      const wThreshold = validateThreshold(
+        item.weaponThreshold ?? prevRow?.weapon_threshold ?? defaultSpotlightThreshold(jobId, "weapon"),
+        weaponOp,
+        jobId,
+        "weapon",
+      );
+      if (!wThreshold.ok) {
+        return privateJsonResponse({ error: `${jobId} 武器門檻錯誤：${wThreshold.error}` }, 400);
+      }
+
+      const aThreshold = validateThreshold(
+        item.armourThreshold ??
+          prevRow?.armour_threshold ??
+          defaultSpotlightThreshold(jobId, "armour_accessory"),
+        armourOp,
+        jobId,
+        "armour_accessory",
+      );
+      if (!aThreshold.ok) {
+        return privateJsonResponse({ error: `${jobId} 防具門檻錯誤：${aThreshold.error}` }, 400);
+      }
+
+      const wMaxPrice = validateMaxPrice(
+        "weaponMaxPrice" in item ? item.weaponMaxPrice : prevRow?.weapon_max_price ?? null,
+      );
+      const aMaxPrice = validateMaxPrice(
+        "armourMaxPrice" in item ? item.armourMaxPrice : prevRow?.armour_max_price ?? null,
+      );
+      if (!wMaxPrice.ok || !aMaxPrice.ok) {
+        return privateJsonResponse({ error: "單價上限須為非負整數或留空。" }, 400);
+      }
+
+      let jobWebhookUrl = prevRow?.webhook_url ?? null;
+      let jobWebhookPreview = prevRow?.webhook_preview ?? null;
+
+      if (item.clearWebhook === true) {
+        jobWebhookUrl = null;
+        jobWebhookPreview = null;
+      } else if (typeof item.webhookUrl === "string" && item.webhookUrl.trim()) {
+        const parsed = parseDiscordWebhookUrl(item.webhookUrl);
+        if (!parsed.ok) {
+          return privateJsonResponse({ error: `${jobId} Webhook 無效：${parsed.error}` }, 400);
+        }
+        jobWebhookUrl = parsed.url;
+        jobWebhookPreview = parsed.preview;
+      }
+
+      jobUpserts.push({
+        job_id: jobId,
+        enabled: typeof item.enabled === "boolean" ? item.enabled : (prevRow?.enabled ?? false),
+        webhook_url: jobWebhookUrl,
+        webhook_preview: jobWebhookPreview,
+        push_weapon:
+          typeof item.pushWeapon === "boolean" ? item.pushWeapon : (prevRow?.push_weapon ?? true),
+        weapon_op: weaponOp,
+        weapon_threshold: wThreshold.value,
+        weapon_max_price: wMaxPrice.value,
+        push_armour:
+          typeof item.pushArmour === "boolean" ? item.pushArmour : (prevRow?.push_armour ?? true),
+        armour_op: armourOp,
+        armour_threshold: aThreshold.value,
+        armour_max_price: aMaxPrice.value,
+        last_error: null,
+      });
     }
 
-    jobUpserts.push({
-      job_id: jobId,
-      enabled: typeof item.enabled === "boolean" ? item.enabled : (prevRow?.enabled ?? false),
-      webhook_url: jobWebhookUrl,
-      webhook_preview: jobWebhookPreview,
-      push_weapon:
-        typeof item.pushWeapon === "boolean" ? item.pushWeapon : (prevRow?.push_weapon ?? true),
-      weapon_op: weaponOp,
-      weapon_threshold: wThreshold.value,
-      weapon_max_price: wMaxPrice.value,
-      push_armour:
-        typeof item.pushArmour === "boolean" ? item.pushArmour : (prevRow?.push_armour ?? true),
-      armour_op: armourOp,
-      armour_threshold: aThreshold.value,
-      armour_max_price: aMaxPrice.value,
-      last_error: null,
-    });
-  }
-
-  const cfgUpsertRes = await supabaseFetch<unknown>(
-    env,
-    "discord_push_config?on_conflict=id",
-    {
-      method: "POST",
-      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-      body: JSON.stringify([
-        {
-          id: "default",
-          enabled,
-          cooldown_minutes: cooldownMinutes,
-          top_n: topN,
-        },
-      ]),
-    },
-  );
-  if (!cfgUpsertRes.ok) {
-    return privateJsonResponse({ error: "儲存全域推送設定失敗。" }, 502);
-  }
-
-  if (jobUpserts.length > 0) {
-    const jobsUpsertRes = await supabaseFetch<unknown>(
+    const cfgUpsertRes = await supabaseFetch<unknown>(
       env,
-      "discord_job_rules?on_conflict=job_id",
+      "discord_push_config?on_conflict=id",
       {
         method: "POST",
         headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-        body: JSON.stringify(jobUpserts),
+        body: JSON.stringify([
+          {
+            id: "default",
+            enabled,
+            cooldown_minutes: cooldownMinutes,
+            top_n: topN,
+          },
+        ]),
       },
     );
-    if (!jobsUpsertRes.ok) {
-      return privateJsonResponse({ error: "儲存各職業規則失敗。" }, 502);
+    if (!cfgUpsertRes.ok) {
+      return privateJsonResponse({ error: "儲存全域推送設定失敗。" }, 502);
     }
-  }
 
-  const refreshed = await readAdminState(env, false);
-  if (!refreshed.ok) {
-    return privateJsonResponse({ error: refreshed.error }, 502);
+    if (jobUpserts.length > 0) {
+      const jobsUpsertRes = await supabaseFetch<unknown>(
+        env,
+        "discord_job_rules?on_conflict=job_id",
+        {
+          method: "POST",
+          headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+          body: JSON.stringify(jobUpserts),
+        },
+      );
+      if (!jobsUpsertRes.ok) {
+        return privateJsonResponse({ error: "儲存各職業規則失敗。" }, 502);
+      }
+    }
+
+    const refreshed = await readAdminState(env, false);
+    if (!refreshed.ok) {
+      return privateJsonResponse({ error: refreshed.error }, 502);
+    }
+    return privateJsonResponse(refreshed.state, 200);
+  } catch (err) {
+    console.error("[discord-push] PUT unhandled error:", err instanceof Error ? err.message : err);
+    return privateJsonResponse({ error: "伺服器發生未預期錯誤，請稍後再試。", code: "internal_error" }, 500);
   }
-  return privateJsonResponse(refreshed.state, 200);
 };

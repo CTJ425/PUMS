@@ -46,7 +46,7 @@ const MARKET_ROUTES: Record<string, RouteRule> = {
   "items/grouped": {
     upstreamPath: "/api/marketplace/items/grouped",
     ttlSeconds: 45,
-    staleSeconds: 600,
+    staleSeconds: 3600,
     maxSize: 50,
     allowedParams: new Set([
       "itemCategory",
@@ -65,7 +65,7 @@ const MARKET_ROUTES: Record<string, RouteRule> = {
   "items/grouped/options": {
     upstreamPath: "/api/marketplace/items/grouped/options",
     ttlSeconds: 45,
-    staleSeconds: 600,
+    staleSeconds: 3600,
     maxSize: 100,
     allowedParams: new Set([
       "itemCode",
@@ -109,7 +109,12 @@ const MARKET_ROUTES: Record<string, RouteRule> = {
 
 const EXTRA_PARAM_RE = /^extra\[[a-z0-9_]{1,8}\]$/i;
 
-export function jsonResponse(body: unknown, status = 200, cacheSeconds = 0): Response {
+export function jsonResponse(
+  body: unknown,
+  status = 200,
+  cacheSeconds = 0,
+  extraHeaders?: Record<string, string>,
+): Response {
   const headers: Record<string, string> = {
     "Content-Type": "application/json; charset=utf-8",
     "X-Content-Type-Options": "nosniff",
@@ -118,6 +123,9 @@ export function jsonResponse(body: unknown, status = 200, cacheSeconds = 0): Res
     headers["Cache-Control"] = `public, max-age=${cacheSeconds}`;
   } else {
     headers["Cache-Control"] = "no-store";
+  }
+  if (extraHeaders) {
+    Object.assign(headers, extraHeaders);
   }
   return new Response(JSON.stringify(body), { status, headers });
 }
@@ -205,15 +213,93 @@ export interface UpstreamFetchResult {
   circuitOpen?: boolean;
   viaRelay?: boolean;
   reason?: UpstreamFailureReason;
+  retryAfterSeconds?: number;
 }
 
-const CIRCUIT_COOLDOWN_MS = 18_000;
+const CIRCUIT_DEFAULT_429_MS = 10_000;
+const CIRCUIT_DEFAULT_403_MS = 18_000;
+const CIRCUIT_MIN_COOLDOWN_MS = 5_000;
+const CIRCUIT_MAX_COOLDOWN_MS = 30_000;
 const circuitOpenUntil: Record<CircuitScope, number> = {
   interactive: 0,
   background: 0,
 };
 const inFlightFetches = new Map<string, Promise<UpstreamFetchResult>>();
 const revalidatingKeys = new Set<string>();
+
+interface IsolateCacheEntry {
+  text: string;
+  fetchedAtMs: number;
+  staleUntilMs: number;
+}
+
+const ISOLATE_CACHE_MAX_ENTRIES = 64;
+const isolateStaleCache = new Map<string, IsolateCacheEntry>();
+
+function getIsolateStaleEntry(key: string): IsolateCacheEntry | null {
+  const entry = isolateStaleCache.get(key);
+  if (!entry) return null;
+  if (Date.now() >= entry.staleUntilMs) {
+    isolateStaleCache.delete(key);
+    return null;
+  }
+  // Refresh LRU order
+  isolateStaleCache.delete(key);
+  isolateStaleCache.set(key, entry);
+  return entry;
+}
+
+function putIsolateStaleEntry(
+  key: string,
+  text: string,
+  fetchedAtMs: number,
+  staleSeconds: number,
+): void {
+  if (!text || staleSeconds <= 0) return;
+  isolateStaleCache.delete(key);
+  isolateStaleCache.set(key, {
+    text,
+    fetchedAtMs,
+    staleUntilMs: fetchedAtMs + staleSeconds * 1000,
+  });
+  if (isolateStaleCache.size > ISOLATE_CACHE_MAX_ENTRIES) {
+    const oldest = isolateStaleCache.keys().next().value;
+    if (oldest) isolateStaleCache.delete(oldest);
+  }
+}
+
+export function parseRetryAfterMs(headerVal: string | null | undefined, nowMs = Date.now()): number | null {
+  if (!headerVal) return null;
+  const trimmed = headerVal.trim();
+  if (!trimmed) return null;
+
+  let ms: number | null = null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (Number.isFinite(secs) && secs > 0) {
+      ms = Math.ceil(secs * 1000);
+    }
+  } else {
+    const dateMs = Date.parse(trimmed);
+    if (Number.isFinite(dateMs)) {
+      const diff = dateMs - nowMs;
+      if (diff > 0) ms = diff;
+    }
+  }
+
+  if (ms == null) return null;
+  return Math.max(CIRCUIT_MIN_COOLDOWN_MS, Math.min(CIRCUIT_MAX_COOLDOWN_MS, ms));
+}
+
+export function getUpstreamCircuitRetryAfterSeconds(scope: CircuitScope = "interactive"): number {
+  const now = Date.now();
+  const until =
+    scope === "interactive"
+      ? circuitOpenUntil.interactive
+      : Math.max(circuitOpenUntil.background, circuitOpenUntil.interactive);
+  if (until <= now) return 0;
+  return Math.max(1, Math.ceil((until - now) / 1000));
+}
 
 /**
  * Asymmetric circuit breaker:
@@ -233,6 +319,7 @@ export function resetUpstreamCircuitBreaker(): void {
   circuitOpenUntil.background = 0;
   inFlightFetches.clear();
   revalidatingKeys.clear();
+  isolateStaleCache.clear();
 }
 
 function sleep(ms: number): Promise<void> {
@@ -294,6 +381,7 @@ async function fetchSingleTarget(
   networkOrTimeoutError: boolean;
   timedOut: boolean;
   relayUpstreamTimeout: boolean;
+  retryAfterMs?: number;
 }> {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (externalSignal?.aborted) {
@@ -353,6 +441,8 @@ async function fetchSingleTarget(
     const contentType = res.headers.get("content-type") ?? "";
     if (!res.ok || !contentType.toLowerCase().includes("application/json")) {
       if (attempt < maxRetries && isRetryableStatus(res.status) && !relayUpstreamTimeout) continue;
+      const retryAfterMs =
+        res.status === 429 ? (parseRetryAfterMs(res.headers.get("retry-after")) ?? undefined) : undefined;
       return {
         ok: false,
         status: relayUpstreamTimeout ? 504 : res.status,
@@ -361,6 +451,7 @@ async function fetchSingleTarget(
         networkOrTimeoutError: false,
         timedOut: relayUpstreamTimeout || res.status === 504,
         relayUpstreamTimeout,
+        retryAfterMs,
       };
     }
 
@@ -401,6 +492,41 @@ async function fetchSingleTarget(
   };
 }
 
+function openCircuitBreaker(scope: CircuitScope, status: number, retryAfterMs?: number): number {
+  const cooldownMs =
+    status === 429
+      ? (retryAfterMs ?? CIRCUIT_DEFAULT_429_MS)
+      : CIRCUIT_DEFAULT_403_MS;
+  circuitOpenUntil[scope] = Math.max(circuitOpenUntil[scope], Date.now() + cooldownMs);
+  return Math.max(1, Math.ceil(cooldownMs / 1000));
+}
+
+function raceWithAbort(
+  promise: Promise<UpstreamFetchResult>,
+  signal?: AbortSignal,
+): Promise<UpstreamFetchResult> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.resolve({ ok: false, status: 499, text: "", parsed: null });
+  }
+  return new Promise<UpstreamFetchResult>((resolve, reject) => {
+    const onAbort = () => {
+      resolve({ ok: false, status: 499, text: "", parsed: null });
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (res) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(res);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 async function performUpstreamFetch(
   url: string,
   options?: UpstreamFetchOptions,
@@ -418,6 +544,7 @@ async function performUpstreamFetch(
       parsed: null,
       circuitOpen: true,
       reason: "circuit_open",
+      retryAfterSeconds: getUpstreamCircuitRetryAfterSeconds(scope),
     };
   }
 
@@ -449,7 +576,7 @@ async function performUpstreamFetch(
       return { ok: true, status: relayRes.status, text: relayRes.text, parsed: relayRes.parsed, viaRelay: true };
     }
     if (relayRes.status === 429 || relayRes.status === 403) {
-      circuitOpenUntil[scope] = Date.now() + CIRCUIT_COOLDOWN_MS;
+      const retryAfterSeconds = openCircuitBreaker(scope, relayRes.status, relayRes.retryAfterMs);
       return {
         ok: false,
         status: relayRes.status,
@@ -457,6 +584,7 @@ async function performUpstreamFetch(
         parsed: null,
         viaRelay: true,
         reason: classifyFailureReason(relayRes.status, false),
+        retryAfterSeconds,
       };
     }
     // If Relay itself is healthy and reported upstream timeout, do NOT fall back to CF IP
@@ -487,8 +615,9 @@ async function performUpstreamFetch(
   }
 
   const directRes = await fetchSingleTarget(url, baseHeaders, timeoutMs, maxRetries, options?.signal);
+  let retryAfterSeconds: number | undefined;
   if (directRes.status === 429 || directRes.status === 403) {
-    circuitOpenUntil[scope] = Date.now() + CIRCUIT_COOLDOWN_MS;
+    retryAfterSeconds = openCircuitBreaker(scope, directRes.status, directRes.retryAfterMs);
   }
   return {
     ok: directRes.ok,
@@ -497,6 +626,7 @@ async function performUpstreamFetch(
     parsed: directRes.parsed,
     viaRelay: false,
     reason: directRes.ok ? undefined : classifyFailureReason(directRes.status, directRes.timedOut),
+    retryAfterSeconds,
   };
 }
 
@@ -504,20 +634,41 @@ export async function fetchUpstreamJson(
   url: string,
   options?: UpstreamFetchOptions,
 ): Promise<UpstreamFetchResult> {
-  if (options?.skipSingleFlight || options?.signal) {
+  if (options?.signal?.aborted) {
+    return { ok: false, status: 499, text: "", parsed: null };
+  }
+  if (options?.skipSingleFlight) {
     return performUpstreamFetch(url, options);
   }
 
   const existing = inFlightFetches.get(url);
   if (existing) {
-    return existing;
+    return raceWithAbort(existing, options?.signal);
   }
 
-  const promise = performUpstreamFetch(url, options).finally(() => {
+  const scope: CircuitScope = options?.circuitScope ?? "interactive";
+  if (isUpstreamCircuitOpen(scope)) {
+    return {
+      ok: false,
+      status: 429,
+      text: "",
+      parsed: null,
+      circuitOpen: true,
+      reason: "circuit_open",
+      retryAfterSeconds: getUpstreamCircuitRetryAfterSeconds(scope),
+    };
+  }
+
+  // Run the shared upstream fetch without tying it to one caller's AbortSignal so one
+  // client cancelling never aborts other coalesced callers; each caller races its own signal.
+  const sharedOptions: UpstreamFetchOptions | undefined = options
+    ? { ...options, signal: undefined }
+    : undefined;
+  const promise = performUpstreamFetch(url, sharedOptions).finally(() => {
     inFlightFetches.delete(url);
   });
   inFlightFetches.set(url, promise);
-  return promise;
+  return raceWithAbort(promise, options?.signal);
 }
 
 export interface WaitUntilContext {
@@ -614,6 +765,12 @@ export async function handleMarketProxy(
       const fetchedAtMs = Number(hit.headers.get("X-Fetched-At") ?? "0");
       const ageMs = Number.isFinite(fetchedAtMs) && fetchedAtMs > 0 ? Date.now() - fetchedAtMs : 0;
       const hitText = await hit.text();
+      putIsolateStaleEntry(
+        edgeCacheUrl,
+        hitText,
+        Number.isFinite(fetchedAtMs) && fetchedAtMs > 0 ? fetchedAtMs : Date.now(),
+        route.staleSeconds,
+      );
 
       if (ageMs < route.ttlSeconds * 1000) {
         emitLog("info", {
@@ -653,6 +810,7 @@ export async function handleMarketProxy(
                 return;
               }
               const nowMs = Date.now();
+              putIsolateStaleEntry(edgeCacheUrl, fresh.text, nowMs, route.staleSeconds);
               await cache
                 .put(edgeCacheKey, buildEdgeCacheResponse(fresh.text, route, nowMs, "EDGE-CACHE"))
                 .catch(() => {});
@@ -700,6 +858,7 @@ export async function handleMarketProxy(
   if (route.useKv && env.MARKET_CACHE) {
     const cachedText = await env.MARKET_CACHE.get(kvKey, "text").catch(() => null);
     if (cachedText) {
+      putIsolateStaleEntry(edgeCacheUrl, cachedText, Date.now(), route.staleSeconds);
       if (cache) {
         ctx.waitUntil(
           cache
@@ -725,6 +884,26 @@ export async function handleMarketProxy(
     }
   }
 
+  // 2.5. Bounded isolate L0 stale cache fallback when interactive circuit is open
+  const isolateFallback = getIsolateStaleEntry(edgeCacheUrl);
+  if (isolateFallback && isUpstreamCircuitOpen("interactive")) {
+    emitLog("info", {
+      event: "api_proxy",
+      route: routeName,
+      cache: "STALE-CIRCUIT-OPEN",
+      status: 200,
+      ms: Date.now() - startedAt,
+    });
+    return new Response(isolateFallback.text, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Proxy-Cache": "STALE-CIRCUIT-OPEN",
+      },
+    });
+  }
+
   const hasOptionFilter = reqUrl.searchParams.has("option");
   const timeoutMs =
     (subPath === "items/grouped" || subPath === "items/grouped/options") && hasOptionFilter
@@ -748,6 +927,28 @@ export async function handleMarketProxy(
     return jsonResponse({ error: "Request aborted", reason: "aborted" }, 499);
   }
   if (!upstream.ok) {
+    if (isolateFallback && upstream.status !== 400) {
+      const staleTag = upstream.circuitOpen ? "STALE-CIRCUIT-OPEN" : "STALE-ON-ERROR";
+      emitLog("warn", {
+        event: "api_proxy",
+        route: routeName,
+        cache: staleTag,
+        status: 200,
+        reason: upstream.reason ?? "upstream_error",
+        upstreamStatus: upstream.status,
+        viaRelay: Boolean(upstream.viaRelay),
+        ms: Date.now() - startedAt,
+      });
+      return new Response(isolateFallback.text, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Proxy-Cache": staleTag,
+        },
+      });
+    }
+
     const httpStatus =
       upstream.status === 429
         ? 429
@@ -756,6 +957,10 @@ export async function handleMarketProxy(
           : upstream.status === 400
             ? 400
             : 502;
+    const retryAfterSeconds =
+      httpStatus === 429
+        ? (upstream.retryAfterSeconds ?? getUpstreamCircuitRetryAfterSeconds("interactive")) || undefined
+        : undefined;
     emitLog(
       httpStatus >= 500 ? "error" : "warn",
       {
@@ -766,6 +971,7 @@ export async function handleMarketProxy(
         reason: upstream.reason ?? "upstream_error",
         upstreamStatus: upstream.status,
         viaRelay: Boolean(upstream.viaRelay),
+        ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
         ms: Date.now() - startedAt,
       },
       env,
@@ -777,12 +983,16 @@ export async function handleMarketProxy(
         reason: upstream.reason ?? "upstream_error",
         upstreamStatus: upstream.status,
         viaRelay: Boolean(upstream.viaRelay),
+        ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
       },
       httpStatus,
+      0,
+      retryAfterSeconds ? { "Retry-After": String(retryAfterSeconds) } : undefined,
     );
   }
 
   const nowMs = Date.now();
+  putIsolateStaleEntry(edgeCacheUrl, upstream.text, nowMs, route.staleSeconds);
   const missTag = upstream.viaRelay ? "RELAY-MISS" : "MISS";
   emitLog(
     "info",

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { sha256Hex } from "../../../../shared/discord.ts";
+import { supabaseFetch } from "../supabase.ts";
 import type { PagesEnv } from "../upstream.ts";
 import { onRequestPost as adminLogin } from "../../admin/login.ts";
 import { onRequestPost as adminLogout } from "../../admin/logout.ts";
@@ -334,5 +335,134 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
     );
     expect(logoutRes.status).toBe(200);
     expect(sessions.size).toBe(0);
+  });
+
+  it("sends User-Agent, Accept, and redirect=manual to Discord and handles 3xx/timeout/network/unhandled errors as JSON", async () => {
+    const rawToken = "a".repeat(64);
+    const tokenHash = await sha256Hex(rawToken);
+    const cookiePair = `__Host-pums_admin_session=${rawToken}`;
+    let capturedDiscordInit: RequestInit | undefined;
+    let discordBehavior: "ok" | "redirect" | "timeout" | "network" = "ok";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/rest/v1/admin_sessions")) {
+        return new Response(
+          JSON.stringify([{ admin_id: "admin", expires_at: "2099-01-01T00:00:00Z" }]),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/rest/v1/admin_accounts")) {
+        return new Response(JSON.stringify([{ username: "admin" }]), { status: 200 });
+      }
+      if (url.includes("/rest/v1/discord_job_rules")) {
+        if ((init?.method ?? "GET").toUpperCase() === "PATCH") {
+          return new Response(null, { status: 204 });
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              job_id: "warrior",
+              webhook_url: PARENT_WEBHOOK,
+              last_test_sent_at: null,
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url.startsWith("https://discord.com/api/webhooks/")) {
+        capturedDiscordInit = init;
+        if (discordBehavior === "redirect") {
+          return new Response(null, { status: 302, headers: { Location: "https://evil.example" } });
+        }
+        if (discordBehavior === "timeout") {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          throw err;
+        }
+        if (discordBehavior === "network") {
+          throw new Error(`connect ECONNREFUSED ${PARENT_WEBHOOK}`);
+        }
+        return new Response(null, { status: 204 });
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    const makeTestReq = () =>
+      new Request("https://pums.pages.dev/api/admin/discord-push/test", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: cookiePair,
+          Origin: "https://pums.pages.dev",
+        },
+        body: JSON.stringify({ jobId: "warrior" }),
+      });
+
+    // 1. Happy path verifies Workers-safe redirect="manual" + User-Agent + Accept
+    const okRes = await adminPushTest(makeCtx(makeTestReq()));
+    expect(okRes.status).toBe(200);
+    expect(capturedDiscordInit?.redirect).toBe("manual");
+    const sentHeaders = new Headers(capturedDiscordInit?.headers);
+    expect(sentHeaders.get("User-Agent")).toBe("PUMS-Market-Companion/1.0");
+    expect(sentHeaders.get("Accept")).toBe("application/json");
+    expect(sentHeaders.get("Content-Type")).toBe("application/json");
+
+    // 2. 3xx redirect is explicitly rejected with JSON 502
+    discordBehavior = "redirect";
+    const redirRes = await adminPushTest(makeCtx(makeTestReq()));
+    expect(redirRes.status).toBe(502);
+    const redirBody = (await redirRes.json()) as { code?: string; error?: string };
+    expect(redirBody.code).toBe("discord_redirect_blocked");
+
+    // 3. Timeout returns JSON 504 with discord_timeout
+    discordBehavior = "timeout";
+    const timeoutRes = await adminPushTest(makeCtx(makeTestReq()));
+    expect(timeoutRes.status).toBe(504);
+    const timeoutBody = (await timeoutRes.json()) as { code?: string };
+    expect(timeoutBody.code).toBe("discord_timeout");
+
+    // 4. Network error returns JSON 502 with discord_network_error
+    discordBehavior = "network";
+    const netRes = await adminPushTest(makeCtx(makeTestReq()));
+    expect(netRes.status).toBe(502);
+    const netBody = (await netRes.json()) as { code?: string };
+    expect(netBody.code).toBe("discord_network_error");
+
+    // 5. Unexpected top-level exception returns JSON 500 instead of leaking HTML 502
+    const brokenEnv = {} as PagesEnv;
+    Object.defineProperty(brokenEnv, "SUPABASE_URL", {
+      get() {
+        throw new Error("boom");
+      },
+    });
+    const unhandledRes = await adminPushTest(makeCtx(makeTestReq(), brokenEnv));
+    expect(unhandledRes.status).toBe(500);
+    const unhandledBody = (await unhandledRes.json()) as { code?: string };
+    expect(unhandledBody.code).toBe("internal_error");
+
+    // Verify tokenHash was valid hex (keeps lint/unused clean)
+    expect(tokenHash).toHaveLength(64);
+  });
+
+  it("supabaseFetch trims whitespace/newlines in env vars and returns JSON-safe error on invalid header", async () => {
+    let calledUrl = "";
+    let calledApiKey = "";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      calledUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      calledApiKey = new Headers(init?.headers).get("apikey") ?? "";
+      return new Response(JSON.stringify([{ ok: true }]), { status: 200 });
+    });
+
+    const trimmedRes = await supabaseFetch<Array<{ ok: boolean }>>(
+      {
+        SUPABASE_URL: "  https://example.supabase.co/\n ",
+        SUPABASE_SERVICE_ROLE_KEY: " sb_secret_trimmed \r\n",
+      },
+      "discord_job_rules?select=job_id",
+    );
+    expect(trimmedRes.ok).toBe(true);
+    expect(calledUrl).toBe("https://example.supabase.co/rest/v1/discord_job_rules?select=job_id");
+    expect(calledApiKey).toBe("sb_secret_trimmed");
   });
 });

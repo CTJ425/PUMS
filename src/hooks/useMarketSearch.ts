@@ -24,6 +24,30 @@ const EMPTY_RESOLUTION = {
   totalMatches: 0,
 };
 
+const EMPTY_OPTIONS: SelectedOptionFilter[] = [];
+const MULTI_SEARCH_GAP_MS = 200;
+
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isRateLimitError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { status?: number; reason?: string };
+  return e.status === 429 || e.reason === "circuit_open" || e.reason === "rate_limited";
+}
+
 interface ClientSearchCacheEntry {
   fetchedAt: number;
   items: GroupedItem[];
@@ -128,13 +152,13 @@ export function useMarketSearch(
     return dict.resolveSearch(queryText, 20);
   }, [dict, pickedKoName, queryText]);
 
-  const effectiveOptions = useMemo(
-    () =>
-      supportsOptionFilters
-        ? pruneUnavailableOptionFilters(optionFilters, selectedCategory, categories)
-        : [],
-    [supportsOptionFilters, optionFilters, selectedCategory, categories],
-  );
+  const effectiveOptions = useMemo(() => {
+    if (!supportsOptionFilters || optionFilters.length === 0) {
+      return EMPTY_OPTIONS;
+    }
+    const pruned = pruneUnavailableOptionFilters(optionFilters, selectedCategory, categories);
+    return pruned.length === 0 ? EMPTY_OPTIONS : pruned;
+  }, [supportsOptionFilters, optionFilters, selectedCategory, categories]);
 
   const apiName = searchResolution.mode === "direct" ? searchResolution.apiName : undefined;
   const isCandidateMode = searchResolution.mode === "candidates";
@@ -224,30 +248,36 @@ export function useMarketSearch(
           }
           const batches: Array<{ items: GroupedItem[] }> = [];
           let failedCount = 0;
-          for (let i = 0; i < topCandidates.length; i += 2) {
+          let rateLimited = false;
+          for (let i = 0; i < topCandidates.length; i++) {
             if (controller.signal.aborted) return;
-            const slice = topCandidates.slice(i, i + 2);
-            const chunk = await Promise.all(
-              slice.map((cand) =>
-                fetchGroupedItems(
-                  {
-                    itemCategory,
-                    itemMainType,
-                    itemSubType,
-                    itemName: cand.koName,
-                    job: upstreamJob,
-                    size: 10,
-                    options: effectiveOptions,
-                  },
-                  controller.signal,
-                ).catch((err) => {
-                  if (isAbortError(err)) throw err;
-                  failedCount += 1;
-                  return { size: 0, hasNext: false, nextCursor: null, items: [] as GroupedItem[] };
-                }),
-              ),
-            );
-            batches.push(...chunk);
+            if (i > 0) {
+              await sleepWithSignal(MULTI_SEARCH_GAP_MS, controller.signal);
+              if (controller.signal.aborted) return;
+            }
+            const cand = topCandidates[i];
+            try {
+              const res = await fetchGroupedItems(
+                {
+                  itemCategory,
+                  itemMainType,
+                  itemSubType,
+                  itemName: cand.koName,
+                  job: upstreamJob,
+                  size: 10,
+                  options: effectiveOptions,
+                },
+                controller.signal,
+              );
+              batches.push(res);
+            } catch (err) {
+              if (isAbortError(err)) throw err;
+              failedCount += 1;
+              if (isRateLimitError(err)) {
+                rateLimited = true;
+                break;
+              }
+            }
           }
           if (controller.signal.aborted) return;
 
@@ -261,7 +291,7 @@ export function useMarketSearch(
               }
             }
           }
-          if (deduped.size === 0 && failedCount === topCandidates.length) {
+          if (deduped.size === 0 && (rateLimited || failedCount === topCandidates.length)) {
             setError("官方交易所查詢較頻繁，請稍候幾秒後重試。");
           }
           setItems([...deduped.values()].toSorted((a, b) => a.minPrice - b.minPrice));

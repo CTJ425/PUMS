@@ -84,7 +84,13 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   try {
     parsed = text ? JSON.parse(text) : null;
   } catch {
-    throw new Error(`HTTP ${res.status}: invalid JSON response`);
+    const message =
+      !res.ok && res.status >= 500
+        ? `伺服器暫時無法回應（HTTP ${res.status}，非預期回應格式），請稍後再試。`
+        : `HTTP ${res.status}: invalid JSON response`;
+    const err = new Error(message) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
   }
   if (!res.ok) {
     const errObj = parsed as { error?: string; reason?: string; upstreamStatus?: number } | null;

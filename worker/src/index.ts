@@ -254,26 +254,49 @@ async function postToDiscordWebhook(
 
   const sendOnce = async () => {
     budget.consume(1);
-    return fetch(webhookUrl, {
-      method: "POST",
-      redirect: "error",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(8000),
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      return await fetch(webhookUrl, {
+        method: "POST",
+        redirect: "manual",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "User-Agent": UPSTREAM_UA,
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
   };
 
   try {
     let res = await sendOnce();
+    if (res.status >= 300 && res.status < 400) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: false, status: res.status, bodyText: "redirect_blocked" };
+    }
     if (res.status === 429 && budget.canSpend(1)) {
       const retryAfterSec = Number(res.headers.get("Retry-After") ?? "0");
       if (Number.isFinite(retryAfterSec) && retryAfterSec > 0 && retryAfterSec <= 2) {
+        await res.body?.cancel().catch(() => {});
         await sleep(Math.ceil(retryAfterSec * 1000));
         res = await sendOnce();
+        if (res.status >= 300 && res.status < 400) {
+          await res.body?.cancel().catch(() => {});
+          return { ok: false, status: res.status, bodyText: "redirect_blocked" };
+        }
       }
     }
-    const bodyText = res.ok ? "" : await res.text().catch(() => "");
-    return { ok: res.ok, status: res.status, bodyText };
+    if (res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return { ok: true, status: res.status, bodyText: "" };
+    }
+    const bodyText = await res.text().catch(() => "");
+    return { ok: false, status: res.status, bodyText };
   } catch {
     return { ok: false, status: 0, bodyText: "network_error" };
   }

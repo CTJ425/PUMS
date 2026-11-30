@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   fetchUpstreamJson,
+  getUpstreamCircuitRetryAfterSeconds,
   handleMarketProxy,
   isUpstreamCircuitOpen,
+  parseRetryAfterMs,
   resetUpstreamCircuitBreaker,
   type PagesEnv,
 } from "../upstream.ts";
@@ -289,5 +291,165 @@ describe("upstream cache, single-flight, circuit breaker & relay (EGM Phase 1 & 
     const refreshedRes = await handleMarketProxy("items/grouped", req, env, ctx);
     expect(refreshedRes.headers.get("X-Proxy-Cache")).toBe("EDGE-HIT");
     expect(await refreshedRes.text()).toBe(payloadV2);
+  });
+
+  it("coalesces concurrent fetches even when AbortSignal is passed, and isolates caller aborts", async () => {
+    let resolveFetch!: (val: Response) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const url = "https://rebirth-maple.com/api/marketplace/items/grouped?itemCategory=EQUIPMENT_WEAPON&size=20";
+
+    const p1 = fetchUpstreamJson(url, { signal: ac1.signal });
+    const p2 = fetchUpstreamJson(url, { signal: ac2.signal });
+
+    // Only one upstream fetch is fired despite both callers passing AbortSignals
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Caller 1 aborts -> caller 1 receives 499, shared fetch continues for caller 2
+    ac1.abort();
+    const r1 = await p1;
+    expect(r1.ok).toBe(false);
+    expect(r1.status).toBe(499);
+
+    resolveFetch(
+      new Response(JSON.stringify({ code: "SUCCESS", data: { items: [{ itemCode: "999" }] } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const r2 = await p2;
+    expect(r2.ok).toBe(true);
+    expect(r2.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("parses Retry-After header (seconds & HTTP-date, clamped 5s-30s) and returns Retry-After on 429", async () => {
+    const now = Date.now();
+    expect(parseRetryAfterMs("12", now)).toBe(12_000);
+    expect(parseRetryAfterMs("1", now)).toBe(5_000); // clamped to min 5s
+    expect(parseRetryAfterMs("120", now)).toBe(30_000); // clamped to max 30s
+    expect(parseRetryAfterMs(new Date(now + 15_000).toUTCString(), now)).toBeGreaterThanOrEqual(
+      14_000,
+    );
+    expect(parseRetryAfterMs("invalid", now)).toBeNull();
+
+    const rateLimitMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ code: "RATE_LIMIT" }), {
+        status: 429,
+        headers: {
+          "Content-Type": "application/json",
+          "Retry-After": "14",
+        },
+      }),
+    );
+    globalThis.fetch = rateLimitMock as unknown as typeof fetch;
+
+    const pending: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => void pending.push(p) };
+    const env: PagesEnv = {};
+    const req = new Request(
+      "https://market.example.com/api/market/items/grouped?itemCategory=EQUIPMENT_WEAPON&size=20",
+    );
+
+    const firstRes = await handleMarketProxy("items/grouped", req, env, ctx);
+    expect(firstRes.status).toBe(429);
+    expect(Number(firstRes.headers.get("Retry-After"))).toBe(14);
+    const firstBody = (await firstRes.json()) as { reason: string; retryAfterSeconds?: number };
+    expect(firstBody.reason).toBe("rate_limited");
+    expect(firstBody.retryAfterSeconds).toBe(14);
+    expect(getUpstreamCircuitRetryAfterSeconds("interactive")).toBeGreaterThanOrEqual(13);
+
+    // Subsequent uncached query while circuit is open short-circuits with Retry-After header
+    const secondReq = new Request(
+      "https://market.example.com/api/market/items/grouped?itemCategory=USE&size=20",
+    );
+    const secondRes = await handleMarketProxy("items/grouped", secondReq, env, ctx);
+    expect(secondRes.status).toBe(429);
+    expect(Number(secondRes.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
+    const secondBody = (await secondRes.json()) as { reason: string; retryAfterSeconds?: number };
+    expect(secondBody.reason).toBe("circuit_open");
+    expect(secondBody.retryAfterSeconds).toBeGreaterThanOrEqual(1);
+    expect(rateLimitMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves isolate L0 stale cache (200 STALE-CIRCUIT-OPEN / STALE-ON-ERROR) when Edge Cache misses", async () => {
+    const payload = JSON.stringify({ code: "SUCCESS", data: { items: [{ itemCode: "777" }] } });
+    globalThis.fetch = vi.fn().mockResolvedValueOnce(
+      new Response(payload, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    ) as unknown as typeof fetch;
+
+    const pending: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => void pending.push(p) };
+    const env: PagesEnv = {};
+    const req = new Request(
+      "https://market.example.com/api/market/items/grouped?itemCategory=EQUIPMENT_ARMOR&size=20",
+    );
+
+    // 1. Prime cache via initial MISS
+    const initial = await handleMarketProxy("items/grouped", req, env, ctx);
+    await Promise.all(pending.splice(0));
+    expect(initial.status).toBe(200);
+
+    // 2. Simulate Edge Cache eviction + upstream 429 on another route opening interactive circuit
+    memoryCache.store.clear();
+    const rateLimitMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ code: "RATE_LIMIT" }), {
+        status: 429,
+        headers: { "Content-Type": "application/json", "Retry-After": "10" },
+      }),
+    );
+    globalThis.fetch = rateLimitMock as unknown as typeof fetch;
+
+    await fetchUpstreamJson("https://rebirth-maple.com/api/marketplace/status", {
+      retries: 0,
+      circuitScope: "interactive",
+    });
+    expect(isUpstreamCircuitOpen("interactive")).toBe(true);
+
+    // 3. Requesting previously cached items/grouped serves L0 stale (200 STALE-CIRCUIT-OPEN) instead of 429
+    const staleCircuitRes = await handleMarketProxy("items/grouped", req, env, ctx);
+    expect(staleCircuitRes.status).toBe(200);
+    expect(staleCircuitRes.headers.get("X-Proxy-Cache")).toBe("STALE-CIRCUIT-OPEN");
+    expect(await staleCircuitRes.text()).toBe(payload);
+    expect(rateLimitMock).toHaveBeenCalledTimes(1);
+
+    // 4. Even when circuit is closed, if Edge Cache misses and upstream returns 429, serve STALE-ON-ERROR
+    // Re-prime L0 after resetting breaker, then evict Edge Cache and fail upstream
+    resetUpstreamCircuitBreaker();
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(payload, {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ code: "RATE_LIMIT" }), {
+          status: 429,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ) as unknown as typeof fetch;
+
+    await handleMarketProxy("items/grouped", req, env, ctx);
+    await Promise.all(pending.splice(0));
+    memoryCache.store.clear();
+
+    const staleErrRes = await handleMarketProxy("items/grouped", req, env, ctx);
+    expect(staleErrRes.status).toBe(200);
+    expect(staleErrRes.headers.get("X-Proxy-Cache")).toBe("STALE-ON-ERROR");
+    expect(await staleErrRes.text()).toBe(payload);
   });
 });

@@ -146,7 +146,7 @@ describe("discordPush pure rule engine", () => {
     expect(isCoveredByDefaultSuperset("archer", "armour_accessory", "lt", 15)).toBe(false);
   });
 
-  it("classifies deleted webhook 10015 and rate limit 429 safely", () => {
+  it("classifies deleted webhook 10015, rate limit 429, CF 1015/HTML blocks, and 5xx safely", () => {
     const webhookErr = classifyDiscordError(
       404,
       JSON.stringify({ code: 10015, message: "Unknown Webhook" }),
@@ -157,6 +157,24 @@ describe("discordPush pure rule engine", () => {
     const rateErr = classifyDiscordError(429, JSON.stringify({ message: "Rate limited" }));
     expect(rateErr.codeKey).toBe("discord_rate_limited");
     expect(rateErr.disableJob).toBe(false);
+
+    const cf1015 = classifyDiscordError(
+      429,
+      "<!DOCTYPE html><html><title>Error 1015 | Cloudflare</title></html>",
+    );
+    expect(cf1015.codeKey).toBe("discord_rate_limited");
+    expect(cf1015.disableJob).toBe(false);
+
+    const cf403 = classifyDiscordError(
+      403,
+      "<!DOCTYPE html><html><body>Cloudflare Access Denied Error 1010</body></html>",
+    );
+    expect(cf403.codeKey).toBe("discord_cf_blocked");
+    expect(cf403.disableJob).toBe(false);
+
+    const http502 = classifyDiscordError(502, "<html><body>502 Bad Gateway</body></html>");
+    expect(http502.codeKey).toBe("discord_http_502");
+    expect(http502.userMessageZh).toContain("HTTP 502");
   });
 
   it("builds zh-TW Discord Embeds with safe fallback thumbnail when PUBLIC_APP_URL is unset", () => {

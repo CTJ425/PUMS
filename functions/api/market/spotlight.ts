@@ -560,7 +560,9 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
     }
   }
 
-  // 4. Cold miss (> 60m or never scanned): run foreground scan with interactive circuit scope
+  // 4. Cold miss (> 60m or never scanned): run foreground scan with "background" circuit scope
+  // so a multi-request spotlight scan yields to interactive cooldowns and never locks out
+  // regular user market/items/grouped searches if it hits a 429.
   const scan = await runLiveSpotlightScan({
     job,
     slot,
@@ -568,7 +570,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
     statPct,
     env,
     signal: request.signal,
-    circuitScope: "interactive",
+    circuitScope: "background",
   });
 
   if (scan.clientAborted) {
