@@ -309,7 +309,7 @@ async function prewarmOneSpotlightPreset(
 }
 
 interface DiscordWebhookSecretRow {
-  owner_discord_id: string;
+  id: string;
   webhook_url_enc: string;
   enabled: boolean;
   verified_at: string | null;
@@ -328,163 +328,142 @@ function formatMesoZh(val: number): string {
   return val.toLocaleString("en-US");
 }
 
-function escapePostgrestInToken(val: string): string {
-  return `"${val.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-}
-
-async function dispatchDiscordAlerts(
+async function dispatchSharedDiscordAlerts(
   env: CronEnv,
   baseDb: string,
   dbHeaders: Record<string, string>,
-  alertsByOwner: Map<string, PendingAlert[]>,
+  alerts: PendingAlert[],
   nowIso: string,
 ): Promise<{ webhooksSent: number; alertsDelivered: number }> {
   const secret = env.WEBHOOK_ENCRYPTION_KEY?.trim() || env.DISCORD_SESSION_SECRET?.trim();
-  if (!secret || alertsByOwner.size === 0) {
+  if (!secret || alerts.length === 0) {
     return { webhooksSent: 0, alertsDelivered: 0 };
   }
 
-  const ownerIds = [...alertsByOwner.keys()].filter((id) => id && id !== "legacy");
-  if (ownerIds.length === 0) {
-    return { webhooksSent: 0, alertsDelivered: 0 };
-  }
-
-  const inFilter = ownerIds.map(escapePostgrestInToken).join(",");
   const whRes = await fetchJson<DiscordWebhookSecretRow[]>(
-    `${baseDb}/rest/v1/discord_webhooks?select=owner_discord_id,webhook_url_enc,enabled,verified_at&owner_discord_id=in.(${encodeURIComponent(inFilter)})&enabled=eq.true&verified_at=not.is.null`,
+    `${baseDb}/rest/v1/discord_webhooks?select=id,webhook_url_enc,enabled,verified_at&id=eq.default&enabled=eq.true&verified_at=not.is.null&limit=1`,
     { headers: dbHeaders },
   );
-  if (!whRes.ok || !whRes.data || whRes.data.length === 0) {
+  const row = whRes.ok ? whRes.data?.[0] : null;
+  if (!row) {
+    return { webhooksSent: 0, alertsDelivered: 0 };
+  }
+
+  const webhookUrl = await decryptSecret(row.webhook_url_enc, secret);
+  if (!webhookUrl) {
     return { webhooksSent: 0, alertsDelivered: 0 };
   }
 
   const publicUrl = env.PUBLIC_APP_URL?.trim().replace(/\/+$/, "") || "";
-  let webhooksSent = 0;
-  let alertsDelivered = 0;
-  const deliveredRowsToUpdate: Record<string, unknown>[] = [];
-  const maxWebhooksPerTick = 5;
+  const batch = alerts.slice(0, 10);
+  const embeds = batch.map(({ item, minPrice, onSaleCount, hasMore }) => {
+    const displayName = item.item_name_zhtw || item.item_name_ko;
+    const target = item.target_price ?? minPrice;
+    const pot = decodePotentials(item.extra_filter);
+    const potText =
+      pot && pot.lines.length > 0
+        ? `${pot.gradeLabel ? `[${pot.gradeLabel}] ` : ""}${pot.lines.join(" / ")}`
+        : null;
 
-  for (const row of whRes.data.slice(0, maxWebhooksPerTick)) {
-    const ownerAlerts = alertsByOwner.get(row.owner_discord_id);
-    if (!ownerAlerts || ownerAlerts.length === 0) continue;
-
-    const webhookUrl = await decryptSecret(row.webhook_url_enc, secret);
-    if (!webhookUrl) continue;
-
-    const batch = ownerAlerts.slice(0, 10);
-    const embeds = batch.map(({ item, minPrice, onSaleCount, hasMore }) => {
-      const displayName = item.item_name_zhtw || item.item_name_ko;
-      const target = item.target_price ?? minPrice;
-      const pot = decodePotentials(item.extra_filter);
-      const potText =
-        pot && pot.lines.length > 0
-          ? `${pot.gradeLabel ? `[${pot.gradeLabel}] ` : ""}${pot.lines.join(" / ")}`
-          : null;
-
-      const fields = [
-        { name: "目前最低價", value: `**${formatMesoZh(minPrice)}** (${minPrice.toLocaleString("en-US")})`, inline: true },
-        { name: "目標提醒價", value: `≤ ${formatMesoZh(target)}`, inline: true },
-        { name: "在售件數", value: `${onSaleCount}${hasMore ? "+" : ""} 件`, inline: true },
-      ];
-      if (potText) {
-        fields.push({ name: "追蹤潛能", value: potText, inline: false });
-      }
-
-      const fileParam = encodeURIComponent(`${item.item_name_ko}.png`);
-      const embed: Record<string, unknown> = {
-        title: `🔔 低價達標：${displayName}`,
-        color: 0x15803d,
-        fields,
-        thumbnail: {
-          url: publicUrl
-            ? `${publicUrl}/api/dict/image?file=${fileParam}`
-            : `${UPSTREAM_HOST}/images/items/${fileParam}`,
-        },
-        timestamp: nowIso,
-      };
-      if (publicUrl) {
-        embed.url = `${publicUrl}/?q=${encodeURIComponent(displayName)}`;
-      }
-      return embed;
-    });
-
-    const sendOnce = () =>
-      fetch(webhookUrl, {
-        method: "POST",
-        redirect: "error",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          username: "PUMS 交易所低價提醒",
-          embeds,
-        }),
-        signal: AbortSignal.timeout(8000),
-      });
-
-    let res: Response;
-    try {
-      res = await sendOnce();
-      if (res.status === 429) {
-        const retryAfterSec = Number(res.headers.get("Retry-After") ?? "0");
-        if (Number.isFinite(retryAfterSec) && retryAfterSec > 0 && retryAfterSec <= 2) {
-          await sleep(Math.ceil(retryAfterSec * 1000));
-          res = await sendOnce();
-        }
-      }
-    } catch {
-      continue;
+    const fields = [
+      {
+        name: "目前最低價",
+        value: `**${formatMesoZh(minPrice)}** (${minPrice.toLocaleString("en-US")})`,
+        inline: true,
+      },
+      { name: "目標提醒價", value: `≤ ${formatMesoZh(target)}`, inline: true },
+      { name: "在售件數", value: `${onSaleCount}${hasMore ? "+" : ""} 件`, inline: true },
+    ];
+    if (potText) {
+      fields.push({ name: "追蹤潛能", value: potText, inline: false });
     }
 
-    if (res.status === 401 || res.status === 404) {
-      await fetch(
-        `${baseDb}/rest/v1/discord_webhooks?owner_discord_id=eq.${encodeURIComponent(row.owner_discord_id)}`,
-        {
-          method: "PATCH",
-          headers: dbHeaders,
-          body: JSON.stringify({ enabled: false, invalid_reason: `discord_http_${res.status}` }),
-        },
-      ).catch(() => {});
-      continue;
+    const fileParam = encodeURIComponent(`${item.item_name_ko}.png`);
+    const embed: Record<string, unknown> = {
+      title: `🔔 低價達標：${displayName}`,
+      color: 0x15803d,
+      fields,
+      thumbnail: {
+        url: publicUrl
+          ? `${publicUrl}/api/dict/image?file=${fileParam}`
+          : `${UPSTREAM_HOST}/images/items/${fileParam}`,
+      },
+      timestamp: nowIso,
+    };
+    if (publicUrl) {
+      embed.url = `${publicUrl}/?q=${encodeURIComponent(displayName)}`;
     }
+    return embed;
+  });
 
-    if (res.ok) {
-      webhooksSent += 1;
-      alertsDelivered += batch.length;
-      for (const alerted of batch) {
-        deliveredRowsToUpdate.push({
-          id: alerted.item.id,
-          owner_discord_id: alerted.item.owner_discord_id ?? "legacy",
-          item_key: alerted.item.item_key,
-          item_code: alerted.item.item_code,
-          item_main_type: alerted.item.item_main_type,
-          item_sub_type: alerted.item.item_sub_type,
-          item_name_ko: alerted.item.item_name_ko,
-          item_name_zhtw: alerted.item.item_name_zhtw,
-          extra_filter: alerted.item.extra_filter ?? {},
-          target_price: alerted.item.target_price,
-          is_active: alerted.item.is_active,
-          last_synced_at: nowIso,
-          last_alerted_at: nowIso,
-          last_alerted_price: alerted.minPrice,
-        });
-      }
-    }
-  }
-
-  // Single bulk upsert for all delivered alerts (1 subrequest total instead of N per-item PATCHes)
-  if (deliveredRowsToUpdate.length > 0) {
-    const bulkRes = await fetch(`${baseDb}/rest/v1/watchlist_items?on_conflict=id`, {
+  const sendOnce = () =>
+    fetch(webhookUrl, {
       method: "POST",
-      headers: { ...dbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
-      body: JSON.stringify(deliveredRowsToUpdate),
+      redirect: "error",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "PUMS 交易所低價提醒",
+        embeds,
+      }),
+      signal: AbortSignal.timeout(8000),
     });
-    if (!bulkRes.ok) {
-      console.error(
-        `[cron] Failed to persist alert state (${bulkRes.status}): ${await bulkRes.text().catch(() => "")}`,
-      );
+
+  let res: Response;
+  try {
+    res = await sendOnce();
+    if (res.status === 429) {
+      const retryAfterSec = Number(res.headers.get("Retry-After") ?? "0");
+      if (Number.isFinite(retryAfterSec) && retryAfterSec > 0 && retryAfterSec <= 2) {
+        await sleep(Math.ceil(retryAfterSec * 1000));
+        res = await sendOnce();
+      }
     }
+  } catch {
+    return { webhooksSent: 0, alertsDelivered: 0 };
   }
 
-  return { webhooksSent, alertsDelivered };
+  if (res.status === 401 || res.status === 404) {
+    await fetch(`${baseDb}/rest/v1/discord_webhooks?id=eq.default`, {
+      method: "PATCH",
+      headers: dbHeaders,
+      body: JSON.stringify({ enabled: false, invalid_reason: `discord_http_${res.status}` }),
+    }).catch(() => {});
+    return { webhooksSent: 0, alertsDelivered: 0 };
+  }
+
+  if (!res.ok) {
+    return { webhooksSent: 0, alertsDelivered: 0 };
+  }
+
+  // Single bulk upsert for all delivered alerts (1 subrequest total)
+  const deliveredRowsToUpdate = batch.map((alerted) => ({
+    id: alerted.item.id,
+    item_key: alerted.item.item_key,
+    item_code: alerted.item.item_code,
+    item_main_type: alerted.item.item_main_type,
+    item_sub_type: alerted.item.item_sub_type,
+    item_name_ko: alerted.item.item_name_ko,
+    item_name_zhtw: alerted.item.item_name_zhtw,
+    extra_filter: alerted.item.extra_filter ?? {},
+    target_price: alerted.item.target_price,
+    is_active: alerted.item.is_active,
+    last_synced_at: nowIso,
+    last_alerted_at: nowIso,
+    last_alerted_price: alerted.minPrice,
+  }));
+
+  const bulkRes = await fetch(`${baseDb}/rest/v1/watchlist_items?on_conflict=id`, {
+    method: "POST",
+    headers: { ...dbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
+    body: JSON.stringify(deliveredRowsToUpdate),
+  });
+  if (!bulkRes.ok) {
+    console.error(
+      `[cron] Failed to persist alert state (${bulkRes.status}): ${await bulkRes.text().catch(() => "")}`,
+    );
+  }
+
+  return { webhooksSent: 1, alertsDelivered: batch.length };
 }
 
 export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<{
@@ -541,38 +520,27 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
     return { skippedReason: "market_closed", attempted: 0, written: 0, pruned };
   }
 
-  // 2. Bulk read active watchlist items ordered by oldest sync, deduplicating by item_key across users (1 subrequest)
+  // 2. Bulk read <= 20 oldest-synced active watchlist items (1 subrequest)
   const wlRes = await fetchJson<WatchlistItem[]>(
-    `${baseDb}/rest/v1/watchlist_items?select=*&is_active=eq.true&order=last_synced_at.asc.nullsfirst&limit=${MAX_ITEMS_PER_RUN * 3}`,
+    `${baseDb}/rest/v1/watchlist_items?select=*&is_active=eq.true&order=last_synced_at.asc.nullsfirst&limit=${MAX_ITEMS_PER_RUN}`,
     { headers: dbHeaders },
   );
   if (!wlRes.ok) {
     return { skippedReason: `watchlist_read_error_${wlRes.status}`, attempted: 0, written: 0, pruned };
   }
-  const rawItems = wlRes.data ?? [];
-  const itemsByKey = new Map<string, WatchlistItem[]>();
-  for (const item of rawItems) {
-    const group = itemsByKey.get(item.item_key);
-    if (group) {
-      group.push(item);
-    } else if (itemsByKey.size < MAX_ITEMS_PER_RUN) {
-      itemsByKey.set(item.item_key, [item]);
-    }
-  }
-  const uniqueGroups = [...itemsByKey.values()];
+  const items = wlRes.data ?? [];
   const bucketTs = floor5MinBucket(now);
   const nowIso = now.toISOString();
   const nowMs = now.getTime();
   const snapshotsToInsert: Record<string, unknown>[] = [];
   const syncedIds: string[] = [];
   const rearmIds: string[] = [];
-  const alertsByOwner = new Map<string, PendingAlert[]>();
+  const triggeredAlerts: PendingAlert[] = [];
   let hitRateLimit = false;
 
-  // 3. Poll /itemOption (PRICE_ASC) once per unique item_key with 400ms spacing (<= 20 subrequests)
-  for (let idx = 0; idx < uniqueGroups.length; idx++) {
-    const group = uniqueGroups[idx];
-    const item = group[0];
+  // 3. Poll /itemOption (PRICE_ASC) for each item with 400ms spacing (<= 20 subrequests)
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
     if (idx > 0) await sleep(REQUEST_SPACING_MS);
 
     const qs = new URLSearchParams({
@@ -604,7 +572,7 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
     }
     if (!listRes.ok || listRes.data?.code !== "SUCCESS") {
       if (listRes.status >= 200 && listRes.status < 500) {
-        for (const row of group) syncedIds.push(row.id);
+        syncedIds.push(item.id);
       }
       continue;
     }
@@ -637,27 +605,23 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
       captured_at: nowIso,
     });
 
-    for (const row of group) {
-      syncedIds.push(row.id);
-      const decision = evaluatePriceAlertDecision({
-        minPrice: lowest ? lowest.price : null,
-        targetPrice: row.target_price,
-        lastAlertedAt: row.last_alerted_at ?? null,
-        lastAlertedPrice: row.last_alerted_price ?? null,
-        nowMs,
+    syncedIds.push(item.id);
+    const decision = evaluatePriceAlertDecision({
+      minPrice: lowest ? lowest.price : null,
+      targetPrice: item.target_price,
+      lastAlertedAt: item.last_alerted_at ?? null,
+      lastAlertedPrice: item.last_alerted_price ?? null,
+      nowMs,
+    });
+    if (decision === "trigger" && lowest) {
+      triggeredAlerts.push({
+        item,
+        minPrice: lowest.price,
+        onSaleCount: filtered.length,
+        hasMore,
       });
-      if (decision === "trigger" && lowest && row.owner_discord_id) {
-        const list = alertsByOwner.get(row.owner_discord_id) ?? [];
-        list.push({
-          item: row,
-          minPrice: lowest.price,
-          onSaleCount: filtered.length,
-          hasMore,
-        });
-        alertsByOwner.set(row.owner_discord_id, list);
-      } else if (decision === "rearm") {
-        rearmIds.push(row.id);
-      }
+    } else if (decision === "rearm") {
+      rearmIds.push(item.id);
     }
   }
 
@@ -696,12 +660,18 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
     }).catch(() => {});
   }
 
-  // 6. Dispatch batched Discord Webhook alerts for triggered watchlist items
-  const alertResult = await dispatchDiscordAlerts(env, baseDb, dbHeaders, alertsByOwner, nowIso);
+  // 6. Dispatch 1 batched Discord Webhook alert for triggered watchlist items
+  const alertResult = await dispatchSharedDiscordAlerts(
+    env,
+    baseDb,
+    dbHeaders,
+    triggeredAlerts,
+    nowIso,
+  );
 
   // 7. Pre-warm 1 rotating Spotlight preset if upstream wasn't rate-limited and subrequest budget allows
   let spotlight: { scopeKey: string; matches: number; skipped?: string } | undefined;
-  if (!hitRateLimit && uniqueGroups.length <= 10 && alertResult.webhooksSent === 0) {
+  if (!hitRateLimit && items.length <= 12 && alertResult.webhooksSent === 0) {
     spotlight = await prewarmOneSpotlightPreset(env, now).catch((err) => ({
       scopeKey: "unknown",
       matches: 0,
@@ -710,7 +680,7 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
   }
 
   return {
-    attempted: uniqueGroups.length,
+    attempted: items.length,
     written: snapshotsToInsert.length,
     pruned,
     alertsDelivered: alertResult.alertsDelivered,

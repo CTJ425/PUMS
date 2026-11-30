@@ -1,5 +1,5 @@
 import type { WatchlistItem } from "../../../../shared/types.ts";
-import { resolveWatchlistOwner, verifySameOrigin } from "../../_lib/discordAuth.ts";
+import { verifySameOrigin, verifyWatchlistWriteAuth } from "../../_lib/discordAuth.ts";
 import { jsonResponse, type PagesEnv } from "../../_lib/upstream.ts";
 import { isSupabaseConfigured, supabaseFetch } from "../../_lib/supabase.ts";
 
@@ -19,7 +19,7 @@ export const onRequestPatch: PagesFunction<PagesEnv> = async ({
     return jsonResponse({ error: "Invalid watchlist ID" }, 400);
   }
 
-  const auth = await resolveWatchlistOwner(request, env, true);
+  const auth = await verifyWatchlistWriteAuth(request, env);
   if (!auth.ok) {
     return jsonResponse(
       { error: auth.reason, requiresAuth: Boolean(auth.requiresDiscordAuth) },
@@ -62,7 +62,7 @@ export const onRequestPatch: PagesFunction<PagesEnv> = async ({
 
   const res = await supabaseFetch<WatchlistItem[]>(
     env,
-    `watchlist_items?id=eq.${encodeURIComponent(id)}&owner_discord_id=eq.${encodeURIComponent(auth.ownerId)}`,
+    `watchlist_items?id=eq.${encodeURIComponent(id)}`,
     {
       method: "PATCH",
       headers: { Prefer: "return=representation" },
@@ -91,7 +91,7 @@ export const onRequestDelete: PagesFunction<PagesEnv> = async ({
     return jsonResponse({ error: "Invalid watchlist ID" }, 400);
   }
 
-  const auth = await resolveWatchlistOwner(request, env, true);
+  const auth = await verifyWatchlistWriteAuth(request, env);
   if (!auth.ok) {
     return jsonResponse(
       { error: auth.reason, requiresAuth: Boolean(auth.requiresDiscordAuth) },
@@ -104,7 +104,7 @@ export const onRequestDelete: PagesFunction<PagesEnv> = async ({
 
   const res = await supabaseFetch<unknown>(
     env,
-    `watchlist_items?id=eq.${encodeURIComponent(id)}&owner_discord_id=eq.${encodeURIComponent(auth.ownerId)}`,
+    `watchlist_items?id=eq.${encodeURIComponent(id)}`,
     { method: "DELETE" },
   );
   if (!res.ok) {

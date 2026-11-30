@@ -40,10 +40,10 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
     return jsonResponse({ error: parsed.error }, 400);
   }
 
-  // Enforce 60s anti-spam cooldown per user
+  // Enforce 60s anti-spam cooldown
   const existingRes = await supabaseFetch<Array<{ last_verify_sent_at: string | null }>>(
     env,
-    `discord_webhooks?select=last_verify_sent_at&owner_discord_id=eq.${encodeURIComponent(session.user.id)}&limit=1`,
+    "discord_webhooks?select=last_verify_sent_at&id=eq.default&limit=1",
   );
   if (!existingRes.ok) {
     return jsonResponse({ error: "資料庫讀取失敗。" }, 502);
@@ -58,7 +58,7 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
   }
 
   const code = generateSixDigitCode();
-  const codeHash = await sha256Hex(`${session.user.id}:${code}`);
+  const codeHash = await sha256Hex(`default:${code}`);
   const webhookUrlEnc = await encryptSecret(parsed.url, encKey);
   const nowIso = new Date().toISOString();
   const expiresIso = new Date(Date.now() + VERIFY_TTL_MS).toISOString();
@@ -100,13 +100,14 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
 
   const upsertRes = await supabaseFetch<unknown>(
     env,
-    "discord_webhooks?on_conflict=owner_discord_id",
+    "discord_webhooks?on_conflict=id",
     {
       method: "POST",
       headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
       body: JSON.stringify([
         {
-          owner_discord_id: session.user.id,
+          id: "default",
+          updated_by_discord_id: session.user.id,
           discord_username: displayName,
           webhook_url_enc: webhookUrlEnc,
           webhook_preview: parsed.preview,

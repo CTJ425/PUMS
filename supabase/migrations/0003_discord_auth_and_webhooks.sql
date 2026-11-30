@@ -1,37 +1,15 @@
--- Multi-user Discord OAuth2 Watchlist Isolation + Verified Discord Webhooks (v0.5.0)
+-- Discord OAuth2 Verification + Shared Watchlist Alert State + Verified Discord Webhook (v0.5.1)
 -- Run in Supabase SQL Editor after 0001_init.sql and 0002_cache_tables.sql
 
--- 1. Migrate watchlist_items to per-user ownership and alert dedupe state
+-- 1. Add alert deduplication columns to the shared watchlist_items table
 alter table public.watchlist_items
-  add column if not exists owner_discord_id text not null default 'legacy',
   add column if not exists last_alerted_at timestamptz,
   add column if not exists last_alerted_price bigint;
 
--- Allow multiple users to watch the same item_key while sharing price_snapshots history
-alter table public.price_snapshots
-  drop constraint if exists price_snapshots_item_key_fkey;
-
-alter table public.watchlist_items
-  drop constraint if exists watchlist_items_item_key_key;
-
-do $$
-begin
-  if not exists (
-    select 1
-    from pg_constraint
-    where conname = 'watchlist_items_owner_item_key_unique'
-  ) then
-    alter table public.watchlist_items
-      add constraint watchlist_items_owner_item_key_unique unique (owner_discord_id, item_key);
-  end if;
-end $$;
-
-create index if not exists idx_watchlist_owner_active
-  on public.watchlist_items (owner_discord_id, is_active, created_at desc);
-
--- 2. Per-user verified Discord Webhook channels (AES-GCM encrypted URL at rest)
+-- 2. Single shared verified Discord Webhook channel (AES-GCM encrypted URL at rest)
 create table if not exists public.discord_webhooks (
-  owner_discord_id text primary key,
+  id text primary key default 'default',
+  updated_by_discord_id text,
   discord_username text,
   webhook_url_enc text not null,
   webhook_preview text not null,

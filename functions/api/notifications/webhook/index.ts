@@ -8,7 +8,7 @@ import { isSupabaseConfigured, supabaseFetch } from "../../_lib/supabase.ts";
 import { jsonResponse, type PagesEnv } from "../../_lib/upstream.ts";
 
 interface DiscordWebhookRow {
-  owner_discord_id: string;
+  id: string;
   webhook_preview: string;
   verify_code_hash: string | null;
   verify_expires_at: string | null;
@@ -17,6 +17,8 @@ interface DiscordWebhookRow {
   enabled: boolean;
   invalid_reason: string | null;
 }
+
+const SHARED_WEBHOOK_ID = "default";
 
 function toStatus(row: DiscordWebhookRow | null): DiscordWebhookStatus {
   if (!row) {
@@ -57,7 +59,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env }) =>
 
   const res = await supabaseFetch<DiscordWebhookRow[]>(
     env,
-    `discord_webhooks?select=owner_discord_id,webhook_preview,verify_code_hash,verify_expires_at,last_verify_sent_at,verified_at,enabled,invalid_reason&owner_discord_id=eq.${encodeURIComponent(session.user.id)}&limit=1`,
+    `discord_webhooks?select=id,webhook_preview,verify_code_hash,verify_expires_at,last_verify_sent_at,verified_at,enabled,invalid_reason&id=eq.${SHARED_WEBHOOK_ID}&limit=1`,
   );
   if (!res.ok) {
     return jsonResponse({ error: "無法讀取 Webhook 設定。" }, 502);
@@ -89,7 +91,7 @@ export const onRequestPatch: PagesFunction<PagesEnv> = async ({ request, env }) 
 
   const existing = await supabaseFetch<DiscordWebhookRow[]>(
     env,
-    `discord_webhooks?select=owner_discord_id,verified_at&owner_discord_id=eq.${encodeURIComponent(session.user.id)}&limit=1`,
+    `discord_webhooks?select=id,verified_at&id=eq.${SHARED_WEBHOOK_ID}&limit=1`,
   );
   const row = existing.data?.[0];
   if (!row) {
@@ -101,11 +103,15 @@ export const onRequestPatch: PagesFunction<PagesEnv> = async ({ request, env }) 
 
   const patchRes = await supabaseFetch<DiscordWebhookRow[]>(
     env,
-    `discord_webhooks?owner_discord_id=eq.${encodeURIComponent(session.user.id)}`,
+    `discord_webhooks?id=eq.${SHARED_WEBHOOK_ID}`,
     {
       method: "PATCH",
       headers: { Prefer: "return=representation" },
-      body: JSON.stringify({ enabled: body.enabled, invalid_reason: body.enabled ? null : undefined }),
+      body: JSON.stringify({
+        enabled: body.enabled,
+        updated_by_discord_id: session.user.id,
+        ...(body.enabled ? { invalid_reason: null } : {}),
+      }),
     },
   );
   if (!patchRes.ok) {
@@ -128,7 +134,7 @@ export const onRequestDelete: PagesFunction<PagesEnv> = async ({ request, env })
 
   const delRes = await supabaseFetch<unknown>(
     env,
-    `discord_webhooks?owner_discord_id=eq.${encodeURIComponent(session.user.id)}`,
+    `discord_webhooks?id=eq.${SHARED_WEBHOOK_ID}`,
     { method: "DELETE" },
   );
   if (!delRes.ok) {

@@ -9,7 +9,6 @@ import { StatBadges } from "./StatBadges.tsx";
 interface WatchlistSidebarProps {
   items: WatchlistItem[];
   configured: boolean;
-  requiresAuth?: boolean;
   loading: boolean;
   hasWriteKey: boolean;
   discordAuth?: DiscordAuthStatus;
@@ -27,7 +26,6 @@ interface WatchlistSidebarProps {
 export function WatchlistSidebar({
   items,
   configured,
-  requiresAuth = false,
   loading,
   hasWriteKey,
   discordAuth,
@@ -45,38 +43,6 @@ export function WatchlistSidebar({
   const [targetInput, setTargetInput] = useState("");
 
   const renderCards = () => {
-    if (requiresAuth && discordAuth?.configured && !discordAuth.authenticated) {
-      return (
-        <div
-          className="space-y-2.5 rounded-lg border p-3.5 text-xs leading-relaxed"
-          style={{
-            borderColor: "var(--border)",
-            backgroundColor: "var(--bg-canvas)",
-            color: "var(--text-secondary)",
-          }}
-        >
-          <p className="font-semibold" style={{ color: "var(--text-primary)" }}>
-            請先登入 Discord 帳號
-          </p>
-          <p>
-            登入後即可建立專屬個人的低價追蹤清單，並綁定驗證您的 Discord Webhook 接收跌破目標價通知。
-          </p>
-          <button
-            type="button"
-            onClick={onDiscordLogin}
-            className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-semibold"
-            style={{
-              backgroundColor: "var(--accent-cta)",
-              color: "var(--accent-ink)",
-            }}
-          >
-            <LogIn size={13} aria-hidden="true" />
-            <span>使用 Discord 登入</span>
-          </button>
-        </div>
-      );
-    }
-
     if (items.length === 0) {
       return (
         <div
@@ -273,7 +239,7 @@ export function WatchlistSidebar({
         </p>
         <div className="flex items-center gap-1.5">
           {discordAuth?.configured ? (
-            discordAuth.authenticated && (
+            discordAuth.authenticated ? (
               <button
                 type="button"
                 onClick={onOpenDiscordWebhook}
@@ -296,6 +262,20 @@ export function WatchlistSidebar({
                     ? "DC 通知已啟用"
                     : "DC 通知設定"}
                 </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onDiscordLogin}
+                className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium hover:bg-[var(--bg-subtle)]"
+                style={{
+                  borderColor: "var(--accent)",
+                  color: "var(--accent-text)",
+                }}
+                title="登入 Discord 以編輯追蹤清單與設定 Webhook 通知"
+              >
+                <LogIn size={12} aria-hidden="true" />
+                <span>DC 登入編輯</span>
               </button>
             )
           ) : (

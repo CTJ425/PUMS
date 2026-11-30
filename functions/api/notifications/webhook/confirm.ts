@@ -11,7 +11,7 @@ import { jsonResponse, type PagesEnv } from "../../_lib/upstream.ts";
 const MAX_VERIFY_ATTEMPTS = 5;
 
 interface WebhookVerifyRow {
-  owner_discord_id: string;
+  id: string;
   webhook_url_enc: string;
   webhook_preview: string;
   verify_code_hash: string | null;
@@ -46,7 +46,7 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
 
   const res = await supabaseFetch<WebhookVerifyRow[]>(
     env,
-    `discord_webhooks?select=owner_discord_id,webhook_url_enc,webhook_preview,verify_code_hash,verify_expires_at,verify_attempts,last_verify_sent_at&owner_discord_id=eq.${encodeURIComponent(session.user.id)}&limit=1`,
+    "discord_webhooks?select=id,webhook_url_enc,webhook_preview,verify_code_hash,verify_expires_at,verify_attempts,last_verify_sent_at&id=eq.default&limit=1",
   );
   if (!res.ok) {
     return jsonResponse({ error: "資料庫讀取失敗。" }, 502);
@@ -62,13 +62,13 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
     return jsonResponse({ error: "驗證失敗次數過多，請重新寄送新的驗證碼。" }, 429);
   }
 
-  const candidateHash = await sha256Hex(`${session.user.id}:${code}`);
+  const candidateHash = await sha256Hex(`default:${code}`);
   if (!timingSafeEqualStr(candidateHash, row.verify_code_hash)) {
     const nextAttempts = (row.verify_attempts ?? 0) + 1;
     const locked = nextAttempts >= MAX_VERIFY_ATTEMPTS;
     await supabaseFetch<unknown>(
       env,
-      `discord_webhooks?owner_discord_id=eq.${encodeURIComponent(session.user.id)}`,
+      "discord_webhooks?id=eq.default",
       {
         method: "PATCH",
         body: JSON.stringify(
@@ -91,10 +91,11 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
   const nowIso = new Date().toISOString();
   const patchRes = await supabaseFetch<unknown>(
     env,
-    `discord_webhooks?owner_discord_id=eq.${encodeURIComponent(session.user.id)}`,
+    "discord_webhooks?id=eq.default",
     {
       method: "PATCH",
       body: JSON.stringify({
+        updated_by_discord_id: session.user.id,
         verified_at: nowIso,
         enabled: true,
         verify_code_hash: null,

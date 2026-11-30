@@ -534,7 +534,6 @@ export function MarketPage() {
               <WatchlistSidebar
                 items={watchlist.items}
                 configured={watchlist.configured}
-                requiresAuth={watchlist.requiresAuth}
                 loading={watchlist.loading}
                 hasWriteKey={watchlist.hasWriteKey}
                 discordAuth={discord.auth}
@@ -739,7 +738,6 @@ export function MarketPage() {
               <WatchlistSidebar
                 items={watchlist.items}
                 configured={watchlist.configured}
-                requiresAuth={watchlist.requiresAuth}
                 loading={watchlist.loading}
                 hasWriteKey={watchlist.hasWriteKey}
                 discordAuth={discord.auth}

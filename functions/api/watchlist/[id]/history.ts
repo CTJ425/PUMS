@@ -1,5 +1,4 @@
 import type { PriceSnapshotSummary, WatchlistItem } from "../../../../shared/types.ts";
-import { resolveWatchlistOwner } from "../../_lib/discordAuth.ts";
 import { jsonResponse, type PagesEnv } from "../../_lib/upstream.ts";
 import { isSupabaseConfigured, supabaseFetch } from "../../_lib/supabase.ts";
 
@@ -18,18 +17,13 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({
     return jsonResponse({ snapshots: [] }, 200);
   }
 
-  const auth = await resolveWatchlistOwner(request, env, false);
-  if (!auth.ok) {
-    return jsonResponse({ error: auth.reason }, auth.status);
-  }
-
   const url = new URL(request.url);
   const rawDays = Number(url.searchParams.get("days") ?? "7");
   const days = rawDays === 30 ? 30 : 7;
 
   const itemRes = await supabaseFetch<Pick<WatchlistItem, "item_key">[]>(
     env,
-    `watchlist_items?select=item_key&id=eq.${encodeURIComponent(id)}&owner_discord_id=eq.${encodeURIComponent(auth.ownerId)}&limit=1`,
+    `watchlist_items?select=item_key&id=eq.${encodeURIComponent(id)}&limit=1`,
   );
   if (!itemRes.ok) {
     return jsonResponse({ error: "Failed to locate item" }, 502);

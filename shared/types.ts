@@ -127,7 +127,6 @@ export interface GameInfoItemsFile {
 
 export interface WatchlistItem {
   id: string;
-  owner_discord_id?: string;
   item_key: string;
   item_code: string;
   item_main_type: string;

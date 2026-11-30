@@ -180,18 +180,17 @@ export async function getDiscordSession(
 }
 
 export type WatchlistAuthResult =
-  | { ok: true; ownerId: string; mode: "discord" | "legacy"; user?: DiscordUser }
+  | { ok: true; mode: "discord" | "legacy"; user?: DiscordUser }
   | { ok: false; status: number; reason: string; requiresDiscordAuth?: boolean };
 
 /**
- * Resolves the authenticated watchlist owner:
- * - When Discord OAuth2 is configured: requires a valid Discord session cookie (multi-user isolated).
- * - When Discord OAuth2 is NOT configured: falls back to legacy shared watchlist (write requires X-Watchlist-Key).
+ * Verifies write authorization for the shared watchlist:
+ * - When Discord OAuth2 is configured: requires a valid Discord session cookie.
+ * - When Discord OAuth2 is NOT configured: falls back to legacy X-Watchlist-Key.
  */
-export async function resolveWatchlistOwner(
+export async function verifyWatchlistWriteAuth(
   request: Request,
   env: PagesEnv,
-  requireWrite: boolean,
 ): Promise<WatchlistAuthResult> {
   if (isDiscordOAuthConfigured(env)) {
     const session = await getDiscordSession(request, env);
@@ -199,18 +198,16 @@ export async function resolveWatchlistOwner(
       return {
         ok: false,
         status: 401,
-        reason: "請先登入 Discord 帳號以管理個人追蹤清單與通知。",
+        reason: "請先登入 Discord 帳號以管理追蹤清單與通知。",
         requiresDiscordAuth: true,
       };
     }
-    return { ok: true, ownerId: session.user.id, mode: "discord", user: session.user };
+    return { ok: true, mode: "discord", user: session.user };
   }
 
-  if (requireWrite) {
-    const legacy = await verifyWatchlistWriteKey(request, env);
-    if (!legacy.ok) {
-      return { ok: false, status: legacy.status, reason: legacy.reason ?? "Unauthorized" };
-    }
+  const legacy = await verifyWatchlistWriteKey(request, env);
+  if (!legacy.ok) {
+    return { ok: false, status: legacy.status, reason: legacy.reason ?? "Unauthorized" };
   }
-  return { ok: true, ownerId: "legacy", mode: "legacy" };
+  return { ok: true, mode: "legacy" };
 }
