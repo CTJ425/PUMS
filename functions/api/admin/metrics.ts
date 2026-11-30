@@ -25,6 +25,20 @@ export interface ApiRouteMetric {
   errors: number;
 }
 
+export interface ApiHourlyBucket {
+  hour: string;
+  total: number;
+  api_count: number;
+  errors: number;
+  avg_ms: number;
+}
+
+export interface ApiLevelBreakdown {
+  info: number;
+  warn: number;
+  error: number;
+}
+
 export interface ApiLogEntry {
   id: number;
   ts: string;
@@ -68,11 +82,12 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env }) =>
   }
 
   const [metricsRes, logsRes] = await Promise.all([
-    supabaseFetch<{ summary: ApiMetricsSummary; byRoute: ApiRouteMetric[] }>(
-      env,
-      "rpc/get_api_metrics_24h",
-      { method: "POST", body: "{}" },
-    ),
+    supabaseFetch<{
+      summary: ApiMetricsSummary;
+      byRoute: ApiRouteMetric[];
+      hourly?: ApiHourlyBucket[];
+      byLevel?: ApiLevelBreakdown;
+    }>(env, "rpc/get_api_metrics_24h", { method: "POST", body: "{}" }),
     supabaseFetch<ApiLogEntry[]>(env, `api_logs?${logFilters.join("&")}`),
   ]);
 
@@ -82,6 +97,17 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env }) =>
       502,
     );
   }
+
+  const logs = logsRes.data ?? [];
+  const fallbackByLevel: ApiLevelBreakdown = logs.reduce(
+    (acc, row) => {
+      if (row.level === "error") acc.error += 1;
+      else if (row.level === "warn") acc.warn += 1;
+      else acc.info += 1;
+      return acc;
+    },
+    { info: 0, warn: 0, error: 0 },
+  );
 
   return privateJsonResponse(
     {
@@ -96,7 +122,9 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env }) =>
         relay_count: 0,
       },
       byRoute: metricsRes.data?.byRoute ?? [],
-      logs: logsRes.data ?? [],
+      hourly: metricsRes.data?.hourly ?? [],
+      byLevel: metricsRes.data?.byLevel ?? fallbackByLevel,
+      logs,
     },
     200,
   );

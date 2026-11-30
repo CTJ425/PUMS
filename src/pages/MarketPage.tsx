@@ -22,7 +22,6 @@ import {
   type SpotlightSlot,
   type SpotlightStatOp,
 } from "../../shared/spotlight.ts";
-import { AdminConsoleDialog } from "../components/AdminConsoleDialog.tsx";
 import { AdminLoginDialog } from "../components/AdminLoginDialog.tsx";
 import { AdvancedOptionsDialog } from "../components/AdvancedOptionsDialog.tsx";
 import { CategorySidebar } from "../components/CategorySidebar.tsx";
@@ -37,7 +36,7 @@ import { useDictionary } from "../hooks/useDictionary.ts";
 import { useMarketSearch } from "../hooks/useMarketSearch.ts";
 import { useWatchlist } from "../hooks/useWatchlist.ts";
 
-export function MarketPage() {
+export function MarketPage({ onOpenAdminPage }: { onOpenAdminPage?: () => void } = {}) {
   const { dict, dictReady, dictError } = useDictionary();
   const initialSearch = useMemo(() => {
     try {
@@ -58,7 +57,6 @@ export function MarketPage() {
   const admin = useAdminAuth();
   const [loginDialogOpen, setLoginDialogOpen] = useState(false);
   const [loginPromptError, setLoginPromptError] = useState<string | null>(null);
-  const [adminConsoleOpen, setAdminConsoleOpen] = useState(false);
 
   const openLoginModal = useCallback((reason?: string) => {
     setLoginPromptError(reason ?? null);
@@ -67,11 +65,15 @@ export function MarketPage() {
 
   const openAdminAction = useCallback(() => {
     if (admin.status.authenticated) {
-      setAdminConsoleOpen(true);
+      if (onOpenAdminPage) {
+        onOpenAdminPage();
+      } else {
+        window.location.href = "/admin";
+      }
     } else {
       openLoginModal();
     }
-  }, [admin.status.authenticated, openLoginModal]);
+  }, [admin.status.authenticated, onOpenAdminPage, openLoginModal]);
 
   const watchlist = useWatchlist({
     isAdmin: admin.status.authenticated,
@@ -224,13 +226,13 @@ export function MarketPage() {
   }, [applyColorSchemeMeta]);
 
   useEffect(() => {
-    if (!watchlistOpen || advOpen || adminConsoleOpen || loginDialogOpen) return;
+    if (!watchlistOpen || advOpen || loginDialogOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setWatchlistOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [watchlistOpen, advOpen, adminConsoleOpen, loginDialogOpen]);
+  }, [watchlistOpen, advOpen, loginDialogOpen]);
 
   useEffect(() => {
     const sp = new URLSearchParams();
@@ -687,7 +689,7 @@ export function MarketPage() {
           optionFilters={viewMode === "spotlight" ? [] : market.optionFilters}
           watchlistItems={watchlist.items}
           escapeBlocked={
-            advOpen || adminConsoleOpen || watchlistOpen || loginDialogOpen
+            advOpen || watchlistOpen || loginDialogOpen
           }
           dict={dict}
           onClose={() => setInspectTarget(null)}
@@ -773,17 +775,6 @@ export function MarketPage() {
         onLogin={async (u, p) => {
           await admin.login(u, p);
           setLoginPromptError(null);
-        }}
-      />
-
-      <AdminConsoleDialog
-        open={adminConsoleOpen}
-        username={admin.status.username}
-        onClose={() => setAdminConsoleOpen(false)}
-        onLogout={admin.logout}
-        onSessionExpired={() => {
-          admin.markLoggedOut();
-          openLoginModal("管理員登入已逾時，請重新登入。");
         }}
       />
 

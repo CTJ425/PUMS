@@ -33,10 +33,54 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
   } catch {
     return privateJsonResponse({ error: "Invalid JSON body" }, 400);
   }
-  if (typeof body.jobId !== "string" || !isSpotlightJobId(body.jobId)) {
+  const rawJobId = typeof body.jobId === "string" ? body.jobId.trim() : "";
+  if (rawJobId === "default") {
+    const cfgRes = await supabaseFetch<DiscordPushConfigRow[]>(
+      env,
+      "discord_push_config?select=id,default_webhook_url&id=eq.default&limit=1",
+    );
+    const defaultUrl = cfgRes.ok ? (cfgRes.data?.[0]?.default_webhook_url ?? null) : null;
+    const target = resolveJobWebhookTarget(defaultUrl, { webhookUrl: null, threadId: null });
+    if (!target) {
+      return privateJsonResponse({ error: "尚未儲存預設父頻道 Webhook URL。" }, 400);
+    }
+    const nowIso = new Date().toISOString();
+    let discordRes: Response;
+    let discordText = "";
+    try {
+      discordRes = await fetch(target.url, {
+        method: "POST",
+        redirect: "error",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username: "PUMS 交易所撿便宜機器人",
+          embeds: [
+            {
+              title: "✅ 測試連線成功｜預設父頻道 Webhook",
+              description:
+                "此預設父頻道 Webhook 連線正常！若此為論壇頻道（Forum），請為各職業填入子討論串 Thread ID 後點擊各職業的「發送測試」。",
+              color: 0x15803d,
+              timestamp: nowIso,
+            },
+          ],
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!discordRes.ok) discordText = await discordRes.text().catch(() => "");
+    } catch {
+      return privateJsonResponse({ error: "無法連線至 Discord Webhook，請確認網址是否正確。" }, 502);
+    }
+    if (!discordRes.ok) {
+      const classified = classifyDiscordError(discordRes.status, discordText, "default_webhook");
+      return privateJsonResponse({ error: classified.userMessageZh, code: classified.codeKey }, 400);
+    }
+    return privateJsonResponse({ ok: true, sentAt: nowIso, via: "default_webhook" }, 200);
+  }
+
+  if (!isSpotlightJobId(rawJobId)) {
     return privateJsonResponse({ error: "無效的職業代碼。" }, 400);
   }
-  const jobId = body.jobId;
+  const jobId = rawJobId;
 
   const [cfgRes, jobRes] = await Promise.all([
     supabaseFetch<DiscordPushConfigRow[]>(

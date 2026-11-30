@@ -290,9 +290,25 @@ export interface ApiLogEntry {
   detail: Record<string, unknown> | null;
 }
 
+export interface ApiHourlyBucket {
+  hour: string;
+  total: number;
+  api_count: number;
+  errors: number;
+  avg_ms: number;
+}
+
+export interface ApiLevelBreakdown {
+  info: number;
+  warn: number;
+  error: number;
+}
+
 export interface AdminMetricsResponse {
   summary: ApiMetricsSummary;
   byRoute: ApiRouteMetric[];
+  hourly: ApiHourlyBucket[];
+  byLevel: ApiLevelBreakdown;
   logs: ApiLogEntry[];
 }
 
@@ -366,7 +382,7 @@ export async function saveDiscordPushAdminState(
 }
 
 export async function testDiscordPushJob(
-  jobId: SpotlightJobId,
+  jobId: SpotlightJobId | "default",
 ): Promise<{ ok: boolean; sentAt: string; via: "job_webhook" | "default_webhook" }> {
   return fetchJson("/api/admin/discord-push/test", {
     method: "POST",
