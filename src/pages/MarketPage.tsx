@@ -22,16 +22,17 @@ import {
   type SpotlightSlot,
   type SpotlightStatOp,
 } from "../../shared/spotlight.ts";
+import { AdminConsoleDialog } from "../components/AdminConsoleDialog.tsx";
+import { AdminLoginDialog } from "../components/AdminLoginDialog.tsx";
 import { AdvancedOptionsDialog } from "../components/AdvancedOptionsDialog.tsx";
 import { CategorySidebar } from "../components/CategorySidebar.tsx";
 import { CommandBar } from "../components/CommandBar.tsx";
-import { DiscordPushSettingsDialog } from "../components/DiscordPushSettingsDialog.tsx";
 import { ItemInspector, type InspectTarget } from "../components/ItemInspector.tsx";
 import { JobSpotlightPanel } from "../components/JobSpotlightPanel.tsx";
 import { MarketCardList, type FilterChipItem } from "../components/MarketCardList.tsx";
 import { MobileBottomNav, type MobileNavTab } from "../components/MobileBottomNav.tsx";
-import { WatchlistKeyDialog } from "../components/WatchlistKeyDialog.tsx";
 import { WatchlistSidebar } from "../components/WatchlistSidebar.tsx";
+import { useAdminAuth } from "../hooks/useAdminAuth.ts";
 import { useDictionary } from "../hooks/useDictionary.ts";
 import { useMarketSearch } from "../hooks/useMarketSearch.ts";
 import { useWatchlist } from "../hooks/useWatchlist.ts";
@@ -54,11 +55,30 @@ export function MarketPage() {
     }
   }, []);
   const market = useMarketSearch(dict, dictReady, initialSearch);
-  const watchlist = useWatchlist();
+  const admin = useAdminAuth();
+  const [loginDialogOpen, setLoginDialogOpen] = useState(false);
+  const [loginPromptError, setLoginPromptError] = useState<string | null>(null);
+  const [adminConsoleOpen, setAdminConsoleOpen] = useState(false);
+
+  const openLoginModal = useCallback((reason?: string) => {
+    setLoginPromptError(reason ?? null);
+    setLoginDialogOpen(true);
+  }, []);
+
+  const openAdminAction = useCallback(() => {
+    if (admin.status.authenticated) {
+      setAdminConsoleOpen(true);
+    } else {
+      openLoginModal();
+    }
+  }, [admin.status.authenticated, openLoginModal]);
+
+  const watchlist = useWatchlist({
+    isAdmin: admin.status.authenticated,
+    onRequireLogin: openLoginModal,
+  });
 
   const [advOpen, setAdvOpen] = useState(false);
-  const [pushDialogOpen, setPushDialogOpen] = useState(false);
-  const [pendingOpenPushAfterKey, setPendingOpenPushAfterKey] = useState(false);
   const [watchlistOpen, setWatchlistOpen] = useState(false);
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
 
@@ -204,13 +224,13 @@ export function MarketPage() {
   }, [applyColorSchemeMeta]);
 
   useEffect(() => {
-    if (!watchlistOpen || advOpen || pushDialogOpen || watchlist.writeKeyModalOpen) return;
+    if (!watchlistOpen || advOpen || adminConsoleOpen || loginDialogOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setWatchlistOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [watchlistOpen, advOpen, pushDialogOpen, watchlist.writeKeyModalOpen]);
+  }, [watchlistOpen, advOpen, adminConsoleOpen, loginDialogOpen]);
 
   useEffect(() => {
     const sp = new URLSearchParams();
@@ -428,14 +448,8 @@ export function MarketPage() {
         watchlistCount={watchlist.items.length}
         watchlistOpen={watchlistOpen}
         onToggleWatchlist={() => setWatchlistOpen((o) => !o)}
-        onOpenDiscordPush={() => {
-          if (watchlist.hasWriteKey) {
-            setPushDialogOpen(true);
-          } else {
-            setPendingOpenPushAfterKey(true);
-            watchlist.setWriteKeyModalOpen(true);
-          }
-        }}
+        isAdmin={admin.status.authenticated}
+        onOpenAdminAction={openAdminAction}
         theme={theme}
         onCycleTheme={cycleTheme}
       />
@@ -513,9 +527,9 @@ export function MarketPage() {
                 items={watchlist.items}
                 configured={watchlist.configured}
                 loading={watchlist.loading}
-                hasWriteKey={watchlist.hasWriteKey}
+                isAdmin={admin.status.authenticated}
                 dict={dict}
-                onOpenWriteKey={() => watchlist.setWriteKeyModalOpen(true)}
+                onOpenAdminAction={openAdminAction}
                 onRefresh={() => void watchlist.reload()}
                 onSelect={(wl) =>
                   setInspectTarget({
@@ -673,7 +687,7 @@ export function MarketPage() {
           optionFilters={viewMode === "spotlight" ? [] : market.optionFilters}
           watchlistItems={watchlist.items}
           escapeBlocked={
-            advOpen || pushDialogOpen || watchlistOpen || watchlist.writeKeyModalOpen
+            advOpen || adminConsoleOpen || watchlistOpen || loginDialogOpen
           }
           dict={dict}
           onClose={() => setInspectTarget(null)}
@@ -713,9 +727,9 @@ export function MarketPage() {
                 items={watchlist.items}
                 configured={watchlist.configured}
                 loading={watchlist.loading}
-                hasWriteKey={watchlist.hasWriteKey}
+                isAdmin={admin.status.authenticated}
                 dict={dict}
-                onOpenWriteKey={() => watchlist.setWriteKeyModalOpen(true)}
+                onOpenAdminAction={openAdminAction}
                 onRefresh={() => void watchlist.reload()}
                 onSelect={(wl) => {
                   setWatchlistOpen(false);
@@ -749,29 +763,27 @@ export function MarketPage() {
         onApply={market.setOptionFilters}
       />
 
-      <WatchlistKeyDialog
-        open={watchlist.writeKeyModalOpen}
-        errorMessage={watchlist.authError}
+      <AdminLoginDialog
+        open={loginDialogOpen}
+        initialError={loginPromptError}
         onClose={() => {
-          setPendingOpenPushAfterKey(false);
-          watchlist.setWriteKeyModalOpen(false);
+          setLoginDialogOpen(false);
+          setLoginPromptError(null);
         }}
-        onSave={(key) => {
-          watchlist.saveWriteKey(key);
-          if (pendingOpenPushAfterKey && key.trim()) {
-            setPendingOpenPushAfterKey(false);
-            setPushDialogOpen(true);
-          }
+        onLogin={async (u, p) => {
+          await admin.login(u, p);
+          setLoginPromptError(null);
         }}
       />
 
-      <DiscordPushSettingsDialog
-        open={pushDialogOpen}
-        onClose={() => setPushDialogOpen(false)}
-        onAuthError={(err) => {
-          const handled = watchlist.handleAuthError(err);
-          if (handled) setPendingOpenPushAfterKey(true);
-          return handled;
+      <AdminConsoleDialog
+        open={adminConsoleOpen}
+        username={admin.status.username}
+        onClose={() => setAdminConsoleOpen(false)}
+        onLogout={admin.logout}
+        onSessionExpired={() => {
+          admin.markLoggedOut();
+          openLoginModal("管理員登入已逾時，請重新登入。");
         }}
       />
 

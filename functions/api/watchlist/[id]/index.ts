@@ -3,8 +3,8 @@ import { jsonResponse, type PagesEnv } from "../../_lib/upstream.ts";
 import {
   isSupabaseConfigured,
   supabaseFetch,
+  verifyAdminSession,
   verifySameOrigin,
-  verifyWatchlistWriteKey,
 } from "../../_lib/supabase.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -23,7 +23,7 @@ export const onRequestPatch: PagesFunction<PagesEnv> = async ({
     return jsonResponse({ error: "Invalid watchlist ID" }, 400);
   }
 
-  const auth = await verifyWatchlistWriteKey(request, env);
+  const auth = await verifyAdminSession(request, env);
   if (!auth.ok) {
     return jsonResponse({ error: auth.reason }, auth.status);
   }
@@ -92,7 +92,7 @@ export const onRequestDelete: PagesFunction<PagesEnv> = async ({
     return jsonResponse({ error: "Invalid watchlist ID" }, 400);
   }
 
-  const auth = await verifyWatchlistWriteKey(request, env);
+  const auth = await verifyAdminSession(request, env);
   if (!auth.ok) {
     return jsonResponse({ error: auth.reason }, auth.status);
   }

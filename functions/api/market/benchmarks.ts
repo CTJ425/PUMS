@@ -291,17 +291,22 @@ export const onRequestPost: PagesFunction<PagesEnv> = async (context) => {
   const edgeHits = requested.length - edgeMisses.length;
   const dbHits = edgeMisses.length - upstreamMisses.length;
   const rateLimitedCount = Object.values(benchmarks).filter((b) => b.rateLimited).length;
-  emitLog(rateLimitedCount > 0 ? "warn" : "info", {
-    event: "api_benchmarks",
-    route: "market/benchmarks",
-    status: 200,
-    requested: requested.length,
-    edgeHits,
-    dbHits,
-    upstreamFetched: newlyFetched.length,
-    rateLimited: rateLimitedCount,
-    ms: Date.now() - startedAt,
-  });
+  emitLog(
+    rateLimitedCount > 0 ? "warn" : "info",
+    {
+      event: "api_benchmarks",
+      route: "market/benchmarks",
+      status: 200,
+      requested: requested.length,
+      edgeHits,
+      dbHits,
+      upstreamFetched: newlyFetched.length,
+      rateLimited: rateLimitedCount,
+      ms: Date.now() - startedAt,
+    },
+    env,
+    ctx,
+  );
 
   // POST responses are non-cacheable per HTTP spec; client caches in localStorage L0
   return jsonResponse({ benchmarks }, 200, 0);

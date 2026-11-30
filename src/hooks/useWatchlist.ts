@@ -4,19 +4,19 @@ import {
   addWatchlistItem,
   deleteWatchlistItem,
   fetchWatchlist,
-  getStoredWatchlistKey,
-  setStoredWatchlistKey,
   updateWatchlistItem,
 } from "../lib/api.ts";
 
-export function useWatchlist() {
+export interface UseWatchlistOptions {
+  isAdmin: boolean;
+  onRequireLogin: (reason?: string) => void;
+}
+
+export function useWatchlist({ isAdmin, onRequireLogin }: UseWatchlistOptions) {
   const [items, setItems] = useState<WatchlistItem[]>([]);
   const [configured, setConfigured] = useState(true);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [writeKeyModalOpen, setWriteKeyModalOpen] = useState(false);
-  const [hasWriteKey, setHasWriteKey] = useState(() => Boolean(getStoredWatchlistKey()));
   const reloadSeqRef = useRef(0);
 
   const reload = useCallback(async () => {
@@ -42,40 +42,25 @@ export function useWatchlist() {
     void reload();
   }, [reload]);
 
-  const handleAuthError = useCallback((err: unknown): boolean => {
-    const status = (err as { status?: number } | null)?.status;
-    if (status === 401 || status === 403) {
-      setStoredWatchlistKey("");
-      setHasWriteKey(false);
-      setAuthError(
-        status === 403 ? "密鑰驗證失敗，請確認密碼是否正確。" : "請先設定管理密鑰後再操作。",
-      );
-      setWriteKeyModalOpen(true);
-      return true;
-    }
-    return false;
-  }, []);
+  const handleAuthError = useCallback(
+    (err: unknown): boolean => {
+      const status = (err as { status?: number } | null)?.status;
+      if (status === 401 || status === 403) {
+        onRequireLogin("管理員登入已逾時，請重新登入。");
+        return true;
+      }
+      return false;
+    },
+    [onRequireLogin],
+  );
 
   const ensureCanWrite = useCallback((): boolean => {
-    if (!getStoredWatchlistKey()) {
-      setAuthError(null);
-      setWriteKeyModalOpen(true);
+    if (!isAdmin) {
+      onRequireLogin();
       return false;
     }
     return true;
-  }, []);
-
-  const saveWriteKey = useCallback((key: string) => {
-    setStoredWatchlistKey(key);
-    setHasWriteKey(Boolean(key.trim()));
-    setAuthError(null);
-    setWriteKeyModalOpen(false);
-  }, []);
-
-  const setWriteKeyDialogOpen = useCallback((open: boolean) => {
-    if (!open) setAuthError(null);
-    setWriteKeyModalOpen(open);
-  }, []);
+  }, [isAdmin, onRequireLogin]);
 
   const addItem = useCallback(
     async (payload: Parameters<typeof addWatchlistItem>[0]): Promise<boolean> => {
@@ -136,12 +121,6 @@ export function useWatchlist() {
     configured,
     loading,
     error,
-    authError,
-    hasWriteKey,
-    writeKeyModalOpen,
-    setWriteKeyModalOpen: setWriteKeyDialogOpen,
-    handleAuthError,
-    saveWriteKey,
     reload,
     addItem,
     setTargetPrice,

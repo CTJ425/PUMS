@@ -1,6 +1,6 @@
 # 玩樂宇宙交易所看板（Rebirth Maple Market Companion）
 
-> 目前版本：**`v0.6.0`**（Discord 職業重點裝備自動撿便宜推送系統：支援父頻道 + 子討論串 Thread ID 分流、管理員自訂各職業武器／防具門檻與單價上限、5 分鐘 Cron 自動輪詢繁中推送）
+> 目前版本：**`v0.7.0`**（Supabase 管理員帳密登入 + 管理後台整合 Discord 自動推送設定與 24h API／Cron 效能日誌監控）
 
 整合 **繁體中文雙語詞典**、**67 項官方能力與潛能進階篩選**、**各職業重點裝備即時掃描**、**30 日歷史均價價差比較（方案 A）** 與 **5 分鐘定時低價追蹤看板** 的全端 Web 應用，部署架構採用 **Cloudflare Pages（靜態前端 + Pages Functions）**、**Cloudflare Workers Cron** 與 **Supabase（PostgreSQL）**。
 

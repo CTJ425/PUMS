@@ -1,59 +1,159 @@
+import { sha256Hex } from "../../../shared/discord.ts";
 import type { PagesEnv } from "./upstream.ts";
+
+export const ADMIN_SESSION_COOKIE = "pums_admin_session";
+export const ADMIN_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 
 export function isSupabaseConfigured(env: PagesEnv): boolean {
   return Boolean(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY);
 }
 
-/** Dedicated 32+ char AES-GCM key for encrypting Discord Webhook URLs at rest. */
-export function getWebhookEncryptionKey(env: PagesEnv): string | null {
-  const key = env.WEBHOOK_ENCRYPTION_KEY?.trim();
-  return key && key.length >= 16 ? key : null;
+export function isHttpsRequest(request: Request): boolean {
+  try {
+    return new URL(request.url).protocol === "https:";
+  } catch {
+    return true;
+  }
 }
 
-/** Defense-in-depth CSRF Origin check for mutating admin endpoints. */
+export function getSessionCookieName(secure: boolean): string {
+  return secure ? `__Host-${ADMIN_SESSION_COOKIE}` : ADMIN_SESSION_COOKIE;
+}
+
+/**
+ * Strict CSRF same-origin check for cookie-authenticated mutations.
+ * Requires Origin (or fallback Referer origin) to match the request origin.
+ */
 export function verifySameOrigin(request: Request): boolean {
-  const origin = request.headers.get("Origin");
-  if (!origin) return true;
+  let expectedOrigin: string;
   try {
-    return origin === new URL(request.url).origin;
+    expectedOrigin = new URL(request.url).origin;
   } catch {
     return false;
   }
+  const origin = request.headers.get("Origin");
+  if (origin) {
+    return origin === expectedOrigin;
+  }
+  const referer = request.headers.get("Referer");
+  if (referer) {
+    try {
+      return new URL(referer).origin === expectedOrigin;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
-/** Constant-time equality via SHA-256 digests so secret length/prefix never leaks. */
-export async function verifyWatchlistWriteKey(
+export function readCookie(request: Request, name: string): string | null {
+  const header = request.headers.get("Cookie");
+  if (!header) return null;
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx < 0) continue;
+    if (part.slice(0, idx).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+export function readAdminSessionToken(request: Request): string | null {
+  return (
+    readCookie(request, `__Host-${ADMIN_SESSION_COOKIE}`) ??
+    readCookie(request, ADMIN_SESSION_COOKIE)
+  );
+}
+
+export function buildAdminSessionCookie(token: string, secure: boolean): string {
+  return [
+    `${getSessionCookieName(secure)}=${token}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    `Max-Age=${ADMIN_SESSION_TTL_SECONDS}`,
+    ...(secure ? ["Secure"] : []),
+  ].join("; ");
+}
+
+export function clearAdminSessionCookie(secure: boolean): string {
+  return [
+    `${getSessionCookieName(secure)}=`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    "Max-Age=0",
+    ...(secure ? ["Secure"] : []),
+  ].join("; ");
+}
+
+export function privateJsonResponse(
+  body: unknown,
+  status = 200,
+  extraHeaders: Record<string, string> = {},
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store, private",
+      ...extraHeaders,
+    },
+  });
+}
+
+export interface AdminSessionAuthResult {
+  ok: boolean;
+  status: number;
+  adminId?: string;
+  username?: string;
+  tokenHash?: string;
+  reason?: string;
+}
+
+/** Verifies admin session cookie against public.admin_sessions in Supabase. */
+export async function verifyAdminSession(
   request: Request,
   env: PagesEnv,
-): Promise<{ ok: boolean; status: number; reason?: string }> {
-  const expected = env.WATCHLIST_WRITE_KEY?.trim();
-  if (!expected) {
-    return {
-      ok: false,
-      status: 503,
-      reason: "Server WATCHLIST_WRITE_KEY is not configured.",
-    };
+): Promise<AdminSessionAuthResult> {
+  if (!isSupabaseConfigured(env)) {
+    return { ok: false, status: 503, reason: "Supabase is not configured." };
   }
-  const supplied = request.headers.get("X-Watchlist-Key")?.trim() ?? "";
-  if (!supplied) {
-    return { ok: false, status: 401, reason: "Missing X-Watchlist-Key header." };
+  const token = readAdminSessionToken(request);
+  if (!token || !/^[a-f0-9]{64}$/.test(token)) {
+    return { ok: false, status: 401, reason: "請先登入管理員帳號。" };
   }
 
-  const enc = new TextEncoder();
-  const [hashA, hashB] = await Promise.all([
-    crypto.subtle.digest("SHA-256", enc.encode(supplied)),
-    crypto.subtle.digest("SHA-256", enc.encode(expected)),
-  ]);
-  const bytesA = new Uint8Array(hashA);
-  const bytesB = new Uint8Array(hashB);
-  let diff = 0;
-  for (let i = 0; i < bytesA.length; i++) {
-    diff |= bytesA[i] ^ bytesB[i];
+  const tokenHash = await sha256Hex(token);
+  const nowIso = new Date().toISOString();
+  const sessRes = await supabaseFetch<Array<{ admin_id: string; expires_at: string }>>(
+    env,
+    `admin_sessions?select=admin_id,expires_at&token_hash=eq.${encodeURIComponent(tokenHash)}&expires_at=gt.${encodeURIComponent(nowIso)}&limit=1`,
+  );
+  if (!sessRes.ok) {
+    return { ok: false, status: 502, reason: "驗證連線失敗，請稍後再試。" };
   }
-  if (diff !== 0) {
-    return { ok: false, status: 403, reason: "Invalid X-Watchlist-Key." };
+  const session = sessRes.data?.[0];
+  if (!session) {
+    return { ok: false, status: 401, reason: "管理員登入已逾時，請重新登入。" };
   }
-  return { ok: true, status: 200 };
+
+  const acctRes = await supabaseFetch<Array<{ username: string }>>(
+    env,
+    `admin_accounts?select=username&id=eq.${encodeURIComponent(session.admin_id)}&limit=1`,
+  );
+  return {
+    ok: true,
+    status: 200,
+    adminId: session.admin_id,
+    username: acctRes.data?.[0]?.username ?? "admin",
+    tokenHash,
+  };
 }
 
 export async function supabaseFetch<T>(
@@ -74,7 +174,6 @@ export async function supabaseFetch<T>(
 
   const headers = new Headers(init.headers);
   headers.set("apikey", serviceKey);
-  // New Supabase opaque keys (sb_secret_...) are not JWTs; only send Bearer for legacy JWTs
   if (!serviceKey.startsWith("sb_")) {
     headers.set("Authorization", `Bearer ${serviceKey}`);
   }

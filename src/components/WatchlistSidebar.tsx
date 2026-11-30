@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Bell, KeyRound, RefreshCw, Trash2 } from "lucide-react";
+import { Bell, Lock, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
 import type { WatchlistItem } from "../../shared/types.ts";
 import type { BilingualDictionary } from "../lib/dictionary.ts";
 import { formatMesoCompact, formatMesoExact, formatRelativeTime } from "../lib/format.ts";
@@ -10,9 +10,9 @@ interface WatchlistSidebarProps {
   items: WatchlistItem[];
   configured: boolean;
   loading: boolean;
-  hasWriteKey: boolean;
+  isAdmin: boolean;
   dict: BilingualDictionary;
-  onOpenWriteKey: () => void;
+  onOpenAdminAction: () => void;
   onRefresh: () => void;
   onSelect: (item: WatchlistItem) => void;
   onUpdateTarget: (id: string, targetPrice: number | null) => Promise<boolean>;
@@ -23,9 +23,9 @@ export function WatchlistSidebar({
   items,
   configured,
   loading,
-  hasWriteKey,
+  isAdmin,
   dict,
-  onOpenWriteKey,
+  onOpenAdminAction,
   onRefresh,
   onSelect,
   onUpdateTarget,
@@ -232,16 +232,25 @@ export function WatchlistSidebar({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={onOpenWriteKey}
+            onClick={onOpenAdminAction}
             className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium hover:bg-[var(--bg-subtle)]"
             style={{
-              borderColor: hasWriteKey ? "var(--positive)" : "var(--border)",
-              color: hasWriteKey ? "var(--positive-ink)" : "var(--text-secondary)",
+              borderColor: isAdmin ? "var(--positive)" : "var(--border)",
+              color: isAdmin ? "var(--positive-ink)" : "var(--text-secondary)",
             }}
-            title="管理共用追蹤清單與 Discord 推送編輯權限"
+            title={isAdmin ? "開啟管理後台" : "登入管理員以編輯追蹤清單"}
           >
-            <KeyRound size={12} aria-hidden="true" />
-            <span>{hasWriteKey ? "已解鎖編輯" : "編輯金鑰"}</span>
+            {isAdmin ? (
+              <>
+                <ShieldCheck size={12} aria-hidden="true" />
+                <span>管理後台</span>
+              </>
+            ) : (
+              <>
+                <Lock size={12} aria-hidden="true" />
+                <span>管理員登入</span>
+              </>
+            )}
           </button>
           <button
             type="button"

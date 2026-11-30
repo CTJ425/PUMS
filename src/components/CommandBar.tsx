@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Bell, Bookmark, Moon, Search, Store, Sun, X } from "lucide-react";
+import { Bookmark, Lock, Moon, Search, ShieldCheck, Store, Sun, X } from "lucide-react";
 import type { SearchCandidate } from "../lib/dictionary.ts";
 import { formatMesoCompact } from "../lib/format.ts";
 
@@ -17,7 +17,8 @@ interface CommandBarProps {
   watchlistCount: number;
   watchlistOpen: boolean;
   onToggleWatchlist: () => void;
-  onOpenDiscordPush: () => void;
+  isAdmin: boolean;
+  onOpenAdminAction: () => void;
   theme: "system" | "light" | "dark";
   onCycleTheme: () => void;
 }
@@ -36,7 +37,8 @@ export function CommandBar({
   watchlistCount,
   watchlistOpen,
   onToggleWatchlist,
-  onOpenDiscordPush,
+  isAdmin,
+  onOpenAdminAction,
   theme,
   onCycleTheme,
 }: CommandBarProps) {
@@ -282,22 +284,30 @@ export function CommandBar({
           )}
         </div>
 
-        {/* Right: Discord Push Admin, Watchlist Drawer Trigger, Theme Toggle, Subtle Version Tag */}
+        {/* Right: Admin Login/Console, Watchlist Drawer Trigger, Theme Toggle, Subtle Version Tag */}
         <div className="order-2 flex items-center gap-2 text-xs md:order-3">
           <button
             type="button"
-            onClick={onOpenDiscordPush}
+            onClick={onOpenAdminAction}
             className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium transition-colors hover:bg-[var(--bg-subtle)]"
             style={{
-              borderColor: "var(--border)",
-              backgroundColor: "var(--bg-surface)",
-              color: "var(--text-primary)",
+              borderColor: isAdmin ? "var(--positive)" : "var(--border)",
+              backgroundColor: isAdmin ? "var(--positive-soft)" : "var(--bg-surface)",
+              color: isAdmin ? "var(--positive-ink)" : "var(--text-primary)",
             }}
-            title="管理各職業 Discord 自動撿便宜推送規則"
+            title={isAdmin ? "開啟管理後台（Discord 推送與效能監控）" : "管理員登入"}
           >
-            <Bell size={13} aria-hidden="true" style={{ color: "var(--accent-text)" }} />
-            <span className="hidden sm:inline">DC 推送設定</span>
-            <span className="sm:hidden">DC 推送</span>
+            {isAdmin ? (
+              <>
+                <ShieldCheck size={13} aria-hidden="true" />
+                <span>管理後台</span>
+              </>
+            ) : (
+              <>
+                <Lock size={13} aria-hidden="true" />
+                <span>管理員登入</span>
+              </>
+            )}
           </button>
 
           <button

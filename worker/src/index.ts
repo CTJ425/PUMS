@@ -1,7 +1,4 @@
-import {
-  decryptSecret,
-  evaluatePriceAlertDecision,
-} from "../../shared/discord.ts";
+import { evaluatePriceAlertDecision } from "../../shared/discord.ts";
 import {
   buildSpotlightDiscordEmbeds,
   classifyDiscordError,
@@ -49,15 +46,13 @@ export interface CronEnv {
   SUPABASE_SERVICE_ROLE_KEY: string;
   UPSTREAM_RELAY_URL?: string;
   UPSTREAM_RELAY_SECRET?: string;
-  /** Dedicated 32+ char key matching Pages WEBHOOK_ENCRYPTION_KEY for AES-GCM decryption */
-  WEBHOOK_ENCRYPTION_KEY?: string;
   /** Optional public URL of the PUMS web app (e.g. https://pums.pages.dev) for Discord Embed links/icons */
   PUBLIC_APP_URL?: string;
 }
 
 interface DiscordPushConfigRow {
   id: string;
-  default_webhook_url_enc: string | null;
+  default_webhook_url: string | null;
   enabled: boolean;
   cooldown_minutes: number;
   top_n: number;
@@ -66,7 +61,7 @@ interface DiscordPushConfigRow {
 interface DiscordJobRuleRow {
   job_id: SpotlightJobId;
   enabled: boolean;
-  webhook_url_enc: string | null;
+  webhook_url: string | null;
   thread_id: string | null;
   push_weapon: boolean;
   weapon_op: SpotlightStatOp;
@@ -105,8 +100,6 @@ const MAX_WATCHLIST_ITEMS_DEFAULT = 20;
 const MAX_WATCHLIST_ITEMS_WITH_PUSH = 10;
 const SUBREQUEST_HARD_CAP = 44;
 const REQUEST_SPACING_MS = 400;
-const RETENTION_DAYS = 30;
-const BENCHMARK_CACHE_RETENTION_DAYS = 7;
 const LOCALE_CACHE_TTL_MS = 6 * 3600 * 1000;
 
 const SPOTLIGHT_PRESETS: ReadonlyArray<{ job: SpotlightJobId; slot: SpotlightSlot }> =
@@ -583,31 +576,16 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
   const nowIso = now.toISOString();
   const nowMs = now.getTime();
 
-  // Daily retention cleanup at 00:00–00:09 UTC
+  // Daily retention cleanup once at 00:00–00:04 UTC via consolidated RPC (1 subrequest instead of 5)
   let pruned = false;
-  if (now.getUTCHours() === 0 && now.getUTCMinutes() < 10) {
-    const cutoff = new Date(nowMs - RETENTION_DAYS * 86400 * 1000).toISOString();
+  if (now.getUTCHours() === 0 && now.getUTCMinutes() < 5) {
     budget.consume(1);
-    const pruneRes = await fetch(
-      `${baseDb}/rest/v1/price_snapshots?captured_at=lt.${encodeURIComponent(cutoff)}`,
-      { method: "DELETE", headers: dbHeaders },
-    );
+    const pruneRes = await fetch(`${baseDb}/rest/v1/rpc/prune_old_records`, {
+      method: "POST",
+      headers: dbHeaders,
+      body: "{}",
+    });
     if (pruneRes.ok) pruned = true;
-
-    const benchCutoff = new Date(
-      nowMs - BENCHMARK_CACHE_RETENTION_DAYS * 86400 * 1000,
-    ).toISOString();
-    budget.consume(1);
-    await fetch(
-      `${baseDb}/rest/v1/benchmark_cache?updated_at=lt.${encodeURIComponent(benchCutoff)}`,
-      { method: "DELETE", headers: dbHeaders },
-    ).catch(() => {});
-
-    budget.consume(1);
-    await fetch(
-      `${baseDb}/rest/v1/discord_push_history?last_pushed_at=lt.${encodeURIComponent(cutoff)}`,
-      { method: "DELETE", headers: dbHeaders },
-    ).catch(() => {});
   }
 
   // 1. Check upstream market maintenance status
@@ -651,27 +629,22 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
   ]);
   const pushCfg = pushCfgRes.ok ? (pushCfgRes.data?.[0] ?? null) : null;
   const pushRules = pushRulesRes.ok ? (pushRulesRes.data ?? []) : [];
-  const encKey = env.WEBHOOK_ENCRYPTION_KEY?.trim() || null;
-  const defaultWebhookUrl =
-    encKey && pushCfg?.default_webhook_url_enc
-      ? await decryptSecret(pushCfg.default_webhook_url_enc, encKey)
-      : null;
+  const defaultWebhookUrl = pushCfg?.default_webhook_url?.trim() || null;
 
-  const nextPushTarget =
-    pushCfg?.enabled && encKey
-      ? pickNextScanTarget(
-          pushRules.map((r) => ({
-            jobId: r.job_id,
-            enabled: r.enabled,
-            hasWebhook: Boolean(r.webhook_url_enc),
-            pushWeapon: r.push_weapon,
-            pushArmour: r.push_armour,
-            lastWeaponScannedAt: r.last_weapon_scanned_at,
-            lastArmourScannedAt: r.last_armour_scanned_at,
-          })),
-          Boolean(defaultWebhookUrl),
-        )
-      : null;
+  const nextPushTarget = pushCfg?.enabled
+    ? pickNextScanTarget(
+        pushRules.map((r) => ({
+          jobId: r.job_id,
+          enabled: r.enabled,
+          hasWebhook: Boolean(r.webhook_url),
+          pushWeapon: r.push_weapon,
+          pushArmour: r.push_armour,
+          lastWeaponScannedAt: r.last_weapon_scanned_at,
+          lastArmourScannedAt: r.last_armour_scanned_at,
+        })),
+        Boolean(defaultWebhookUrl),
+      )
+    : null;
 
   // Cap watchlist items per run to 10 when Spotlight push is active so Spotlight is never starved
   const watchlistLimit = nextPushTarget
@@ -842,7 +815,7 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
   let spotlightDealsPushed = 0;
 
   if (!hitRateLimit && budget.canSpend(8)) {
-    if (nextPushTarget && pushCfg && encKey) {
+    if (nextPushTarget && pushCfg) {
       const rule = pushRules.find((r) => r.job_id === nextPushTarget.jobId)!;
       const isWeapon = nextPushTarget.slot === "weapon";
       const ruleOp = isWeapon ? rule.weapon_op : rule.armour_op;
@@ -924,11 +897,8 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
         let disableDefaultWebhook = false;
 
         if (deals.length > 0) {
-          const jobUrl = rule.webhook_url_enc
-            ? await decryptSecret(rule.webhook_url_enc, encKey)
-            : null;
           const target = resolveJobWebhookTarget(defaultWebhookUrl, {
-            webhookUrl: jobUrl,
+            webhookUrl: rule.webhook_url ?? null,
             threadId: rule.thread_id,
           });
 
@@ -1075,32 +1045,66 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
   };
 }
 
+async function persistCronLog(
+  env: CronEnv,
+  level: "info" | "warn" | "error",
+  event: string,
+  ms: number,
+  detail: Record<string, unknown>,
+): Promise<void> {
+  const baseDb = env.SUPABASE_URL?.trim().replace(/\/+$/, "");
+  if (!baseDb || !env.SUPABASE_SERVICE_ROLE_KEY?.trim()) return;
+  await fetch(`${baseDb}/rest/v1/api_logs`, {
+    method: "POST",
+    headers: { ...supabaseHeaders(env), Prefer: "return=minimal" },
+    body: JSON.stringify([
+      {
+        ts: new Date().toISOString(),
+        source: "cron",
+        level,
+        event,
+        route: "cron/scheduled",
+        status: level === "error" ? 500 : 200,
+        ms: Math.max(0, Math.trunc(ms)),
+        detail,
+      },
+    ]),
+    signal: AbortSignal.timeout(4000),
+  }).catch(() => {});
+}
+
 export default {
   async scheduled(_event: ScheduledEvent, env: CronEnv, ctx: ExecutionContext): Promise<void> {
     const startedAt = Date.now();
     ctx.waitUntil(
       runWatchlistSync(env)
-        .then((summary) => {
+        .then(async (summary) => {
+          const ms = Date.now() - startedAt;
+          const level = summary.skippedReason || summary.spotlight?.skipped ? "warn" : "info";
           console.log(
             JSON.stringify({
               ts: new Date().toISOString(),
-              level: "info",
+              level,
               event: "cron_sync",
-              ms: Date.now() - startedAt,
+              ms,
               ...summary,
             }),
           );
+          await persistCronLog(env, level, "cron_sync", ms, summary);
         })
-        .catch((err) => {
+        .catch(async (err) => {
+          const ms = Date.now() - startedAt;
+          const errorMsg = err instanceof Error ? err.message : String(err);
           console.error(
             JSON.stringify({
               ts: new Date().toISOString(),
               level: "error",
               event: "cron_sync_fatal",
-              ms: Date.now() - startedAt,
-              error: err instanceof Error ? err.message : String(err),
+              ms,
+              error: errorMsg,
             }),
           );
+          await persistCronLog(env, "error", "cron_sync_fatal", ms, { error: errorMsg });
         }),
     );
   },

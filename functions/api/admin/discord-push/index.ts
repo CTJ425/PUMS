@@ -1,4 +1,4 @@
-import { encryptSecret, parseDiscordWebhookUrl } from "../../../../shared/discord.ts";
+import { parseDiscordWebhookUrl } from "../../../../shared/discord.ts";
 import {
   parseDiscordThreadId,
   type DiscordJobRuleDto,
@@ -15,19 +15,19 @@ import {
   type SpotlightStatOp,
 } from "../../../../shared/spotlight.ts";
 import {
-  getWebhookEncryptionKey,
   isSupabaseConfigured,
+  privateJsonResponse,
   supabaseFetch,
+  verifyAdminSession,
   verifySameOrigin,
-  verifyWatchlistWriteKey,
 } from "../../_lib/supabase.ts";
-import { jsonResponse, type PagesEnv } from "../../_lib/upstream.ts";
+import type { PagesEnv } from "../../_lib/upstream.ts";
 
 const MAX_PRICE_BOUND = 9_000_000_000_000;
 
 export interface DiscordPushConfigRow {
   id: string;
-  default_webhook_url_enc: string | null;
+  default_webhook_url?: string | null;
   default_webhook_preview: string | null;
   enabled: boolean;
   cooldown_minutes: number;
@@ -38,7 +38,7 @@ export interface DiscordPushConfigRow {
 export interface DiscordJobRuleRow {
   job_id: SpotlightJobId;
   enabled: boolean;
-  webhook_url_enc: string | null;
+  webhook_url?: string | null;
   webhook_preview: string | null;
   thread_id: string | null;
   push_weapon: boolean;
@@ -55,6 +55,10 @@ export interface DiscordJobRuleRow {
   last_error: string | null;
   updated_at: string | null;
 }
+
+const PUBLIC_CFG_COLS = "id,default_webhook_preview,enabled,cooldown_minutes,top_n,updated_at";
+const PUBLIC_JOB_COLS =
+  "job_id,enabled,webhook_preview,thread_id,push_weapon,weapon_op,weapon_threshold,weapon_max_price,push_armour,armour_op,armour_threshold,armour_max_price,last_weapon_scanned_at,last_armour_scanned_at,last_test_sent_at,last_error,updated_at";
 
 function defaultJobDto(jobId: SpotlightJobId): DiscordJobRuleDto {
   return {
@@ -92,7 +96,7 @@ function toConfigDto(row: DiscordPushConfigRow | null): DiscordPushConfigDto {
   }
   return {
     enabled: Boolean(row.enabled),
-    hasDefaultWebhook: Boolean(row.default_webhook_url_enc),
+    hasDefaultWebhook: Boolean(row.default_webhook_preview),
     defaultWebhookPreview: row.default_webhook_preview,
     cooldownMinutes: row.cooldown_minutes,
     topN: row.top_n,
@@ -104,7 +108,7 @@ function toJobDto(row: DiscordJobRuleRow): DiscordJobRuleDto {
   return {
     jobId: row.job_id,
     enabled: Boolean(row.enabled),
-    hasWebhook: Boolean(row.webhook_url_enc),
+    hasWebhook: Boolean(row.webhook_preview),
     webhookPreview: row.webhook_preview,
     threadId: row.thread_id,
     pushWeapon: Boolean(row.push_weapon),
@@ -125,22 +129,28 @@ function toJobDto(row: DiscordJobRuleRow): DiscordJobRuleDto {
 
 async function readAdminState(
   env: PagesEnv,
-): Promise<{
-  ok: true;
-  configRow: DiscordPushConfigRow | null;
-  jobRowsById: Map<SpotlightJobId, DiscordJobRuleRow>;
-  state: DiscordPushAdminState;
-} | { ok: false; error: string }> {
+  includeSecretUrls: boolean,
+): Promise<
+  | {
+      ok: true;
+      configRow: DiscordPushConfigRow | null;
+      jobRowsById: Map<SpotlightJobId, DiscordJobRuleRow>;
+      state: DiscordPushAdminState;
+    }
+  | { ok: false; error: string }
+> {
+  const cfgSelect = includeSecretUrls ? `${PUBLIC_CFG_COLS},default_webhook_url` : PUBLIC_CFG_COLS;
+  const jobSelect = includeSecretUrls ? `${PUBLIC_JOB_COLS},webhook_url` : PUBLIC_JOB_COLS;
   const [cfgRes, jobsRes] = await Promise.all([
     supabaseFetch<DiscordPushConfigRow[]>(
       env,
-      "discord_push_config?select=*&id=eq.default&limit=1",
+      `discord_push_config?select=${cfgSelect}&id=eq.default&limit=1`,
     ),
-    supabaseFetch<DiscordJobRuleRow[]>(env, "discord_job_rules?select=*"),
+    supabaseFetch<DiscordJobRuleRow[]>(env, `discord_job_rules?select=${jobSelect}`),
   ]);
 
   if (!cfgRes.ok || !jobsRes.ok) {
-    return { ok: false, error: "無法讀取 Discord 推送設定（請確認已執行 0004 migration）。" };
+    return { ok: false, error: "無法讀取 Discord 推送設定（請確認已執行 0004/0005 migration）。" };
   }
 
   const configRow = cfgRes.data?.[0] ?? null;
@@ -192,19 +202,19 @@ function validateThreshold(
 }
 
 export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env }) => {
-  const auth = await verifyWatchlistWriteKey(request, env);
+  const auth = await verifyAdminSession(request, env);
   if (!auth.ok) {
-    return jsonResponse({ error: auth.reason }, auth.status);
+    return privateJsonResponse({ error: auth.reason }, auth.status);
   }
   if (!isSupabaseConfigured(env)) {
-    return jsonResponse({ error: "Supabase is not configured" }, 503);
+    return privateJsonResponse({ error: "Supabase is not configured" }, 503);
   }
 
-  const loaded = await readAdminState(env);
+  const loaded = await readAdminState(env, false);
   if (!loaded.ok) {
-    return jsonResponse({ error: loaded.error }, 502);
+    return privateJsonResponse({ error: loaded.error }, 502);
   }
-  return jsonResponse(loaded.state, 200);
+  return privateJsonResponse(loaded.state, 200);
 };
 
 interface PutPayload {
@@ -234,29 +244,28 @@ interface PutPayload {
 
 export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) => {
   if (!verifySameOrigin(request)) {
-    return jsonResponse({ error: "Invalid request origin" }, 403);
+    return privateJsonResponse({ error: "Invalid request origin" }, 403);
   }
-  const auth = await verifyWatchlistWriteKey(request, env);
+  const auth = await verifyAdminSession(request, env);
   if (!auth.ok) {
-    return jsonResponse({ error: auth.reason }, auth.status);
+    return privateJsonResponse({ error: auth.reason }, auth.status);
   }
   if (!isSupabaseConfigured(env)) {
-    return jsonResponse({ error: "Supabase is not configured" }, 503);
+    return privateJsonResponse({ error: "Supabase is not configured" }, 503);
   }
 
   let body: PutPayload;
   try {
     body = (await request.json()) as PutPayload;
   } catch {
-    return jsonResponse({ error: "Invalid JSON body" }, 400);
+    return privateJsonResponse({ error: "Invalid JSON body" }, 400);
   }
 
-  const current = await readAdminState(env);
+  const current = await readAdminState(env, true);
   if (!current.ok) {
-    return jsonResponse({ error: current.error }, 502);
+    return privateJsonResponse({ error: current.error }, 502);
   }
 
-  const encKey = getWebhookEncryptionKey(env);
   const cfgIn = body.config ?? {};
   const enabled = typeof cfgIn.enabled === "boolean" ? cfgIn.enabled : current.state.config.enabled;
   const cooldownMinutes =
@@ -266,40 +275,33 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
   const topN = typeof cfgIn.topN === "number" ? cfgIn.topN : current.state.config.topN;
 
   if (!Number.isInteger(cooldownMinutes) || cooldownMinutes < 5 || cooldownMinutes > 10080) {
-    return jsonResponse({ error: "冷卻時間須為 5 ~ 10080 分鐘之間的整數。" }, 400);
+    return privateJsonResponse({ error: "冷卻時間須為 5 ~ 10080 分鐘之間的整數。" }, 400);
   }
   if (!Number.isInteger(topN) || topN < 1 || topN > 5) {
-    return jsonResponse({ error: "單次推送筆數須介於 1 ~ 5 之間。" }, 400);
+    return privateJsonResponse({ error: "單次推送筆數須介於 1 ~ 5 之間。" }, 400);
   }
 
-  let nextDefaultEnc = current.configRow?.default_webhook_url_enc ?? null;
+  let nextDefaultUrl = current.configRow?.default_webhook_url ?? null;
   let nextDefaultPreview = current.configRow?.default_webhook_preview ?? null;
 
   if (cfgIn.clearDefaultWebhook === true) {
-    nextDefaultEnc = null;
+    nextDefaultUrl = null;
     nextDefaultPreview = null;
   } else if (typeof cfgIn.defaultWebhookUrl === "string" && cfgIn.defaultWebhookUrl.trim()) {
-    if (!encKey) {
-      return jsonResponse(
-        { error: "伺服器尚未設定 WEBHOOK_ENCRYPTION_KEY，無法加密儲存 Webhook。" },
-        503,
-      );
-    }
     const parsed = parseDiscordWebhookUrl(cfgIn.defaultWebhookUrl);
     if (!parsed.ok) {
-      return jsonResponse({ error: `預設父頻道 Webhook 無效：${parsed.error}` }, 400);
+      return privateJsonResponse({ error: `預設父頻道 Webhook 無效：${parsed.error}` }, 400);
     }
-    nextDefaultEnc = await encryptSecret(parsed.url, encKey);
+    nextDefaultUrl = parsed.url;
     nextDefaultPreview = parsed.preview;
   }
 
-  // Validate and build per-job rule rows
   const jobsInput = Array.isArray(body.jobs) ? body.jobs : [];
   const jobUpserts: Record<string, unknown>[] = [];
 
   for (const item of jobsInput) {
     if (typeof item.jobId !== "string" || !isSpotlightJobId(item.jobId)) {
-      return jsonResponse({ error: "包含不支援的職業代碼。" }, 400);
+      return privateJsonResponse({ error: "包含不支援的職業代碼。" }, 400);
     }
     const jobId = item.jobId;
     const prevRow = current.jobRowsById.get(jobId);
@@ -318,7 +320,7 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
       "weapon",
     );
     if (!wThreshold.ok) {
-      return jsonResponse({ error: `${jobId} 武器門檻錯誤：${wThreshold.error}` }, 400);
+      return privateJsonResponse({ error: `${jobId} 武器門檻錯誤：${wThreshold.error}` }, 400);
     }
 
     const aThreshold = validateThreshold(
@@ -330,7 +332,7 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
       "armour_accessory",
     );
     if (!aThreshold.ok) {
-      return jsonResponse({ error: `${jobId} 防具門檻錯誤：${aThreshold.error}` }, 400);
+      return privateJsonResponse({ error: `${jobId} 防具門檻錯誤：${aThreshold.error}` }, 400);
     }
 
     const wMaxPrice = validateMaxPrice(
@@ -340,41 +342,35 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
       "armourMaxPrice" in item ? item.armourMaxPrice : prevRow?.armour_max_price ?? null,
     );
     if (!wMaxPrice.ok || !aMaxPrice.ok) {
-      return jsonResponse({ error: "單價上限須為非負整數或留空。" }, 400);
+      return privateJsonResponse({ error: "單價上限須為非負整數或留空。" }, 400);
     }
 
     const threadRes = parseDiscordThreadId(
       "threadId" in item ? (item.threadId as string | null | undefined) : prevRow?.thread_id,
     );
     if (!threadRes.ok) {
-      return jsonResponse({ error: threadRes.error }, 400);
+      return privateJsonResponse({ error: threadRes.error }, 400);
     }
 
-    let jobWebhookEnc = prevRow?.webhook_url_enc ?? null;
+    let jobWebhookUrl = prevRow?.webhook_url ?? null;
     let jobWebhookPreview = prevRow?.webhook_preview ?? null;
 
     if (item.clearWebhook === true) {
-      jobWebhookEnc = null;
+      jobWebhookUrl = null;
       jobWebhookPreview = null;
     } else if (typeof item.webhookUrl === "string" && item.webhookUrl.trim()) {
-      if (!encKey) {
-        return jsonResponse(
-          { error: "伺服器尚未設定 WEBHOOK_ENCRYPTION_KEY，無法加密儲存 Webhook。" },
-          503,
-        );
-      }
       const parsed = parseDiscordWebhookUrl(item.webhookUrl);
       if (!parsed.ok) {
-        return jsonResponse({ error: `${jobId} 獨立 Webhook 無效：${parsed.error}` }, 400);
+        return privateJsonResponse({ error: `${jobId} 獨立 Webhook 無效：${parsed.error}` }, 400);
       }
-      jobWebhookEnc = await encryptSecret(parsed.url, encKey);
+      jobWebhookUrl = parsed.url;
       jobWebhookPreview = parsed.preview;
     }
 
     jobUpserts.push({
       job_id: jobId,
       enabled: typeof item.enabled === "boolean" ? item.enabled : (prevRow?.enabled ?? false),
-      webhook_url_enc: jobWebhookEnc,
+      webhook_url: jobWebhookUrl,
       webhook_preview: jobWebhookPreview,
       thread_id: threadRes.threadId,
       push_weapon:
@@ -400,7 +396,7 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
       body: JSON.stringify([
         {
           id: "default",
-          default_webhook_url_enc: nextDefaultEnc,
+          default_webhook_url: nextDefaultUrl,
           default_webhook_preview: nextDefaultPreview,
           enabled,
           cooldown_minutes: cooldownMinutes,
@@ -410,7 +406,7 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
     },
   );
   if (!cfgUpsertRes.ok) {
-    return jsonResponse({ error: "儲存全域推送設定失敗。" }, 502);
+    return privateJsonResponse({ error: "儲存全域推送設定失敗。" }, 502);
   }
 
   if (jobUpserts.length > 0) {
@@ -424,13 +420,13 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
       },
     );
     if (!jobsUpsertRes.ok) {
-      return jsonResponse({ error: "儲存各職業規則失敗。" }, 502);
+      return privateJsonResponse({ error: "儲存各職業規則失敗。" }, 502);
     }
   }
 
-  const refreshed = await readAdminState(env);
+  const refreshed = await readAdminState(env, false);
   if (!refreshed.ok) {
-    return jsonResponse({ error: refreshed.error }, 502);
+    return privateJsonResponse({ error: refreshed.error }, 502);
   }
-  return jsonResponse(refreshed.state, 200);
+  return privateJsonResponse(refreshed.state, 200);
 };

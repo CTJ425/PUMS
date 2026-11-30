@@ -5,8 +5,8 @@ import { jsonResponse, type PagesEnv } from "../_lib/upstream.ts";
 import {
   isSupabaseConfigured,
   supabaseFetch,
+  verifyAdminSession,
   verifySameOrigin,
-  verifyWatchlistWriteKey,
 } from "../_lib/supabase.ts";
 
 const MAX_WATCHLIST_ITEMS = 20;
@@ -72,7 +72,7 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
   if (!verifySameOrigin(request)) {
     return jsonResponse({ error: "Invalid request origin" }, 403);
   }
-  const auth = await verifyWatchlistWriteKey(request, env);
+  const auth = await verifyAdminSession(request, env);
   if (!auth.ok) {
     return jsonResponse({ error: auth.reason }, auth.status);
   }

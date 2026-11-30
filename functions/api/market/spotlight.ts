@@ -589,15 +589,20 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
       return buildStaleResponse(staleFallback);
     }
     const errStatus = scan.rateLimitedStatus === 429 ? 429 : 502;
-    emitLog(errStatus >= 500 ? "error" : "warn", {
-      event: "api_spotlight",
-      route: "market/spotlight",
-      scopeKey,
-      cache: "ERROR",
-      status: errStatus,
-      upstreamStatus: scan.rateLimitedStatus ?? 429,
-      ms: Date.now() - startedAt,
-    });
+    emitLog(
+      errStatus >= 500 ? "error" : "warn",
+      {
+        event: "api_spotlight",
+        route: "market/spotlight",
+        scopeKey,
+        cache: "ERROR",
+        status: errStatus,
+        upstreamStatus: scan.rateLimitedStatus ?? 429,
+        ms: Date.now() - startedAt,
+      },
+      env,
+      ctx,
+    );
     return jsonResponse(
       {
         error: "官方交易所查詢較頻繁，請稍候幾秒後點擊「重新掃描」。",

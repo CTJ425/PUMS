@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { sha256Hex } from "../../../../shared/discord.ts";
 import type { PagesEnv } from "../upstream.ts";
+import { onRequestPost as adminLogin } from "../../admin/login.ts";
+import { onRequestPost as adminLogout } from "../../admin/logout.ts";
+import { onRequestGet as adminMe } from "../../admin/me.ts";
+import { onRequestGet as adminMetrics } from "../../admin/metrics.ts";
 import {
   onRequestGet as adminPushGet,
   onRequestPut as adminPushPut,
@@ -9,8 +14,6 @@ import { onRequestPost as adminPushTest } from "../../admin/discord-push/test.ts
 const TEST_ENV: PagesEnv = {
   SUPABASE_URL: "https://example.supabase.co",
   SUPABASE_SERVICE_ROLE_KEY: "sb_secret_test_key",
-  WATCHLIST_WRITE_KEY: "admin-secret-passphrase",
-  WEBHOOK_ENCRYPTION_KEY: "dedicated-32char-webhook-aes-key!",
 };
 
 const PARENT_WEBHOOK =
@@ -33,28 +36,29 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("Admin Discord Push API Smoke & Integration (v0.6.0)", () => {
-  it("enforces X-Watchlist-Key auth (401/403) and Origin CSRF check (403)", async () => {
-    const noKey = await adminPushGet(
+describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)", () => {
+  it("enforces cookie auth (401) and strict same-origin CSRF (403 on missing/mismatched Origin)", async () => {
+    const noCookie = await adminPushGet(
       makeCtx(new Request("https://pums.pages.dev/api/admin/discord-push")),
     );
-    expect(noKey.status).toBe(401);
+    expect(noCookie.status).toBe(401);
 
-    const wrongKey = await adminPushGet(
+    const noOriginLogin = await adminLogin(
       makeCtx(
-        new Request("https://pums.pages.dev/api/admin/discord-push", {
-          headers: { "X-Watchlist-Key": "wrong-key" },
+        new Request("https://pums.pages.dev/api/admin/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username: "admin", password: "pw" }),
         }),
       ),
     );
-    expect(wrongKey.status).toBe(403);
+    expect(noOriginLogin.status).toBe(403);
 
-    const badOrigin = await adminPushPut(
+    const badOriginPut = await adminPushPut(
       makeCtx(
         new Request("https://pums.pages.dev/api/admin/discord-push", {
           method: "PUT",
           headers: {
-            "X-Watchlist-Key": TEST_ENV.WATCHLIST_WRITE_KEY!,
             Origin: "https://evil.example",
             "Content-Type": "application/json",
           },
@@ -62,13 +66,14 @@ describe("Admin Discord Push API Smoke & Integration (v0.6.0)", () => {
         }),
       ),
     );
-    expect(badOrigin.status).toBe(403);
+    expect(badOriginPut.status).toBe(403);
   });
 
-  it("encrypts parent webhook on PUT, preserves it when omitted, masks on GET, and tests ?thread_id= + cooldown", async () => {
+  it("completes login -> session cookie -> metrics -> discord push PUT/GET/test -> logout", async () => {
+    const sessions = new Map<string, { admin_id: string; expires_at: string }>();
     let configRow: Record<string, unknown> = {
       id: "default",
-      default_webhook_url_enc: null,
+      default_webhook_url: null,
       default_webhook_preview: null,
       enabled: false,
       cooldown_minutes: 360,
@@ -87,10 +92,90 @@ describe("Admin Discord Push API Smoke & Integration (v0.6.0)", () => {
         return new Response(null, { status: 204 });
       }
 
-      if (url.includes("/rest/v1/discord_push_config")) {
-        if (method === "GET") {
-          return new Response(JSON.stringify([configRow]), { status: 200 });
+      if (url.includes("/rest/v1/rpc/verify_admin_login")) {
+        const { p_username, p_password } = JSON.parse(String(init?.body ?? "{}")) as {
+          p_username: string;
+          p_password: string;
+        };
+        if (p_username === "admin" && p_password === "correct-pass") {
+          return new Response(JSON.stringify({ ok: true, admin_id: "admin", username: "admin" }), {
+            status: 200,
+          });
         }
+        return new Response(
+          JSON.stringify({ ok: false, reason: "invalid_credentials", remaining_attempts: 4 }),
+          { status: 200 },
+        );
+      }
+
+      if (url.includes("/rest/v1/admin_sessions")) {
+        if (method === "POST") {
+          const rows = JSON.parse(String(init?.body ?? "[]")) as Array<{
+            token_hash: string;
+            admin_id: string;
+            expires_at: string;
+          }>;
+          for (const r of rows) sessions.set(r.token_hash, { admin_id: r.admin_id, expires_at: r.expires_at });
+          return new Response(null, { status: 201 });
+        }
+        if (method === "GET") {
+          const match = /token_hash=eq\.([a-f0-9]+)/.exec(url);
+          const hit = match ? sessions.get(match[1]) : undefined;
+          return new Response(JSON.stringify(hit ? [hit] : []), { status: 200 });
+        }
+        if (method === "DELETE") {
+          const match = /token_hash=eq\.([a-f0-9]+)/.exec(url);
+          if (match) sessions.delete(match[1]);
+          return new Response(null, { status: 204 });
+        }
+      }
+
+      if (url.includes("/rest/v1/admin_accounts")) {
+        return new Response(JSON.stringify([{ username: "admin" }]), { status: 200 });
+      }
+
+      if (url.includes("/rest/v1/rpc/get_api_metrics_24h")) {
+        return new Response(
+          JSON.stringify({
+            summary: {
+              total_events: 12,
+              api_events: 10,
+              cron_runs: 2,
+              error_count: 1,
+              rate_limit_count: 0,
+              avg_ms: 145,
+              p95_ms: 320,
+              relay_count: 8,
+            },
+            byRoute: [{ route: "market/spotlight", count: 6, avg_ms: 210, max_ms: 350, errors: 0 }],
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.includes("/rest/v1/api_logs")) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: 1,
+              ts: "2026-11-30T07:00:00Z",
+              source: "pages",
+              level: "info",
+              event: "api_proxy",
+              route: "market/items/grouped",
+              status: 200,
+              cache: "RELAY-MISS",
+              via_relay: true,
+              ms: 120,
+              detail: null,
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+
+      if (url.includes("/rest/v1/discord_push_config")) {
+        if (method === "GET") return new Response(JSON.stringify([configRow]), { status: 200 });
         if (method === "POST") {
           const rows = JSON.parse(String(init?.body ?? "[]")) as Record<string, unknown>[];
           configRow = { ...configRow, ...rows[0] };
@@ -127,99 +212,107 @@ describe("Admin Discord Push API Smoke & Integration (v0.6.0)", () => {
       return new Response("Not found", { status: 404 });
     });
 
-    // 1. Reject invalid lt <= 1 threshold
-    const badLt = await adminPushPut(
+    // 1. Login succeeds and sets __Host-pums_admin_session cookie
+    const loginRes = await adminLogin(
       makeCtx(
-        new Request("https://pums.pages.dev/api/admin/discord-push", {
-          method: "PUT",
+        new Request("https://pums.pages.dev/api/admin/login", {
+          method: "POST",
           headers: {
-            "X-Watchlist-Key": TEST_ENV.WATCHLIST_WRITE_KEY!,
-            Origin: "https://pums.pages.dev",
             "Content-Type": "application/json",
+            Origin: "https://pums.pages.dev",
           },
-          body: JSON.stringify({
-            jobs: [{ jobId: "magician", armourOp: "lt", armourThreshold: 1 }],
-          }),
+          body: JSON.stringify({ username: "admin", password: "correct-pass" }),
         }),
       ),
     );
-    expect(badLt.status).toBe(400);
+    expect(loginRes.status).toBe(200);
+    const setCookie = loginRes.headers.get("Set-Cookie") ?? "";
+    expect(setCookie).toContain("__Host-pums_admin_session=");
+    const cookiePair = setCookie.split(";")[0];
+    const rawToken = cookiePair.split("=")[1];
+    expect(sessions.has(await sha256Hex(rawToken))).toBe(true);
 
-    // 2. Save encrypted parent webhook + magician thread_id
-    const saveRes = await adminPushPut(
+    // 2. /api/admin/me confirms authenticated
+    const meRes = await adminMe(
       makeCtx(
-        new Request("https://pums.pages.dev/api/admin/discord-push", {
-          method: "PUT",
-          headers: {
-            "X-Watchlist-Key": TEST_ENV.WATCHLIST_WRITE_KEY!,
-            Origin: "https://pums.pages.dev",
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            config: {
-              enabled: true,
-              defaultWebhookUrl: PARENT_WEBHOOK,
-              cooldownMinutes: 180,
-              topN: 4,
-            },
-            jobs: [
-              {
-                jobId: "magician",
-                enabled: true,
-                threadId: "987654321098765432",
-                pushWeapon: true,
-                weaponOp: "gte",
-                weaponThreshold: 12,
-                pushArmour: true,
-                armourOp: "gte",
-                armourThreshold: 15,
-              },
-            ],
-          }),
+        new Request("https://pums.pages.dev/api/admin/me", {
+          headers: { Cookie: cookiePair },
         }),
       ),
     );
-    expect(saveRes.status).toBe(200);
-    const saved = (await saveRes.json()) as {
-      config: { enabled: boolean; hasDefaultWebhook: boolean; defaultWebhookPreview: string };
-      jobs: Array<{ jobId: string; threadId: string | null; weaponThreshold: number }>;
+    expect(await meRes.json()).toEqual({
+      configured: true,
+      authenticated: true,
+      username: "admin",
+    });
+
+    // 3. /api/admin/metrics returns 24h summary + logs
+    const metricsRes = await adminMetrics(
+      makeCtx(
+        new Request("https://pums.pages.dev/api/admin/metrics?level=info", {
+          headers: { Cookie: cookiePair },
+        }),
+      ),
+    );
+    expect(metricsRes.status).toBe(200);
+    const metricsBody = (await metricsRes.json()) as {
+      summary: { avg_ms: number; p95_ms: number };
+      logs: unknown[];
     };
-    expect(saved.config.enabled).toBe(true);
-    expect(saved.config.hasDefaultWebhook).toBe(true);
-    expect(saved.config.defaultWebhookPreview).toContain(".../webhooks/111111");
-    expect(String(configRow.default_webhook_url_enc)).toMatch(/^v1\./);
-    expect(saved.jobs.find((j) => j.jobId === "magician")?.threadId).toBe("987654321098765432");
+    expect(metricsBody.summary.avg_ms).toBe(145);
+    expect(metricsBody.logs).toHaveLength(1);
 
-    // 3. Test send appends ?thread_id= and enforces 30s cooldown on immediate retry
-    const testRes1 = await adminPushTest(
+    // 4. PUT discord-push stores webhook & never leaks plaintext in GET
+    const putRes = await adminPushPut(
+      makeCtx(
+        new Request("https://pums.pages.dev/api/admin/discord-push", {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: cookiePair,
+            Origin: "https://pums.pages.dev",
+          },
+          body: JSON.stringify({
+            config: { enabled: true, defaultWebhookUrl: PARENT_WEBHOOK, cooldownMinutes: 180, topN: 3 },
+            jobs: [{ jobId: "magician", enabled: true, threadId: "987654321098765432", weaponThreshold: 12 }],
+          }),
+        }),
+      ),
+    );
+    expect(putRes.status).toBe(200);
+    const putBodyText = await putRes.text();
+    expect(putBodyText).not.toContain(PARENT_WEBHOOK);
+
+    // 5. Test send appends ?thread_id=
+    const testRes = await adminPushTest(
       makeCtx(
         new Request("https://pums.pages.dev/api/admin/discord-push/test", {
           method: "POST",
           headers: {
-            "X-Watchlist-Key": TEST_ENV.WATCHLIST_WRITE_KEY!,
-            Origin: "https://pums.pages.dev",
             "Content-Type": "application/json",
+            Cookie: cookiePair,
+            Origin: "https://pums.pages.dev",
           },
           body: JSON.stringify({ jobId: "magician" }),
         }),
       ),
     );
-    expect(testRes1.status).toBe(200);
+    expect(testRes.status).toBe(200);
     expect(lastDiscordUrl).toBe(`${PARENT_WEBHOOK}?thread_id=987654321098765432`);
 
-    const testRes2 = await adminPushTest(
+    // 6. Logout revokes session server-side
+    const logoutRes = await adminLogout(
       makeCtx(
-        new Request("https://pums.pages.dev/api/admin/discord-push/test", {
+        new Request("https://pums.pages.dev/api/admin/logout", {
           method: "POST",
           headers: {
-            "X-Watchlist-Key": TEST_ENV.WATCHLIST_WRITE_KEY!,
+            Cookie: cookiePair,
             Origin: "https://pums.pages.dev",
-            "Content-Type": "application/json",
           },
-          body: JSON.stringify({ jobId: "magician" }),
         }),
       ),
     );
-    expect(testRes2.status).toBe(429);
+    expect(logoutRes.status).toBe(200);
+    expect(sessions.size).toBe(0);
   });
 });

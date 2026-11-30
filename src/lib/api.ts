@@ -251,10 +251,83 @@ export async function fetchWatchlist(): Promise<{
   return fetchJson("/api/watchlist");
 }
 
-export async function fetchDiscordPushAdminState(): Promise<DiscordPushAdminState> {
-  return fetchJson("/api/admin/discord-push", {
-    headers: { "X-Watchlist-Key": getStoredWatchlistKey() },
+export interface AdminAuthStatus {
+  configured: boolean;
+  authenticated: boolean;
+  username: string | null;
+}
+
+export interface ApiMetricsSummary {
+  total_events: number;
+  api_events: number;
+  cron_runs: number;
+  error_count: number;
+  rate_limit_count: number;
+  avg_ms: number;
+  p95_ms: number;
+  relay_count: number;
+}
+
+export interface ApiRouteMetric {
+  route: string;
+  count: number;
+  avg_ms: number;
+  max_ms: number;
+  errors: number;
+}
+
+export interface ApiLogEntry {
+  id: number;
+  ts: string;
+  source: "pages" | "cron";
+  level: "info" | "warn" | "error";
+  event: string;
+  route: string | null;
+  status: number | null;
+  cache: string | null;
+  via_relay: boolean | null;
+  ms: number | null;
+  detail: Record<string, unknown> | null;
+}
+
+export interface AdminMetricsResponse {
+  summary: ApiMetricsSummary;
+  byRoute: ApiRouteMetric[];
+  logs: ApiLogEntry[];
+}
+
+export async function fetchAdminMe(): Promise<AdminAuthStatus> {
+  return fetchJson("/api/admin/me");
+}
+
+export async function adminLogin(
+  username: string,
+  password: string,
+): Promise<{ ok: boolean; username: string }> {
+  return fetchJson("/api/admin/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
   });
+}
+
+export async function adminLogout(): Promise<void> {
+  await fetchJson("/api/admin/logout", { method: "POST" });
+}
+
+export async function fetchAdminMetrics(filters?: {
+  level?: string;
+  event?: string;
+}): Promise<AdminMetricsResponse> {
+  const qs = new URLSearchParams();
+  if (filters?.level) qs.set("level", filters.level);
+  if (filters?.event) qs.set("event", filters.event);
+  const query = qs.toString();
+  return fetchJson(`/api/admin/metrics${query ? `?${query}` : ""}`);
+}
+
+export async function fetchDiscordPushAdminState(): Promise<DiscordPushAdminState> {
+  return fetchJson("/api/admin/discord-push");
 }
 
 export interface SaveDiscordPushPayload {
@@ -287,10 +360,7 @@ export async function saveDiscordPushAdminState(
 ): Promise<DiscordPushAdminState> {
   return fetchJson("/api/admin/discord-push", {
     method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Watchlist-Key": getStoredWatchlistKey(),
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
 }
@@ -300,10 +370,7 @@ export async function testDiscordPushJob(
 ): Promise<{ ok: boolean; sentAt: string; via: "job_webhook" | "default_webhook" }> {
   return fetchJson("/api/admin/discord-push/test", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Watchlist-Key": getStoredWatchlistKey(),
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ jobId }),
   });
 }
@@ -326,10 +393,7 @@ export async function addWatchlistItem(payload: {
 }): Promise<{ item: WatchlistItem }> {
   return fetchJson("/api/watchlist", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Watchlist-Key": getStoredWatchlistKey(),
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
 }
@@ -340,10 +404,7 @@ export async function updateWatchlistItem(
 ): Promise<{ item: WatchlistItem }> {
   return fetchJson(`/api/watchlist/${encodeURIComponent(id)}`, {
     method: "PATCH",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Watchlist-Key": getStoredWatchlistKey(),
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
   });
 }
@@ -351,9 +412,6 @@ export async function updateWatchlistItem(
 export async function deleteWatchlistItem(id: string): Promise<void> {
   await fetchJson(`/api/watchlist/${encodeURIComponent(id)}`, {
     method: "DELETE",
-    headers: {
-      "X-Watchlist-Key": getStoredWatchlistKey(),
-    },
   });
 }
 

@@ -9,14 +9,11 @@ export interface PagesEnv {
   MARKET_CACHE?: KVNamespace;
   SUPABASE_URL?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
-  WATCHLIST_WRITE_KEY?: string;
   GAMEINFO_ITEMS_PATH?: string;
   /** Optional Cloudflare Tunnel Egress Relay URL (e.g. https://relay.yourdomain.com) */
   UPSTREAM_RELAY_URL?: string;
   /** Shared secret sent as X-Relay-Secret to the Egress Relay */
   UPSTREAM_RELAY_SECRET?: string;
-  /** Dedicated 32+ char secret for AES-GCM encryption of Discord Webhook URLs at rest */
-  WEBHOOK_ENCRYPTION_KEY?: string;
 }
 
 export const UPSTREAM_BASE = "https://rebirth-maple.com";
@@ -759,16 +756,21 @@ export async function handleMarketProxy(
           : upstream.status === 400
             ? 400
             : 502;
-    emitLog(httpStatus >= 500 ? "error" : "warn", {
-      event: "api_proxy",
-      route: routeName,
-      cache: "ERROR",
-      status: httpStatus,
-      reason: upstream.reason ?? "upstream_error",
-      upstreamStatus: upstream.status,
-      viaRelay: Boolean(upstream.viaRelay),
-      ms: Date.now() - startedAt,
-    });
+    emitLog(
+      httpStatus >= 500 ? "error" : "warn",
+      {
+        event: "api_proxy",
+        route: routeName,
+        cache: "ERROR",
+        status: httpStatus,
+        reason: upstream.reason ?? "upstream_error",
+        upstreamStatus: upstream.status,
+        viaRelay: Boolean(upstream.viaRelay),
+        ms: Date.now() - startedAt,
+      },
+      env,
+      ctx,
+    );
     return jsonResponse(
       {
         error: "Upstream marketplace request failed",
@@ -782,14 +784,19 @@ export async function handleMarketProxy(
 
   const nowMs = Date.now();
   const missTag = upstream.viaRelay ? "RELAY-MISS" : "MISS";
-  emitLog("info", {
-    event: "api_proxy",
-    route: routeName,
-    cache: missTag,
-    status: 200,
-    viaRelay: Boolean(upstream.viaRelay),
-    ms: nowMs - startedAt,
-  });
+  emitLog(
+    "info",
+    {
+      event: "api_proxy",
+      route: routeName,
+      cache: missTag,
+      status: 200,
+      viaRelay: Boolean(upstream.viaRelay),
+      ms: nowMs - startedAt,
+    },
+    env,
+    ctx,
+  );
   const response = new Response(upstream.text, {
     status: 200,
     headers: {
