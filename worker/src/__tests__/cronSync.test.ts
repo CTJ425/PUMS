@@ -571,4 +571,53 @@ describe("Cron Worker runWatchlistSync & Discord Spotlight Push (TDD)", () => {
       error: "http_500",
     });
   });
+
+  it("logs safe host, keyKind, and body without exposing the secret when persistCronLog gets 401", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/marketplace/status")) {
+        return jsonRes({ code: "SUCCESS", data: { closed: false } });
+      }
+      if (url.includes("/rest/v1/discord_push_config")) {
+        return jsonRes([{ id: "default", enabled: false, cooldown_minutes: 360, top_n: 3 }]);
+      }
+      if (url.includes("/rest/v1/discord_job_rules")) {
+        return jsonRes([]);
+      }
+      if (url.includes("/rest/v1/watchlist_items")) {
+        return jsonRes([]);
+      }
+      if (url.includes("/api/marketplace/items/grouped?")) {
+        return jsonRes({ code: "SUCCESS", data: { items: [] } });
+      }
+      if (url.includes("/rest/v1/spotlight_snapshots")) {
+        return new Response(null, { status: 201 });
+      }
+      if (url.includes("/rest/v1/api_logs")) {
+        return jsonRes({ message: "Invalid API key" }, 401);
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const tasks: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil: (p: Promise<unknown>) => {
+        tasks.push(p);
+      },
+      passThroughOnException: () => {},
+    } as unknown as ExecutionContext;
+
+    await workerDefault.scheduled({} as ScheduledEvent, ENV, ctx);
+    await Promise.all(tasks);
+
+    const warnLine = warnSpy.mock.calls.map((c) => String(c[0])).find((s) => s.includes("persistCronLog failed"));
+    expect(warnLine).toBeDefined();
+    expect(warnLine).toContain("status=401");
+    expect(warnLine).toContain("host=example.supabase.co");
+    expect(warnLine).toContain("keyKind=sb_secret");
+    expect(warnLine).toContain("Invalid API key");
+    expect(warnLine).not.toContain(ENV.SUPABASE_SERVICE_ROLE_KEY);
+  });
 });

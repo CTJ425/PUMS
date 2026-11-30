@@ -1084,6 +1084,13 @@ export function resolveCronLogLevel(summary: CronSyncSummary): "info" | "warn" {
   return "info";
 }
 
+function classifySupabaseKeyKind(key: string): "sb_secret" | "sb_publishable" | "jwt" | "other" {
+  if (key.startsWith("sb_secret_")) return "sb_secret";
+  if (key.startsWith("sb_publishable_")) return "sb_publishable";
+  if (key.startsWith("eyJ")) return "jwt";
+  return "other";
+}
+
 async function persistCronLog(
   env: CronEnv,
   level: "info" | "warn" | "error",
@@ -1092,7 +1099,8 @@ async function persistCronLog(
   detail: Record<string, unknown>,
 ): Promise<void> {
   const baseDb = env.SUPABASE_URL?.trim().replace(/\/+$/, "");
-  if (!baseDb || !env.SUPABASE_SERVICE_ROLE_KEY?.trim()) return;
+  const key = env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!baseDb || !key) return;
   try {
     const res = await fetch(`${baseDb}/rest/v1/api_logs`, {
       method: "POST",
@@ -1112,7 +1120,16 @@ async function persistCronLog(
       signal: AbortSignal.timeout(4000),
     });
     if (!res.ok) {
-      console.warn(`[cron] persistCronLog failed: ${res.status}`);
+      const errBody = (await res.text().catch(() => "")).slice(0, 200);
+      let dbHost = "invalid_url";
+      try {
+        dbHost = new URL(baseDb).hostname;
+      } catch {
+        // ignore invalid URL
+      }
+      console.warn(
+        `[cron] persistCronLog failed: status=${res.status} host=${dbHost} keyKind=${classifySupabaseKeyKind(key)} body=${errBody}`,
+      );
     }
   } catch (err) {
     console.warn(`[cron] persistCronLog error: ${err instanceof Error ? err.message : String(err)}`);
