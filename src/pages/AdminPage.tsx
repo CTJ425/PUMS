@@ -43,9 +43,6 @@ interface JobDraft extends DiscordJobRuleDto {
 }
 
 const ERROR_LABELS: Record<string, string> = {
-  forum_requires_thread_id: "論壇頻道需填 Thread ID",
-  thread_not_found: "子討論串不存在",
-  thread_locked: "子討論串已鎖定",
   webhook_invalid: "Webhook 已失效",
   discord_rate_limited: "Discord 暫時限流",
 };
@@ -87,15 +84,11 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
   // Tab 1: Discord Push State
   const [loadingPush, setLoadingPush] = useState(false);
   const [savingPush, setSavingPush] = useState(false);
-  const [testingTarget, setTestingTarget] = useState<SpotlightJobId | "default" | null>(null);
+  const [testingTarget, setTestingTarget] = useState<SpotlightJobId | null>(null);
   const [pushStatusMsg, setPushStatusMsg] = useState<{ kind: "ok" | "error"; text: string } | null>(
     null,
   );
   const [enabled, setEnabled] = useState(false);
-  const [hasDefaultWebhook, setHasDefaultWebhook] = useState(false);
-  const [defaultWebhookPreview, setDefaultWebhookPreview] = useState<string | null>(null);
-  const [defaultWebhookInput, setDefaultWebhookInput] = useState("");
-  const [clearDefaultWebhook, setClearDefaultWebhook] = useState(false);
   const [cooldownHours, setCooldownHours] = useState("6");
   const [topN, setTopN] = useState("3");
   const [jobs, setJobs] = useState<JobDraft[]>([]);
@@ -109,10 +102,6 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
 
   const applyPushState = useCallback((state: DiscordPushAdminState) => {
     setEnabled(state.config.enabled);
-    setHasDefaultWebhook(state.config.hasDefaultWebhook);
-    setDefaultWebhookPreview(state.config.defaultWebhookPreview);
-    setDefaultWebhookInput("");
-    setClearDefaultWebhook(false);
     setCooldownHours(String(Math.max(1, Math.round(state.config.cooldownMinutes / 60))));
     setTopN(String(state.config.topN));
     setJobs(toJobDrafts(state.jobs));
@@ -198,8 +187,6 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
       const next = await saveDiscordPushAdminState({
         config: {
           enabled,
-          defaultWebhookUrl: defaultWebhookInput.trim() || undefined,
-          clearDefaultWebhook: clearDefaultWebhook || undefined,
           cooldownMinutes: parsedHours * 60,
           topN: parsedTopN,
         },
@@ -208,7 +195,6 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
           enabled: j.enabled,
           webhookUrl: j.webhookUrlInput.trim() || undefined,
           clearWebhook: j.clearWebhook || undefined,
-          threadId: j.threadId?.trim() || null,
           pushWeapon: j.pushWeapon,
           weaponOp: j.weaponOp,
           weaponThreshold: j.weaponThreshold,
@@ -220,7 +206,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
         })),
       });
       applyPushState(next);
-      setPushStatusMsg({ kind: "ok", text: "已儲存 Discord 自動推送規則！現在可直接點擊「發送測試」確認頻道收訊。" });
+      setPushStatusMsg({ kind: "ok", text: "已儲存 Discord 自動推送規則！現在可直接點擊各職業的「發送測試推送」確認頻道收訊。" });
     } catch (err) {
       if (isAuthFailure(err)) {
         admin.markLoggedOut();
@@ -235,21 +221,17 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
     }
   };
 
-  const handleTestTarget = async (targetId: SpotlightJobId | "default") => {
+  const handleTestTarget = async (targetId: SpotlightJobId) => {
     if (testingTarget) return;
     setTestingTarget(targetId);
     setPushStatusMsg(null);
     try {
       const res = await testDiscordPushJob(targetId);
-      if (targetId === "default") {
-        setPushStatusMsg({ kind: "ok", text: "已成功發送測試訊息至預設父頻道 Webhook！" });
-      } else {
-        setPushStatusMsg({
-          kind: "ok",
-          text: `已成功發送「${SPOTLIGHT_JOBS[targetId].labelZh}」測試通知（${res.via === "job_webhook" ? "職業獨立 Webhook" : "預設父頻道 Webhook"}）！`,
-        });
-        updateJob(targetId, { lastError: null, lastTestSentAt: res.sentAt });
-      }
+      setPushStatusMsg({
+        kind: "ok",
+        text: `已成功發送「${SPOTLIGHT_JOBS[targetId].labelZh}」測試通知至專屬 Discord 頻道！`,
+      });
+      updateJob(targetId, { lastError: null, lastTestSentAt: res.sentAt });
     } catch (err) {
       if (isAuthFailure(err)) {
         admin.markLoggedOut();
@@ -469,7 +451,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
                         checked={enabled}
                         onChange={(e) => setEnabled(e.target.checked)}
                       />
-                      <span>啟用 Discord 自動撿便宜推送（每 5 分鐘輪詢已勾選職業）</span>
+                      <span>啟用 Discord 自動撿便宜推送（每 5 分鐘輪詢已勾選且已綁定 Webhook 的職業）</span>
                     </label>
 
                     <div className="flex flex-wrap items-center gap-4">
@@ -501,66 +483,6 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
                         <span style={{ color: "var(--text-secondary)" }}>筆</span>
                       </label>
                     </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label htmlFor="page-default-webhook" className="font-semibold">
-                        預設父頻道 Webhook URL（搭配下方各職業 Thread ID 分流至子討論串）
-                      </label>
-                      <div className="flex items-center gap-2">
-                        {hasDefaultWebhook && !clearDefaultWebhook && (
-                          <button
-                            type="button"
-                            onClick={() => setClearDefaultWebhook(true)}
-                            className="text-[11px] hover:underline"
-                            style={{ color: "var(--negative)" }}
-                          >
-                            清除已存 Webhook
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={!hasDefaultWebhook || clearDefaultWebhook || testingTarget !== null || savingPush}
-                          onClick={() => void handleTestTarget("default")}
-                          className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-semibold hover:bg-[var(--bg-subtle)] disabled:opacity-50"
-                          style={{ borderColor: "var(--border-strong)", backgroundColor: "var(--bg-canvas)" }}
-                        >
-                          <Send size={12} aria-hidden="true" />
-                          <span>{testingTarget === "default" ? "發送中..." : "測試預設父頻道"}</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {hasDefaultWebhook && !clearDefaultWebhook && defaultWebhookPreview && (
-                      <p className="font-mono text-[11px]" style={{ color: "var(--positive-ink)" }}>
-                        目前已綁定：{defaultWebhookPreview}（留空代表沿用）
-                      </p>
-                    )}
-
-                    <input
-                      id="page-default-webhook"
-                      type="url"
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      placeholder={
-                        hasDefaultWebhook && !clearDefaultWebhook
-                          ? "留空沿用既有 Webhook，或貼上新網址覆蓋..."
-                          : "https://discord.com/api/webhooks/..."
-                      }
-                      value={defaultWebhookInput}
-                      onChange={(e) => {
-                        setDefaultWebhookInput(e.target.value);
-                        if (clearDefaultWebhook) setClearDefaultWebhook(false);
-                      }}
-                      className="w-full rounded-lg border px-3 py-2 text-xs"
-                      style={{
-                        borderColor: "var(--border)",
-                        backgroundColor: "var(--bg-canvas)",
-                        color: "var(--text-primary)",
-                      }}
-                    />
                   </div>
                 </section>
 
@@ -635,68 +557,44 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                          <label className="space-y-1">
-                            <span className="block text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
-                              子討論串 Thread ID（選填，17~20 位純數字）
+                        <label className="block space-y-1">
+                          <span className="flex items-center justify-between text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                            <span>
+                              {cfg.labelZh}專屬頻道 Webhook URL
+                              {job.hasWebhook && !job.clearWebhook ? " · 已綁定" : ""}
                             </span>
-                            <input
-                              type="text"
-                              inputMode="numeric"
-                              autoCorrect="off"
-                              autoCapitalize="none"
-                              spellCheck={false}
-                              placeholder="右鍵複製子討論串／論壇貼文 ID"
-                              value={job.threadId ?? ""}
-                              onChange={(e) =>
-                                updateJob(job.jobId, {
-                                  threadId: e.target.value.replace(/\D/g, "").slice(0, 20),
-                                })
-                              }
-                              className="tabular-nums w-full rounded-lg border px-3 py-1.5 text-xs"
-                              style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-                            />
-                          </label>
-
-                          <label className="space-y-1">
-                            <span className="flex items-center justify-between text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
-                              <span>
-                                獨立文字頻道 Webhook（選填，覆寫預設父頻道）
-                                {job.hasWebhook && !job.clearWebhook ? " · 已設定" : ""}
-                              </span>
-                              {job.hasWebhook && !job.clearWebhook && (
-                                <button
-                                  type="button"
-                                  onClick={() => updateJob(job.jobId, { clearWebhook: true })}
-                                  className="hover:underline"
-                                  style={{ color: "var(--negative)" }}
-                                >
-                                  清除
-                                </button>
-                              )}
-                            </span>
-                            <input
-                              type="url"
-                              autoCorrect="off"
-                              autoCapitalize="none"
-                              spellCheck={false}
-                              placeholder={
-                                job.hasWebhook && !job.clearWebhook
-                                  ? job.webhookPreview ?? "已設定，留空沿用"
-                                  : "留空則使用上方預設父頻道 Webhook"
-                              }
-                              value={job.webhookUrlInput}
-                              onChange={(e) =>
-                                updateJob(job.jobId, {
-                                  webhookUrlInput: e.target.value,
-                                  clearWebhook: false,
-                                })
-                              }
-                              className="w-full rounded-lg border px-3 py-1.5 text-xs"
-                              style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-                            />
-                          </label>
-                        </div>
+                            {job.hasWebhook && !job.clearWebhook && (
+                              <button
+                                type="button"
+                                onClick={() => updateJob(job.jobId, { clearWebhook: true })}
+                                className="hover:underline"
+                                style={{ color: "var(--negative)" }}
+                              >
+                                清除已存 Webhook
+                              </button>
+                            )}
+                          </span>
+                          <input
+                            type="url"
+                            autoCorrect="off"
+                            autoCapitalize="none"
+                            spellCheck={false}
+                            placeholder={
+                              job.hasWebhook && !job.clearWebhook
+                                ? `${job.webhookPreview ?? "已綁定"}（留空沿用，或貼上新網址覆蓋）`
+                                : "https://discord.com/api/webhooks/..."
+                            }
+                            value={job.webhookUrlInput}
+                            onChange={(e) =>
+                              updateJob(job.jobId, {
+                                webhookUrlInput: e.target.value,
+                                clearWebhook: false,
+                              })
+                            }
+                            className="w-full rounded-lg border px-3 py-1.5 text-xs"
+                            style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+                          />
+                        </label>
 
                         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                           <div

@@ -350,8 +350,6 @@ export async function fetchDiscordPushAdminState(): Promise<DiscordPushAdminStat
 export interface SaveDiscordPushPayload {
   config: {
     enabled: boolean;
-    defaultWebhookUrl?: string;
-    clearDefaultWebhook?: boolean;
     cooldownMinutes: number;
     topN: number;
   };
@@ -360,7 +358,6 @@ export interface SaveDiscordPushPayload {
     enabled: boolean;
     webhookUrl?: string;
     clearWebhook?: boolean;
-    threadId: string | null;
     pushWeapon: boolean;
     weaponOp: SpotlightStatOp;
     weaponThreshold: number;
@@ -383,8 +380,8 @@ export async function saveDiscordPushAdminState(
 }
 
 export async function testDiscordPushJob(
-  jobId: SpotlightJobId | "default",
-): Promise<{ ok: boolean; sentAt: string; via: "job_webhook" | "default_webhook" }> {
+  jobId: SpotlightJobId,
+): Promise<{ ok: boolean; sentAt: string }> {
   return fetchJson("/api/admin/discord-push/test", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

@@ -73,8 +73,6 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
     const sessions = new Map<string, { admin_id: string; expires_at: string }>();
     let configRow: Record<string, unknown> = {
       id: "default",
-      default_webhook_url: null,
-      default_webhook_preview: null,
       enabled: false,
       cooldown_minutes: 360,
       top_n: 3,
@@ -284,7 +282,7 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
     expect(metricsBody.summary.avg_ms).toBe(145);
     expect(metricsBody.logs).toHaveLength(1);
 
-    // 4. PUT discord-push stores webhook & never leaks plaintext in GET
+    // 4. PUT discord-push stores per-job webhook & never leaks plaintext in GET
     const putRes = await adminPushPut(
       makeCtx(
         new Request("https://pums.pages.dev/api/admin/discord-push", {
@@ -295,8 +293,8 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
             Origin: "https://pums.pages.dev",
           },
           body: JSON.stringify({
-            config: { enabled: true, defaultWebhookUrl: PARENT_WEBHOOK, cooldownMinutes: 180, topN: 3 },
-            jobs: [{ jobId: "magician", enabled: true, threadId: "987654321098765432", weaponThreshold: 12 }],
+            config: { enabled: true, cooldownMinutes: 180, topN: 3 },
+            jobs: [{ jobId: "magician", enabled: true, webhookUrl: PARENT_WEBHOOK, weaponThreshold: 12 }],
           }),
         }),
       ),
@@ -305,7 +303,7 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
     const putBodyText = await putRes.text();
     expect(putBodyText).not.toContain(PARENT_WEBHOOK);
 
-    // 5. Test send appends ?thread_id=
+    // 5. Test send posts directly to the job's own webhook URL
     const testRes = await adminPushTest(
       makeCtx(
         new Request("https://pums.pages.dev/api/admin/discord-push/test", {
@@ -320,7 +318,7 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
       ),
     );
     expect(testRes.status).toBe(200);
-    expect(lastDiscordUrl).toBe(`${PARENT_WEBHOOK}?thread_id=987654321098765432`);
+    expect(lastDiscordUrl).toBe(PARENT_WEBHOOK);
 
     // 6. Logout revokes session server-side
     const logoutRes = await adminLogout(

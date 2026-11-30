@@ -10,7 +10,6 @@ import {
 } from "../../shared/discordPush.ts";
 import {
   buildItemOptionExtraParams,
-  decodePotentials,
   matchesTargetExtra,
   normalizeExtra,
 } from "../../shared/extraKeys.ts";
@@ -52,7 +51,6 @@ export interface CronEnv {
 
 interface DiscordPushConfigRow {
   id: string;
-  default_webhook_url: string | null;
   enabled: boolean;
   cooldown_minutes: number;
   top_n: number;
@@ -62,7 +60,6 @@ interface DiscordJobRuleRow {
   job_id: SpotlightJobId;
   enabled: boolean;
   webhook_url: string | null;
-  thread_id: string | null;
   push_weapon: boolean;
   weapon_op: SpotlightStatOp;
   weapon_threshold: number;
@@ -84,13 +81,6 @@ interface DiscordPushHistoryRow {
 interface BenchmarkCacheRow {
   item_key: string;
   avg_price_30d: number | null;
-}
-
-interface PendingWatchlistAlert {
-  item: WatchlistItem;
-  minPrice: number;
-  onSaleCount: number;
-  hasMore: boolean;
 }
 
 const UPSTREAM_HOST = "https://rebirth-maple.com";
@@ -153,12 +143,6 @@ function supabaseHeaders(env: CronEnv): Record<string, string> {
 
 function escapePostgrestInToken(val: string): string {
   return `"${val.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-}
-
-function formatMesoZh(val: number): string {
-  if (val >= 1e8) return `${(val / 1e8).toFixed(2).replace(/\.?0+$/, "")} 億`;
-  if (val >= 1e4) return `${(val / 1e4).toFixed(1).replace(/\.0$/, "")} 萬`;
-  return val.toLocaleString("en-US");
 }
 
 async function fetchJson<T>(
@@ -462,98 +446,6 @@ async function scanSpotlightVariants(params: {
   };
 }
 
-async function dispatchWatchlistDiscordAlerts(params: {
-  env: CronEnv;
-  baseDb: string;
-  dbHeaders: Record<string, string>;
-  defaultWebhookUrl: string | null;
-  alerts: PendingWatchlistAlert[];
-  budget: SubrequestBudget;
-  nowIso: string;
-}): Promise<number> {
-  const { env, baseDb, dbHeaders, defaultWebhookUrl, alerts, budget, nowIso } = params;
-  if (!defaultWebhookUrl || alerts.length === 0 || !budget.canSpend(2)) {
-    return 0;
-  }
-
-  const publicUrl = env.PUBLIC_APP_URL?.trim().replace(/\/+$/, "") || "";
-  const batch = alerts.slice(0, 10);
-  const embeds = batch.map(({ item, minPrice, onSaleCount, hasMore }) => {
-    const displayName = item.item_name_zhtw || item.item_name_ko;
-    const target = item.target_price ?? minPrice;
-    const pot = decodePotentials(item.extra_filter);
-    const potText =
-      pot && pot.lines.length > 0
-        ? `${pot.gradeLabel ? `[${pot.gradeLabel}] ` : ""}${pot.lines.join(" / ")}`
-        : null;
-
-    const fields = [
-      {
-        name: "目前最低價",
-        value: `**${formatMesoZh(minPrice)}** (${minPrice.toLocaleString("en-US")})`,
-        inline: true,
-      },
-      { name: "目標提醒價", value: `≤ ${formatMesoZh(target)}`, inline: true },
-      { name: "在售件數", value: `${onSaleCount}${hasMore ? "+" : ""} 件`, inline: true },
-    ];
-    if (potText) {
-      fields.push({ name: "追蹤潛能", value: potText, inline: false });
-    }
-
-    const fileParam = encodeURIComponent(`${item.item_name_ko}.png`);
-    const embed: Record<string, unknown> = {
-      title: `🔔 追蹤清單低價達標：${displayName}`,
-      color: 0x15803d,
-      fields,
-      thumbnail: {
-        url: publicUrl
-          ? `${publicUrl}/api/dict/image?file=${fileParam}`
-          : `${UPSTREAM_HOST}/images/items/${fileParam}`,
-      },
-      timestamp: nowIso,
-    };
-    if (publicUrl) {
-      embed.url = `${publicUrl}/?q=${encodeURIComponent(displayName)}`;
-    }
-    return embed;
-  });
-
-  const postRes = await postToDiscordWebhook(
-    defaultWebhookUrl,
-    { username: "PUMS 交易所低價提醒", embeds },
-    budget,
-  );
-  if (!postRes.ok) {
-    return 0;
-  }
-
-  const rowsToUpdate = batch.map((alerted) => ({
-    id: alerted.item.id,
-    item_key: alerted.item.item_key,
-    item_code: alerted.item.item_code,
-    item_main_type: alerted.item.item_main_type,
-    item_sub_type: alerted.item.item_sub_type,
-    item_name_ko: alerted.item.item_name_ko,
-    item_name_zhtw: alerted.item.item_name_zhtw,
-    extra_filter: alerted.item.extra_filter ?? {},
-    target_price: alerted.item.target_price,
-    is_active: alerted.item.is_active,
-    last_synced_at: nowIso,
-    last_alerted_at: nowIso,
-    last_alerted_price: alerted.minPrice,
-  }));
-
-  if (budget.canSpend(1)) {
-    budget.consume(1);
-    await fetch(`${baseDb}/rest/v1/watchlist_items?on_conflict=id`, {
-      method: "POST",
-      headers: { ...dbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
-      body: JSON.stringify(rowsToUpdate),
-    }).catch(() => {});
-  }
-  return batch.length;
-}
-
 export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<{
   skippedReason?: string;
   attempted: number;
@@ -629,7 +521,6 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
   ]);
   const pushCfg = pushCfgRes.ok ? (pushCfgRes.data?.[0] ?? null) : null;
   const pushRules = pushRulesRes.ok ? (pushRulesRes.data ?? []) : [];
-  const defaultWebhookUrl = pushCfg?.default_webhook_url?.trim() || null;
 
   const nextPushTarget = pushCfg?.enabled
     ? pickNextScanTarget(
@@ -642,7 +533,6 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
           lastWeaponScannedAt: r.last_weapon_scanned_at,
           lastArmourScannedAt: r.last_armour_scanned_at,
         })),
-        Boolean(defaultWebhookUrl),
       )
     : null;
 
@@ -671,7 +561,6 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
   const snapshotsToInsert: Record<string, unknown>[] = [];
   const syncedIds: string[] = [];
   const rearmIds: string[] = [];
-  const triggeredWatchlistAlerts: PendingWatchlistAlert[] = [];
   let hitRateLimit = false;
 
   // 4. Poll /itemOption (PRICE_ASC) for each watchlist item
@@ -751,14 +640,7 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
       lastAlertedPrice: item.last_alerted_price ?? null,
       nowMs,
     });
-    if (decision === "trigger" && lowest) {
-      triggeredWatchlistAlerts.push({
-        item,
-        minPrice: lowest.price,
-        onSaleCount: filtered.length,
-        hasMore,
-      });
-    } else if (decision === "rearm") {
+    if (decision === "rearm") {
       rearmIds.push(item.id);
     }
   }
@@ -796,21 +678,8 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
     }).catch(() => {});
   }
 
-  // 6. Dispatch Watchlist target-price alerts via default Discord Webhook (if enabled)
-  const watchlistAlertsDelivered =
-    pushCfg?.enabled && defaultWebhookUrl
-      ? await dispatchWatchlistDiscordAlerts({
-          env,
-          baseDb,
-          dbHeaders,
-          defaultWebhookUrl,
-          alerts: triggeredWatchlistAlerts,
-          budget,
-          nowIso,
-        })
-      : 0;
-
-  // 7. Run Spotlight Deal Push (if enabled) or fallback 10-preset cache prewarm
+  // 6. Run Spotlight Deal Push (if enabled) or fallback 10-preset cache prewarm
+  const watchlistAlertsDelivered = 0;
   let spotlight: { scopeKey: string; matches: number; skipped?: string } | undefined;
   let spotlightDealsPushed = 0;
 
@@ -894,15 +763,11 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
 
         let jobErrorPatch: string | null | undefined = undefined;
         let disableJob = false;
-        let disableDefaultWebhook = false;
 
         if (deals.length > 0) {
-          const target = resolveJobWebhookTarget(defaultWebhookUrl, {
-            webhookUrl: rule.webhook_url ?? null,
-            threadId: rule.thread_id,
-          });
+          const targetUrl = resolveJobWebhookTarget(rule.webhook_url);
 
-          if (target) {
+          if (targetUrl) {
             // Fetch 30d avg benchmarks for the <=5 selected deals
             const avgMap = new Map<string, number | null>();
             const inKeys = deals.map((d) => escapePostgrestInToken(d.variant.variantId)).join(",");
@@ -930,7 +795,7 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
             });
 
             const postRes = await postToDiscordWebhook(
-              target.url,
+              targetUrl,
               {
                 username: `PUMS ${SPOTLIGHT_JOBS[nextPushTarget.jobId].labelZh}撿便宜快報`,
                 embeds,
@@ -961,10 +826,9 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
                 ).catch(() => {});
               }
             } else {
-              const classified = classifyDiscordError(postRes.status, postRes.bodyText, target.via);
+              const classified = classifyDiscordError(postRes.status, postRes.bodyText);
               jobErrorPatch = classified.codeKey;
               disableJob = classified.disableJob;
-              disableDefaultWebhook = classified.disableDefaultWebhook;
             }
           }
         }
@@ -985,14 +849,6 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
               body: JSON.stringify(rulePatch),
             },
           ).catch(() => {});
-        }
-        if (disableDefaultWebhook && budget.canSpend(1)) {
-          budget.consume(1);
-          await fetch(`${baseDb}/rest/v1/discord_push_config?id=eq.default`, {
-            method: "PATCH",
-            headers: dbHeaders,
-            body: JSON.stringify({ enabled: false }),
-          }).catch(() => {});
         }
 
         spotlight = {

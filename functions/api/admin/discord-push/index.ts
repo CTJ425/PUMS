@@ -1,9 +1,8 @@
 import { parseDiscordWebhookUrl } from "../../../../shared/discord.ts";
-import {
-  parseDiscordThreadId,
-  type DiscordJobRuleDto,
-  type DiscordPushAdminState,
-  type DiscordPushConfigDto,
+import type {
+  DiscordJobRuleDto,
+  DiscordPushAdminState,
+  DiscordPushConfigDto,
 } from "../../../../shared/discordPush.ts";
 import {
   SPOTLIGHT_JOB_ORDER,
@@ -27,8 +26,6 @@ const MAX_PRICE_BOUND = 9_000_000_000_000;
 
 export interface DiscordPushConfigRow {
   id: string;
-  default_webhook_url?: string | null;
-  default_webhook_preview: string | null;
   enabled: boolean;
   cooldown_minutes: number;
   top_n: number;
@@ -40,7 +37,6 @@ export interface DiscordJobRuleRow {
   enabled: boolean;
   webhook_url?: string | null;
   webhook_preview: string | null;
-  thread_id: string | null;
   push_weapon: boolean;
   weapon_op: SpotlightStatOp;
   weapon_threshold: number;
@@ -56,9 +52,9 @@ export interface DiscordJobRuleRow {
   updated_at: string | null;
 }
 
-const PUBLIC_CFG_COLS = "id,default_webhook_preview,enabled,cooldown_minutes,top_n,updated_at";
+const PUBLIC_CFG_COLS = "id,enabled,cooldown_minutes,top_n,updated_at";
 const PUBLIC_JOB_COLS =
-  "job_id,enabled,webhook_preview,thread_id,push_weapon,weapon_op,weapon_threshold,weapon_max_price,push_armour,armour_op,armour_threshold,armour_max_price,last_weapon_scanned_at,last_armour_scanned_at,last_test_sent_at,last_error,updated_at";
+  "job_id,enabled,webhook_preview,push_weapon,weapon_op,weapon_threshold,weapon_max_price,push_armour,armour_op,armour_threshold,armour_max_price,last_weapon_scanned_at,last_armour_scanned_at,last_test_sent_at,last_error,updated_at";
 
 function defaultJobDto(jobId: SpotlightJobId): DiscordJobRuleDto {
   return {
@@ -66,7 +62,6 @@ function defaultJobDto(jobId: SpotlightJobId): DiscordJobRuleDto {
     enabled: false,
     hasWebhook: false,
     webhookPreview: null,
-    threadId: null,
     pushWeapon: true,
     weaponOp: "gte",
     weaponThreshold: defaultSpotlightThreshold(jobId, "weapon"),
@@ -87,8 +82,6 @@ function toConfigDto(row: DiscordPushConfigRow | null): DiscordPushConfigDto {
   if (!row) {
     return {
       enabled: false,
-      hasDefaultWebhook: false,
-      defaultWebhookPreview: null,
       cooldownMinutes: 360,
       topN: 3,
       updatedAt: null,
@@ -96,8 +89,6 @@ function toConfigDto(row: DiscordPushConfigRow | null): DiscordPushConfigDto {
   }
   return {
     enabled: Boolean(row.enabled),
-    hasDefaultWebhook: Boolean(row.default_webhook_preview),
-    defaultWebhookPreview: row.default_webhook_preview,
     cooldownMinutes: row.cooldown_minutes,
     topN: row.top_n,
     updatedAt: row.updated_at,
@@ -110,7 +101,6 @@ function toJobDto(row: DiscordJobRuleRow): DiscordJobRuleDto {
     enabled: Boolean(row.enabled),
     hasWebhook: Boolean(row.webhook_preview),
     webhookPreview: row.webhook_preview,
-    threadId: row.thread_id,
     pushWeapon: Boolean(row.push_weapon),
     weaponOp: row.weapon_op,
     weaponThreshold: row.weapon_threshold,
@@ -139,12 +129,11 @@ async function readAdminState(
     }
   | { ok: false; error: string }
 > {
-  const cfgSelect = includeSecretUrls ? `${PUBLIC_CFG_COLS},default_webhook_url` : PUBLIC_CFG_COLS;
   const jobSelect = includeSecretUrls ? `${PUBLIC_JOB_COLS},webhook_url` : PUBLIC_JOB_COLS;
   const [cfgRes, jobsRes] = await Promise.all([
     supabaseFetch<DiscordPushConfigRow[]>(
       env,
-      `discord_push_config?select=${cfgSelect}&id=eq.default&limit=1`,
+      `discord_push_config?select=${PUBLIC_CFG_COLS}&id=eq.default&limit=1`,
     ),
     supabaseFetch<DiscordJobRuleRow[]>(env, `discord_job_rules?select=${jobSelect}`),
   ]);
@@ -220,8 +209,6 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env }) =>
 interface PutPayload {
   config?: {
     enabled?: unknown;
-    defaultWebhookUrl?: unknown;
-    clearDefaultWebhook?: unknown;
     cooldownMinutes?: unknown;
     topN?: unknown;
   };
@@ -230,7 +217,6 @@ interface PutPayload {
     enabled?: unknown;
     webhookUrl?: unknown;
     clearWebhook?: unknown;
-    threadId?: unknown;
     pushWeapon?: unknown;
     weaponOp?: unknown;
     weaponThreshold?: unknown;
@@ -279,21 +265,6 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
   }
   if (!Number.isInteger(topN) || topN < 1 || topN > 5) {
     return privateJsonResponse({ error: "單次推送筆數須介於 1 ~ 5 之間。" }, 400);
-  }
-
-  let nextDefaultUrl = current.configRow?.default_webhook_url ?? null;
-  let nextDefaultPreview = current.configRow?.default_webhook_preview ?? null;
-
-  if (cfgIn.clearDefaultWebhook === true) {
-    nextDefaultUrl = null;
-    nextDefaultPreview = null;
-  } else if (typeof cfgIn.defaultWebhookUrl === "string" && cfgIn.defaultWebhookUrl.trim()) {
-    const parsed = parseDiscordWebhookUrl(cfgIn.defaultWebhookUrl);
-    if (!parsed.ok) {
-      return privateJsonResponse({ error: `預設父頻道 Webhook 無效：${parsed.error}` }, 400);
-    }
-    nextDefaultUrl = parsed.url;
-    nextDefaultPreview = parsed.preview;
   }
 
   const jobsInput = Array.isArray(body.jobs) ? body.jobs : [];
@@ -345,13 +316,6 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
       return privateJsonResponse({ error: "單價上限須為非負整數或留空。" }, 400);
     }
 
-    const threadRes = parseDiscordThreadId(
-      "threadId" in item ? (item.threadId as string | null | undefined) : prevRow?.thread_id,
-    );
-    if (!threadRes.ok) {
-      return privateJsonResponse({ error: threadRes.error }, 400);
-    }
-
     let jobWebhookUrl = prevRow?.webhook_url ?? null;
     let jobWebhookPreview = prevRow?.webhook_preview ?? null;
 
@@ -361,7 +325,7 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
     } else if (typeof item.webhookUrl === "string" && item.webhookUrl.trim()) {
       const parsed = parseDiscordWebhookUrl(item.webhookUrl);
       if (!parsed.ok) {
-        return privateJsonResponse({ error: `${jobId} 獨立 Webhook 無效：${parsed.error}` }, 400);
+        return privateJsonResponse({ error: `${jobId} Webhook 無效：${parsed.error}` }, 400);
       }
       jobWebhookUrl = parsed.url;
       jobWebhookPreview = parsed.preview;
@@ -372,7 +336,6 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
       enabled: typeof item.enabled === "boolean" ? item.enabled : (prevRow?.enabled ?? false),
       webhook_url: jobWebhookUrl,
       webhook_preview: jobWebhookPreview,
-      thread_id: threadRes.threadId,
       push_weapon:
         typeof item.pushWeapon === "boolean" ? item.pushWeapon : (prevRow?.push_weapon ?? true),
       weapon_op: weaponOp,
@@ -396,8 +359,6 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
       body: JSON.stringify([
         {
           id: "default",
-          default_webhook_url: nextDefaultUrl,
-          default_webhook_preview: nextDefaultPreview,
           enabled,
           cooldown_minutes: cooldownMinutes,
           top_n: topN,
