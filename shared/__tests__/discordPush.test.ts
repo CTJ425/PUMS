@@ -95,14 +95,14 @@ describe("discordPush pure rule engine", () => {
     expect(noneBound).toBeNull();
   });
 
-  it("deduplicates ALL sorted variants before slicing topN, respects maxPrice, and retriggers on price drop or cooldown", () => {
+  it("deduplicates ALL sorted variants before slicing topN, respects maxPrice, requires >=5% drop, and skips stale cooldown repush by default", () => {
     const t0 = Date.parse("2026-11-30T06:00:00Z");
     const variants = [
       makeVariant("v1", 10_000_000), // already pushed at 10m within cooldown -> skip
-      makeVariant("v2", 12_000_000), // already pushed at 15m -> price_drop!
-      makeVariant("v3", 14_000_000), // already pushed at 14m within cooldown -> skip
+      makeVariant("v2", 14_999_999), // only 1 meso drop (<5%) -> skip
+      makeVariant("v3", 12_000_000), // already pushed at 15m -> 20% price_drop!
       makeVariant("v4", 16_000_000), // already pushed at 16m within cooldown -> skip
-      makeVariant("v5", 18_000_000), // already pushed 7h ago -> cooldown_elapsed!
+      makeVariant("v5", 18_000_000), // already pushed 7h ago, unchanged price -> skip by default (anti-spam)
       makeVariant("v6", 20_000_000), // already pushed within cooldown -> skip
       makeVariant("v7", 22_000_000), // brand new at rank #7 (must NOT be starved!)
       makeVariant("v8", 99_000_000), // exceeds maxPrice -> filtered out
@@ -112,7 +112,7 @@ describe("discordPush pure rule engine", () => {
     const history = new Map<string, DiscordPushHistoryEntry>([
       ["v1", { variantId: "v1", lastPushedPrice: 10_000_000, lastPushedAt: recentIso }],
       ["v2", { variantId: "v2", lastPushedPrice: 15_000_000, lastPushedAt: recentIso }],
-      ["v3", { variantId: "v3", lastPushedPrice: 14_000_000, lastPushedAt: recentIso }],
+      ["v3", { variantId: "v3", lastPushedPrice: 15_000_000, lastPushedAt: recentIso }],
       ["v4", { variantId: "v4", lastPushedPrice: 16_000_000, lastPushedAt: recentIso }],
       ["v5", { variantId: "v5", lastPushedPrice: 18_000_000, lastPushedAt: oldIso }],
       ["v6", { variantId: "v6", lastPushedPrice: 20_000_000, lastPushedAt: recentIso }],
@@ -127,8 +127,7 @@ describe("discordPush pure rule engine", () => {
       nowMs: t0,
     });
     expect(deals.map((d) => [d.variant.variantId, d.reason])).toEqual([
-      ["v2", "price_drop"],
-      ["v5", "cooldown_elapsed"],
+      ["v3", "price_drop"],
       ["v7", "new"],
     ]);
   });
@@ -244,5 +243,27 @@ describe("discordPush pure rule engine", () => {
     expect(fbFields.find((f) => f.name === "裝備部位")?.value).toBe("武器");
     expect(fbFields.find((f) => f.name === "卷軸／加工")?.value).toBe("未加工");
     expect(fbFields.find((f) => f.name === "基礎能力")).toBeUndefined();
+  });
+
+  it("uses concise embed with tooltip image URL when tooltipUrlsByVariantId is provided", () => {
+    const embeds = buildSpotlightDiscordEmbeds({
+      jobId: "warrior",
+      slot: "weapon",
+      op: "gte",
+      threshold: 28,
+      deals: [{ variant: makeVariant("v1", 50_000_000), reason: "new" }],
+      resolveZhTwName: () => "測試大劍",
+      publicAppUrl: "https://pums.ctj425.com",
+      tooltipUrlsByVariantId: new Map([["v1", "https://pums.ctj425.com/api/card/tooltip?d=abc&s=xyz"]]),
+      nowIso: "2026-11-30T13:20:00.000Z",
+    });
+
+    expect(embeds).toHaveLength(1);
+    expect(embeds[0].image).toEqual({
+      url: "https://pums.ctj425.com/api/card/tooltip?d=abc&s=xyz",
+    });
+    expect(embeds[0].thumbnail).toBeUndefined();
+    expect(embeds[0].fields).toBeUndefined();
+    expect(embeds[0].url).toContain("https://pums.ctj425.com/?view=spotlight");
   });
 });

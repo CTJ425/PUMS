@@ -91,7 +91,7 @@ describe("Cron Worker runWatchlistSync & Discord Spotlight Push (TDD)", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0 });
+    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0, runWatchlist: true });
     expect(summary.spotlightDealsPushed).toBe(0);
     expect(summary.discordPush).toEqual({ reason: "global_disabled" });
     expect(resolveCronLogLevel(summary)).toBe("info");
@@ -122,7 +122,7 @@ describe("Cron Worker runWatchlistSync & Discord Spotlight Push (TDD)", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0 });
+    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0, runWatchlist: true });
     expect(summary.discordPush).toEqual({ reason: "no_eligible_job" });
     expect(resolveCronLogLevel(summary)).toBe("info");
   });
@@ -152,7 +152,7 @@ describe("Cron Worker runWatchlistSync & Discord Spotlight Push (TDD)", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0 });
+    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0, runWatchlist: true });
     expect(summary.discordPush).toEqual({
       reason: "config_read_error",
       error: "http_500",
@@ -221,7 +221,7 @@ describe("Cron Worker runWatchlistSync & Discord Spotlight Push (TDD)", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0 });
+    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0, runWatchlist: true });
 
     expect(summary.spotlightDealsPushed).toBe(1);
     expect(summary.discordPush).toEqual({
@@ -288,7 +288,7 @@ describe("Cron Worker runWatchlistSync & Discord Spotlight Push (TDD)", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0 });
+    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0, runWatchlist: true });
     expect(discordPosted).toBe(false);
     expect(summary.spotlightDealsPushed).toBe(0);
     expect(summary.discordPush).toEqual({
@@ -354,7 +354,7 @@ describe("Cron Worker runWatchlistSync & Discord Spotlight Push (TDD)", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0 });
+    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0, runWatchlist: true });
     expect(discordPosted).toBe(false);
     expect(rulePatched).toBe(true);
     expect(summary.discordPush).toEqual({
@@ -403,7 +403,7 @@ describe("Cron Worker runWatchlistSync & Discord Spotlight Push (TDD)", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0 });
+    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0, runWatchlist: true });
     expect(summary.discordPush).toEqual({
       reason: "invalid_webhook",
       jobId: "warrior",
@@ -461,7 +461,7 @@ describe("Cron Worker runWatchlistSync & Discord Spotlight Push (TDD)", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0 });
+    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0, runWatchlist: true });
     expect(summary.spotlightDealsPushed).toBe(0);
     expect(summary.discordPush).toEqual({
       reason: "discord_error",
@@ -511,7 +511,7 @@ describe("Cron Worker runWatchlistSync & Discord Spotlight Push (TDD)", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0 });
+    const summary = await runWatchlistSync(ENV, NOW, { requestSpacingMs: 0, runWatchlist: true });
     expect(summary.discordPush).toEqual({
       reason: "watchlist_rate_limited",
       jobId: "warrior",

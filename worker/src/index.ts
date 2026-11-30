@@ -1,5 +1,6 @@
 import { evaluatePriceAlertDecision } from "../../shared/discord.ts";
 import {
+  buildDealTooltipPayload,
   buildSpotlightDiscordEmbeds,
   classifyDiscordError,
   compactKoKey,
@@ -8,6 +9,7 @@ import {
   selectDealsToPush,
   type DiscordPushHistoryEntry,
 } from "../../shared/discordPush.ts";
+import { buildSignedTooltipUrl } from "../../shared/tooltipCard.ts";
 import {
   buildItemOptionExtraParams,
   matchesTargetExtra,
@@ -522,6 +524,7 @@ export interface CronSyncSummary {
 
 export interface RunWatchlistSyncOptions {
   requestSpacingMs?: number;
+  runWatchlist?: boolean;
 }
 
 export async function runWatchlistSync(
@@ -530,6 +533,7 @@ export async function runWatchlistSync(
   options: RunWatchlistSyncOptions = {},
 ): Promise<CronSyncSummary> {
   const requestSpacingMs = options.requestSpacingMs ?? REQUEST_SPACING_MS;
+  const shouldRunWatchlist = options.runWatchlist ?? now.getUTCMinutes() % 6 === 0;
   const supabaseUrl = env.SUPABASE_URL?.trim();
   const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY?.trim();
   if (!supabaseUrl || !serviceKey) {
@@ -625,22 +629,25 @@ export async function runWatchlistSync(
     ? MAX_WATCHLIST_ITEMS_WITH_PUSH
     : MAX_WATCHLIST_ITEMS_DEFAULT;
 
-  // 3. Bulk read oldest-synced active watchlist items
-  const wlRes = await fetchJson<WatchlistItem[]>(
-    `${baseDb}/rest/v1/watchlist_items?select=*&is_active=eq.true&order=last_synced_at.asc.nullsfirst&limit=${watchlistLimit}`,
-    budget,
-    { headers: dbHeaders },
-  );
-  if (!wlRes.ok) {
-    return {
-      skippedReason: `watchlist_read_error_${wlRes.status}`,
-      attempted: 0,
-      written: 0,
-      pruned,
-      subrequestsUsed: budget.used,
-    };
+  // 3. Bulk read oldest-synced active watchlist items (gated to every ~6 min when cron runs at */2)
+  let items: WatchlistItem[] = [];
+  if (shouldRunWatchlist) {
+    const wlRes = await fetchJson<WatchlistItem[]>(
+      `${baseDb}/rest/v1/watchlist_items?select=*&is_active=eq.true&order=last_synced_at.asc.nullsfirst&limit=${watchlistLimit}`,
+      budget,
+      { headers: dbHeaders },
+    );
+    if (!wlRes.ok) {
+      return {
+        skippedReason: `watchlist_read_error_${wlRes.status}`,
+        attempted: 0,
+        written: 0,
+        pruned,
+        subrequestsUsed: budget.used,
+      };
+    }
+    items = wlRes.data ?? [];
   }
-  const items = wlRes.data ?? [];
   const bucketTs = floor5MinBucket(now);
   const snapshotsToInsert: Record<string, unknown>[] = [];
   const syncedIds: string[] = [];
@@ -909,15 +916,35 @@ export async function runWatchlistSync(
 
             // Resolve zh-TW names (cached 6h in isolate)
             const localeMap = await loadZhTwLocaleMap(env, budget, nowMs);
+            const resolveZhTwName = (ko: string) => localeMap.get(compactKoKey(ko)) ?? ko;
+
+            // Sign lazy MapleStory tooltip PNG URLs when PUBLIC_APP_URL is configured
+            const publicAppUrl = env.PUBLIC_APP_URL?.trim();
+            const tooltipUrlsByVariantId = new Map<string, string>();
+            if (publicAppUrl) {
+              for (const deal of deals) {
+                const payload = buildDealTooltipPayload({
+                  deal,
+                  slot: nextPushTarget.slot,
+                  resolveZhTwName,
+                  avgPrice: avgMap.get(deal.variant.variantId),
+                });
+                const signedUrl = await buildSignedTooltipUrl(publicAppUrl, payload, serviceKey);
+                tooltipUrlsByVariantId.set(deal.variant.variantId, signedUrl);
+              }
+            }
+
             const embeds = buildSpotlightDiscordEmbeds({
               jobId: nextPushTarget.jobId,
               slot: nextPushTarget.slot,
               op: ruleOp,
               threshold: ruleThreshold,
               deals,
-              resolveZhTwName: (ko) => localeMap.get(compactKoKey(ko)) ?? ko,
+              resolveZhTwName,
               avgPriceByVariantId: avgMap,
-              publicAppUrl: env.PUBLIC_APP_URL,
+              publicAppUrl,
+              tooltipUrlsByVariantId:
+                tooltipUrlsByVariantId.size > 0 ? tooltipUrlsByVariantId : undefined,
               nowIso,
             });
 

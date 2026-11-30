@@ -1,6 +1,7 @@
 import { CATEGORY_LABELS_ZHTW } from "./categories.ts";
 import { parseDiscordWebhookUrl } from "./discord.ts";
 import { parseEquipmentMetadata } from "./extraKeys.ts";
+import type { TooltipCardPayload } from "./tooltipCard.ts";
 import {
   SPOTLIGHT_JOBS,
   SPOTLIGHT_JOB_ORDER,
@@ -125,8 +126,19 @@ export function selectDealsToPush(params: {
   topN: number;
   cooldownMinutes: number;
   nowMs: number;
+  minPriceDropPct?: number;
+  repushOnCooldown?: boolean;
 }): SelectedDeal[] {
-  const { variants, historyByVariantId, maxPrice, topN, cooldownMinutes, nowMs } = params;
+  const {
+    variants,
+    historyByVariantId,
+    maxPrice,
+    topN,
+    cooldownMinutes,
+    nowMs,
+    minPriceDropPct = 0.05,
+    repushOnCooldown = false,
+  } = params;
   const cooldownMs = Math.max(1, cooldownMinutes) * 60_000;
   const limit = Math.max(1, Math.min(5, Math.trunc(topN)));
 
@@ -139,13 +151,13 @@ export function selectDealsToPush(params: {
     const hist = historyByVariantId.get(variant.variantId);
     if (!hist) {
       selected.push({ variant, reason: "new" });
-    } else if (variant.minPrice < hist.lastPushedPrice) {
+    } else if (variant.minPrice <= Math.floor(hist.lastPushedPrice * (1 - minPriceDropPct))) {
       selected.push({
         variant,
         reason: "price_drop",
         previousPrice: hist.lastPushedPrice,
       });
-    } else {
+    } else if (repushOnCooldown) {
       const lastMs = Date.parse(hist.lastPushedAt);
       if (!Number.isFinite(lastMs) || nowMs - lastMs >= cooldownMs) {
         selected.push({ variant, reason: "cooldown_elapsed" });
@@ -219,6 +231,69 @@ function formatMesoZh(val: number): string {
   return val.toLocaleString("en-US");
 }
 
+function summarizeScrollAndCraft(variant: SpotlightVariant): {
+  summary: string;
+  isCrafted: boolean;
+  stats: string[];
+} {
+  const meta = parseEquipmentMetadata(variant.extra);
+  const parts: string[] = [];
+  if (meta.upgradeRemaining != null) {
+    parts.push(`可用 ${meta.upgradeRemaining} 卷`);
+  }
+  if (meta.scrollApplied != null && meta.scrollApplied > 0) {
+    parts.push(`已衝 +${meta.scrollApplied}`);
+  } else if (meta.scrollAttempts != null && meta.scrollAttempts > 0) {
+    parts.push(`已衝 ${meta.scrollAttempts} 次`);
+  }
+  if (meta.makerGemCodes.length > 0) {
+    parts.push(`結晶加工 ${meta.makerGemCodes.length} 顆`);
+  } else if (meta.isCrafted) {
+    parts.push("已加工");
+  } else {
+    parts.push("未加工");
+  }
+  if (meta.refined != null) {
+    parts.push(`精煉 +${meta.refined}`);
+  }
+  return {
+    summary: parts.join("・"),
+    isCrafted: meta.isCrafted,
+    stats: meta.stats,
+  };
+}
+
+export function buildDealTooltipPayload(params: {
+  deal: SelectedDeal;
+  slot: SpotlightSlot;
+  resolveZhTwName: (koName: string) => string;
+  avgPrice?: number | null;
+}): TooltipCardPayload {
+  const { deal, slot, resolveZhTwName, avgPrice } = params;
+  const { variant, reason, previousPrice } = deal;
+  const slotLabel = slot === "weapon" ? "武器" : "防具／飾品";
+  const subTypeLabel = (variant.subType && CATEGORY_LABELS_ZHTW[variant.subType]) || slotLabel;
+  const { summary, isCrafted, stats } = summarizeScrollAndCraft(variant);
+  const zhName = resolveZhTwName(variant.nameKo);
+
+  return {
+    t: zhName,
+    ...(variant.gradeLabel ? { g: variant.gradeLabel } : {}),
+    st: subTypeLabel,
+    j: variant.jobs,
+    p: variant.minPrice,
+    ...(reason === "price_drop" && previousPrice != null ? { pp: previousPrice } : {}),
+    ...(avgPrice != null && avgPrice > 0 ? { a: Math.trunc(avgPrice) } : {}),
+    c: variant.onSaleCount,
+    m: variant.metricLabel,
+    sc: summary,
+    ...(isCrafted ? { cr: true } : {}),
+    bs: stats.slice(0, 10),
+    pt: variant.potentials.slice(0, 4),
+    ic: `${variant.nameKo}.png`,
+  };
+}
+
 export function buildSpotlightDiscordEmbeds(params: {
   jobId: SpotlightJobId;
   slot: SpotlightSlot;
@@ -228,6 +303,7 @@ export function buildSpotlightDiscordEmbeds(params: {
   resolveZhTwName: (koName: string) => string;
   avgPriceByVariantId?: ReadonlyMap<string, number | null>;
   publicAppUrl?: string;
+  tooltipUrlsByVariantId?: ReadonlyMap<string, string>;
   nowIso: string;
 }): Array<Record<string, unknown>> {
   const {
@@ -239,6 +315,7 @@ export function buildSpotlightDiscordEmbeds(params: {
     resolveZhTwName,
     avgPriceByVariantId,
     publicAppUrl,
+    tooltipUrlsByVariantId,
     nowIso,
   } = params;
   const jobLabel = SPOTLIGHT_JOBS[jobId].labelZh;
@@ -249,29 +326,25 @@ export function buildSpotlightDiscordEmbeds(params: {
   return deals.map(({ variant, reason, previousPrice }) => {
     const zhName = resolveZhTwName(variant.nameKo);
     const prefix = reason === "price_drop" ? "📉 降價撿便宜" : "🔥 撿便宜快報";
+    const tooltipUrl = tooltipUrlsByVariantId?.get(variant.variantId);
+
+    if (tooltipUrl) {
+      const embed: Record<string, unknown> = {
+        title: `${prefix}｜${jobLabel}・${slotLabel}：${zhName}`,
+        color: reason === "price_drop" ? 0x15803d : 0xea580c,
+        image: { url: tooltipUrl },
+        footer: { text: `PUMS 交易所自動掃描・${jobLabel} ${slotLabel}` },
+        timestamp: nowIso,
+      };
+      if (baseApp) {
+        embed.url = `${baseApp}/?view=spotlight&job=${jobId}&slot=${slot}&op=${op}&pct=${threshold}`;
+      }
+      return embed;
+    }
+
     const avg30 = avgPriceByVariantId?.get(variant.variantId) ?? null;
     const subTypeLabel = (variant.subType && CATEGORY_LABELS_ZHTW[variant.subType]) || slotLabel;
-    const meta = parseEquipmentMetadata(variant.extra);
-
-    const scrollCraftParts: string[] = [];
-    if (meta.upgradeRemaining != null) {
-      scrollCraftParts.push(`可用 ${meta.upgradeRemaining} 卷`);
-    }
-    if (meta.scrollApplied != null && meta.scrollApplied > 0) {
-      scrollCraftParts.push(`已衝 +${meta.scrollApplied}`);
-    } else if (meta.scrollAttempts != null && meta.scrollAttempts > 0) {
-      scrollCraftParts.push(`已衝 ${meta.scrollAttempts} 次`);
-    }
-    if (meta.makerGemCodes.length > 0) {
-      scrollCraftParts.push(`結晶加工 ${meta.makerGemCodes.length} 顆`);
-    } else if (meta.isCrafted) {
-      scrollCraftParts.push("已加工");
-    } else {
-      scrollCraftParts.push("未加工");
-    }
-    if (meta.refined != null) {
-      scrollCraftParts.push(`精煉 +${meta.refined}`);
-    }
+    const { summary: scrollCraftText, stats } = summarizeScrollAndCraft(variant);
 
     const priceLine =
       reason === "price_drop" && previousPrice != null
@@ -283,7 +356,7 @@ export function buildSpotlightDiscordEmbeds(params: {
       { name: "裝備部位", value: subTypeLabel, inline: true },
       { name: "在售件數", value: `${variant.onSaleCount} 件`, inline: true },
       { name: "達標強度", value: `${variant.metricLabel}（門檻 ${opSym} ${threshold}）`, inline: true },
-      { name: "卷軸／加工", value: scrollCraftParts.join("・"), inline: true },
+      { name: "卷軸／加工", value: scrollCraftText, inline: true },
     ];
 
     if (avg30 != null && avg30 > 0) {
@@ -297,10 +370,10 @@ export function buildSpotlightDiscordEmbeds(params: {
       });
     }
 
-    if (meta.stats.length > 0) {
+    if (stats.length > 0) {
       fields.push({
         name: "基礎能力",
-        value: meta.stats.join(" / ").slice(0, 1024),
+        value: stats.join(" / ").slice(0, 1024),
         inline: false,
       });
     }

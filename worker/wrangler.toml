@@ -6,4 +6,7 @@ compatibility_date = "2025-05-01"
 enabled = true
 
 [triggers]
-crons = ["*/5 * * * *"]
+crons = ["*/2 * * * *"]
+
+[vars]
+PUBLIC_APP_URL = "https://pums.ctj425.com"
