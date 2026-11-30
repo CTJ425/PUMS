@@ -1,6 +1,6 @@
 # 玩樂宇宙交易所看板（Rebirth Maple Market Companion）
 
-> 目前版本：**`v0.4.0`**（依裝備部位與潛能階級動態過濾可洗潛能詞條）
+> 目前版本：**`v0.5.0`**（Discord OAuth2 登入驗證 + 個人追蹤清單隔離 + 6 位數驗證碼 Discord Webhook 低價推送 + Spotlight 防具 UI 一致化 + 防具基礎物攻精準過濾）
 
 整合 **繁體中文雙語詞典**、**67 項官方能力與潛能進階篩選**、**各職業重點裝備即時掃描**、**30 日歷史均價價差比較（方案 A）** 與 **5 分鐘定時低價追蹤看板** 的全端 Web 應用，部署架構採用 **Cloudflare Pages（靜態前端 + Pages Functions）**、**Cloudflare Workers Cron** 與 **Supabase（PostgreSQL）**。
 

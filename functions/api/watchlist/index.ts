@@ -2,11 +2,8 @@ import { canonicalizeItemKey } from "../../../shared/itemKey.ts";
 import { normalizeExtra } from "../../../shared/extraKeys.ts";
 import type { PriceSnapshotSummary, WatchlistItem } from "../../../shared/types.ts";
 import { jsonResponse, type PagesEnv } from "../_lib/upstream.ts";
-import {
-  isSupabaseConfigured,
-  supabaseFetch,
-  verifyWatchlistWriteKey,
-} from "../_lib/supabase.ts";
+import { resolveWatchlistOwner, verifySameOrigin } from "../_lib/discordAuth.ts";
+import { isSupabaseConfigured, supabaseFetch } from "../_lib/supabase.ts";
 
 const MAX_WATCHLIST_ITEMS = 20;
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -26,14 +23,22 @@ function escapePostgrestInToken(val: string): string {
   return `"${val.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
-export const onRequestGet: PagesFunction<PagesEnv> = async ({ env }) => {
+export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env }) => {
   if (!isSupabaseConfigured(env)) {
     return jsonResponse({ configured: false, items: [] }, 200);
   }
 
+  const auth = await resolveWatchlistOwner(request, env, false);
+  if (!auth.ok) {
+    return jsonResponse(
+      { configured: true, requiresAuth: Boolean(auth.requiresDiscordAuth), items: [] },
+      200,
+    );
+  }
+
   const wlRes = await supabaseFetch<WatchlistItem[]>(
     env,
-    "watchlist_items?select=*&is_active=eq.true&order=created_at.desc",
+    `watchlist_items?select=*&owner_discord_id=eq.${encodeURIComponent(auth.ownerId)}&is_active=eq.true&order=created_at.desc`,
   );
   if (!wlRes.ok) {
     return jsonResponse({ error: wlRes.errorText ?? "Failed to read watchlist" }, 502);
@@ -68,9 +73,15 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ env }) => {
 };
 
 export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) => {
-  const auth = await verifyWatchlistWriteKey(request, env);
+  if (!verifySameOrigin(request)) {
+    return jsonResponse({ error: "Invalid request origin" }, 403);
+  }
+  const auth = await resolveWatchlistOwner(request, env, true);
   if (!auth.ok) {
-    return jsonResponse({ error: auth.reason }, auth.status);
+    return jsonResponse(
+      { error: auth.reason, requiresAuth: Boolean(auth.requiresDiscordAuth) },
+      auth.status,
+    );
   }
   if (!isSupabaseConfigured(env)) {
     return jsonResponse({ error: "Supabase is not configured" }, 503);
@@ -142,7 +153,7 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
 
   const existingRes = await supabaseFetch<Array<Pick<WatchlistItem, "item_key">>>(
     env,
-    "watchlist_items?select=item_key&is_active=eq.true",
+    `watchlist_items?select=item_key&owner_discord_id=eq.${encodeURIComponent(auth.ownerId)}&is_active=eq.true`,
   );
   if (!existingRes.ok) {
     return jsonResponse({ error: "Failed to check watchlist capacity" }, 502);
@@ -157,6 +168,7 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
   }
 
   const row = {
+    owner_discord_id: auth.ownerId,
     item_key: itemKey,
     item_code: itemCode,
     item_main_type: itemMainType,
@@ -170,7 +182,7 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
 
   const upsertRes = await supabaseFetch<WatchlistItem[]>(
     env,
-    "watchlist_items?on_conflict=item_key",
+    "watchlist_items?on_conflict=owner_discord_id,item_key",
     {
       method: "POST",
       headers: { Prefer: "resolution=merge-duplicates,return=representation" },

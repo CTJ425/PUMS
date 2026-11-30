@@ -127,6 +127,7 @@ export interface GameInfoItemsFile {
 
 export interface WatchlistItem {
   id: string;
+  owner_discord_id?: string;
   item_key: string;
   item_code: string;
   item_main_type: string;
@@ -137,9 +138,35 @@ export interface WatchlistItem {
   target_price: number | null;
   is_active: boolean;
   last_synced_at: string | null;
+  last_alerted_at?: string | null;
+  last_alerted_price?: number | null;
   created_at: string;
   updated_at: string;
   latest_snapshot?: PriceSnapshotSummary | null;
+}
+
+export interface DiscordUser {
+  id: string;
+  username: string;
+  globalName: string | null;
+  avatarUrl: string | null;
+}
+
+export interface DiscordAuthStatus {
+  configured: boolean;
+  authenticated: boolean;
+  user: DiscordUser | null;
+  guildRestricted?: boolean;
+}
+
+export interface DiscordWebhookStatus {
+  configured: boolean;
+  verified: boolean;
+  enabled: boolean;
+  preview: string | null;
+  invalidReason: string | null;
+  pendingVerification: boolean;
+  lastVerifySentAt: string | null;
 }
 
 export interface PriceSnapshotSummary {

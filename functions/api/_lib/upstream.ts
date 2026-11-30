@@ -15,6 +15,16 @@ export interface PagesEnv {
   UPSTREAM_RELAY_URL?: string;
   /** Shared secret sent as X-Relay-Secret to the Egress Relay */
   UPSTREAM_RELAY_SECRET?: string;
+  /** Discord OAuth2 application client ID */
+  DISCORD_CLIENT_ID?: string;
+  /** Discord OAuth2 application client secret */
+  DISCORD_CLIENT_SECRET?: string;
+  /** 32+ char secret for HMAC session cookies */
+  DISCORD_SESSION_SECRET?: string;
+  /** Optional dedicated 32+ char secret for AES-GCM webhook URL encryption (falls back to DISCORD_SESSION_SECRET) */
+  WEBHOOK_ENCRYPTION_KEY?: string;
+  /** Optional Discord guild (server) ID to restrict access to members of a specific server */
+  DISCORD_ALLOWED_GUILD_ID?: string;
 }
 
 export const UPSTREAM_BASE = "https://rebirth-maple.com";

@@ -19,8 +19,8 @@ import {
 import type { CategoryNode } from "../../shared/types.ts";
 
 const QUICK_METRIC_CHOICES: ReadonlyArray<{ code: number; label: string }> = [
-  { code: 10011, label: "物理攻擊力" },
-  { code: 10012, label: "魔法攻擊力" },
+  { code: 10011, label: "基礎物理攻擊力" },
+  { code: 10012, label: "基礎魔法攻擊力" },
   { code: 20111, label: "潛能物理攻擊力 %" },
   { code: 20112, label: "潛能魔法攻擊力 %" },
   { code: ALL_STAT_PERCENT_CODE, label: "潛能全屬性 %" },
@@ -36,7 +36,7 @@ const QUICK_METRIC_CHOICES: ReadonlyArray<{ code: number; label: string }> = [
   { code: 10002, label: "基礎 DEX" },
   { code: 10003, label: "基礎 INT" },
   { code: 10004, label: "基礎 LUK" },
-  { code: 10035, label: "攻擊速度" },
+  { code: 10035, label: "武器攻擊速度" },
 ];
 
 interface DraftRange {
@@ -106,14 +106,43 @@ export function CategorySidebar({
     [selectedCategory, categories, selectedPotentialGrade],
   );
 
-  // Auto-switch quick slot defaults if the selected metric is no longer valid for the active slot/grade
+  const categoryFamily = useMemo(() => {
+    if (!selectedCategory) return "other";
+    const trail = findCategoryPath(categories, selectedCategory);
+    return trail?.[1]?.value === "WEAPON" ? "weapon" : "non_weapon";
+  }, [categories, selectedCategory]);
+  const prevFamilyRef = useRef<string>(categoryFamily);
+
+  // Auto-switch quick slot defaults when switching category family or when active metric becomes unavailable
   useEffect(() => {
     const validCodes = new Set(availableQuickChoices.map((m) => m.code));
-    const next1 = validCodes.has(slot1Code)
-      ? slot1Code
-      : (availableQuickChoices.find((m) => m.code !== slot2Code)?.code ??
-        availableQuickChoices[0]?.code ??
-        10011);
+    const familyChanged = prevFamilyRef.current !== categoryFamily;
+    prevFamilyRef.current = categoryFamily;
+
+    const preferred1 =
+      categoryFamily === "weapon"
+        ? 10011
+        : validCodes.has(ALL_STAT_PERCENT_CODE)
+          ? ALL_STAT_PERCENT_CODE
+          : 10001;
+    const preferred2 =
+      categoryFamily === "weapon"
+        ? validCodes.has(20111)
+          ? 20111
+          : ALL_STAT_PERCENT_CODE
+        : 10001;
+
+    const hasCommitted1 = optionFilters.some((f) => f.code === slot1Code);
+    const hasCommitted2 = optionFilters.some((f) => f.code === slot2Code);
+
+    const next1 =
+      validCodes.has(slot1Code) && (!familyChanged || hasCommitted1)
+        ? slot1Code
+        : !hasCommitted1 && validCodes.has(preferred1)
+          ? preferred1
+          : (availableQuickChoices.find((m) => m.code !== slot2Code)?.code ??
+            availableQuickChoices[0]?.code ??
+            10001);
     if (next1 !== slot1Code) {
       if (debounceSlot1Ref.current != null) {
         window.clearTimeout(debounceSlot1Ref.current);
@@ -123,11 +152,13 @@ export function CategorySidebar({
     }
 
     const next2 =
-      validCodes.has(slot2Code) && slot2Code !== next1
+      validCodes.has(slot2Code) && slot2Code !== next1 && (!familyChanged || hasCommitted2)
         ? slot2Code
-        : (availableQuickChoices.find((m) => m.code !== next1)?.code ??
-          availableQuickChoices[0]?.code ??
-          10001);
+        : !hasCommitted2 && validCodes.has(preferred2) && preferred2 !== next1
+          ? preferred2
+          : (availableQuickChoices.find((m) => m.code !== next1)?.code ??
+            availableQuickChoices[0]?.code ??
+            10002);
     if (next2 !== slot2Code) {
       if (debounceSlot2Ref.current != null) {
         window.clearTimeout(debounceSlot2Ref.current);
@@ -135,7 +166,7 @@ export function CategorySidebar({
       }
       setSlot2Code(next2);
     }
-  }, [availableQuickChoices, slot1Code, slot2Code]);
+  }, [availableQuickChoices, categoryFamily, optionFilters, slot1Code, slot2Code]);
 
   // Sync local draft strings whenever external filters change (chips removed, reset, or dialog applied)
   useEffect(() => {

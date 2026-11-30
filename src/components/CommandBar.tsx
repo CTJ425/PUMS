@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { Bookmark, Moon, Search, Store, Sun, X } from "lucide-react";
+import { Bookmark, LogIn, LogOut, Moon, Search, Store, Sun, X } from "lucide-react";
+import type { DiscordAuthStatus } from "../../shared/types.ts";
 import type { SearchCandidate } from "../lib/dictionary.ts";
 import { formatMesoCompact } from "../lib/format.ts";
 
@@ -19,6 +20,9 @@ interface CommandBarProps {
   onToggleWatchlist: () => void;
   theme: "system" | "light" | "dark";
   onCycleTheme: () => void;
+  discordAuth?: DiscordAuthStatus;
+  onDiscordLogin?: () => void;
+  onDiscordLogout?: () => void;
 }
 
 export function CommandBar({
@@ -37,6 +41,9 @@ export function CommandBar({
   onToggleWatchlist,
   theme,
   onCycleTheme,
+  discordAuth,
+  onDiscordLogin,
+  onDiscordLogout,
 }: CommandBarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
@@ -280,8 +287,57 @@ export function CommandBar({
           )}
         </div>
 
-        {/* Right: Watchlist Drawer Trigger, Theme Toggle, Subtle Version Tag */}
+        {/* Right: Discord Auth, Watchlist Drawer Trigger, Theme Toggle, Subtle Version Tag */}
         <div className="order-2 flex items-center gap-2 text-xs md:order-3">
+          {discordAuth?.configured &&
+            (discordAuth.authenticated && discordAuth.user ? (
+              <div
+                className="inline-flex items-center gap-1.5 rounded-lg border px-2 py-1"
+                style={{
+                  borderColor: "var(--border)",
+                  backgroundColor: "var(--bg-surface)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                {discordAuth.user.avatarUrl && (
+                  <img
+                    src={discordAuth.user.avatarUrl}
+                    alt=""
+                    className="h-4 w-4 rounded-full"
+                    referrerPolicy="no-referrer"
+                  />
+                )}
+                <span className="hidden max-w-[92px] truncate font-medium sm:inline">
+                  {discordAuth.user.globalName || discordAuth.user.username}
+                </span>
+                <button
+                  type="button"
+                  onClick={onDiscordLogout}
+                  aria-label="登出 Discord"
+                  title="登出 Discord"
+                  className="rounded p-0.5 hover:bg-[var(--bg-subtle)]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <LogOut size={13} aria-hidden="true" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={onDiscordLogin}
+                className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-semibold transition-colors hover:bg-[var(--bg-subtle)]"
+                style={{
+                  borderColor: "var(--accent)",
+                  backgroundColor: "var(--accent-soft)",
+                  color: "var(--accent-text)",
+                }}
+                title="使用 Discord 登入以管理個人追蹤清單與通知"
+              >
+                <LogIn size={13} aria-hidden="true" />
+                <span>DC 登入</span>
+              </button>
+            ))}
+
           <button
             type="button"
             onClick={onToggleWatchlist}

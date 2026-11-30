@@ -35,6 +35,10 @@ export interface OptionCodeDef {
   choiceLabelsZhTw?: Record<number, string>;
   potentialSlotType?: PotentialSlotType;
   minPotentialGrade?: PotentialGrade;
+  /** Restricts a non-potential option (e.g. 10035 Attack Speed) to weapon slots only. */
+  weaponOnly?: boolean;
+  /** Restricts basic ATT/M.ATT (10011/10012) to weapons, accessories, and scrolled-ATT armour slots (Gloves/Cape/Shoes/Shield). */
+  basicAttSlot?: boolean;
 }
 
 export interface SelectedOptionFilter {
@@ -87,8 +91,8 @@ export const OPTION_CODE_DEFS: readonly OptionCodeDef[] = [
   { code: 10002, group: "BASIC", name: "dex", labelZhTw: "DEX", kind: "range", unit: "POINT" },
   { code: 10003, group: "BASIC", name: "int", labelZhTw: "INT", kind: "range", unit: "POINT" },
   { code: 10004, group: "BASIC", name: "luk", labelZhTw: "LUK", kind: "range", unit: "POINT" },
-  { code: 10011, group: "BASIC", name: "watt", labelZhTw: "物理攻擊力", kind: "range", unit: "POINT" },
-  { code: 10012, group: "BASIC", name: "matt", labelZhTw: "魔法攻擊力", kind: "range", unit: "POINT" },
+  { code: 10011, group: "BASIC", name: "watt", labelZhTw: "基礎物理攻擊力", kind: "range", unit: "POINT", basicAttSlot: true },
+  { code: 10012, group: "BASIC", name: "matt", labelZhTw: "基礎魔法攻擊力", kind: "range", unit: "POINT", basicAttSlot: true },
   { code: 10013, group: "BASIC", name: "def", labelZhTw: "物理防禦力", kind: "range", unit: "POINT" },
   { code: 10014, group: "BASIC", name: "mdef", labelZhTw: "魔法防禦力", kind: "range", unit: "POINT" },
   { code: 10021, group: "BASIC", name: "hp", labelZhTw: "HP", kind: "range", unit: "POINT" },
@@ -97,7 +101,7 @@ export const OPTION_CODE_DEFS: readonly OptionCodeDef[] = [
   { code: 10032, group: "BASIC", name: "eva", labelZhTw: "迴避率", kind: "range", unit: "POINT" },
   { code: 10033, group: "BASIC", name: "speed", labelZhTw: "移動速度", kind: "range", unit: "POINT" },
   { code: 10034, group: "BASIC", name: "jump", labelZhTw: "跳躍力", kind: "range", unit: "POINT" },
-  { code: 10035, group: "BASIC", name: "attSpeed", labelZhTw: "攻擊速度", kind: "range", unit: "STAGE" },
+  { code: 10035, group: "BASIC", name: "attSpeed", labelZhTw: "武器攻擊速度", kind: "range", unit: "STAGE", weaponOnly: true },
   { code: 10037, group: "BASIC", name: "knockback", labelZhTw: "擊退抗性", kind: "range", unit: "POINT" },
 
   // ENHANCE (3)
@@ -215,6 +219,8 @@ export function getSelectedPotentialGrade(filters: readonly SelectedOptionFilter
   return found?.min ?? null;
 }
 
+const BASIC_ATT_ARMOUR_LEAVES = new Set(["Gloves", "Glove", "Cape", "Shoes", "Shield"]);
+
 export function isOptionAvailableForContext(
   code: number,
   selectedCategory: string | null,
@@ -223,6 +229,27 @@ export function isOptionAvailableForContext(
 ): boolean {
   const def = OPTION_DEF_MAP.get(code);
   if (!def) return false;
+
+  if (def.weaponOnly || def.basicAttSlot) {
+    if (selectedCategory && selectedCategory !== "EQUIPMENT") {
+      const path = findCategoryPath(categoryTree, selectedCategory);
+      if (path && path.length > 0 && path[0]?.value === "EQUIPMENT") {
+        const second = path[1]?.value;
+        const leaf = path[path.length - 1]?.value ?? "";
+        if (def.weaponOnly && second !== "WEAPON") {
+          return false;
+        }
+        if (def.basicAttSlot) {
+          const allowed =
+            second === "WEAPON" ||
+            second === "ACCESSORY" ||
+            BASIC_ATT_ARMOUR_LEAVES.has(leaf);
+          if (!allowed) return false;
+        }
+      }
+    }
+  }
+
   if (def.group !== "POTENTIAL" || def.code === POTENTIAL_GRADE_CODE) return true;
 
   if (selectedPotentialGrade === 0) return false;

@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { Bell, KeyRound, RefreshCw, Trash2 } from "lucide-react";
-import type { WatchlistItem } from "../../shared/types.ts";
+import { Bell, KeyRound, LogIn, RefreshCw, Trash2 } from "lucide-react";
+import type { DiscordAuthStatus, DiscordWebhookStatus, WatchlistItem } from "../../shared/types.ts";
 import type { BilingualDictionary } from "../lib/dictionary.ts";
 import { formatMesoCompact, formatMesoExact, formatRelativeTime } from "../lib/format.ts";
 import { ItemThumb } from "./ItemThumb.tsx";
@@ -9,10 +9,15 @@ import { StatBadges } from "./StatBadges.tsx";
 interface WatchlistSidebarProps {
   items: WatchlistItem[];
   configured: boolean;
+  requiresAuth?: boolean;
   loading: boolean;
   hasWriteKey: boolean;
+  discordAuth?: DiscordAuthStatus;
+  discordWebhook?: DiscordWebhookStatus;
   dict: BilingualDictionary;
   onOpenWriteKey: () => void;
+  onDiscordLogin?: () => void;
+  onOpenDiscordWebhook?: () => void;
   onRefresh: () => void;
   onSelect: (item: WatchlistItem) => void;
   onUpdateTarget: (id: string, targetPrice: number | null) => Promise<boolean>;
@@ -22,10 +27,15 @@ interface WatchlistSidebarProps {
 export function WatchlistSidebar({
   items,
   configured,
+  requiresAuth = false,
   loading,
   hasWriteKey,
+  discordAuth,
+  discordWebhook,
   dict,
   onOpenWriteKey,
+  onDiscordLogin,
+  onOpenDiscordWebhook,
   onRefresh,
   onSelect,
   onUpdateTarget,
@@ -35,6 +45,38 @@ export function WatchlistSidebar({
   const [targetInput, setTargetInput] = useState("");
 
   const renderCards = () => {
+    if (requiresAuth && discordAuth?.configured && !discordAuth.authenticated) {
+      return (
+        <div
+          className="space-y-2.5 rounded-lg border p-3.5 text-xs leading-relaxed"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--bg-canvas)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <p className="font-semibold" style={{ color: "var(--text-primary)" }}>
+            請先登入 Discord 帳號
+          </p>
+          <p>
+            登入後即可建立專屬個人的低價追蹤清單，並綁定驗證您的 Discord Webhook 接收跌破目標價通知。
+          </p>
+          <button
+            type="button"
+            onClick={onDiscordLogin}
+            className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-semibold"
+            style={{
+              backgroundColor: "var(--accent-cta)",
+              color: "var(--accent-ink)",
+            }}
+          >
+            <LogIn size={13} aria-hidden="true" />
+            <span>使用 Discord 登入</span>
+          </button>
+        </div>
+      );
+    }
+
     if (items.length === 0) {
       return (
         <div
@@ -230,19 +272,47 @@ export function WatchlistSidebar({
           每 5 分鐘自動紀錄最低價（最多 20 筆）
         </p>
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={onOpenWriteKey}
-            className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium hover:bg-[var(--bg-subtle)]"
-            style={{
-              borderColor: hasWriteKey ? "var(--positive)" : "var(--border)",
-              color: hasWriteKey ? "var(--positive-ink)" : "var(--text-secondary)",
-            }}
-            title="管理共用追蹤清單編輯權限"
-          >
-            <KeyRound size={12} aria-hidden="true" />
-            <span>{hasWriteKey ? "已解鎖編輯" : "編輯金鑰"}</span>
-          </button>
+          {discordAuth?.configured ? (
+            discordAuth.authenticated && (
+              <button
+                type="button"
+                onClick={onOpenDiscordWebhook}
+                className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium hover:bg-[var(--bg-subtle)]"
+                style={{
+                  borderColor:
+                    discordWebhook?.verified && discordWebhook.enabled
+                      ? "var(--positive)"
+                      : "var(--border)",
+                  color:
+                    discordWebhook?.verified && discordWebhook.enabled
+                      ? "var(--positive-ink)"
+                      : "var(--text-secondary)",
+                }}
+                title="設定與驗證 Discord 低價推送 Webhook"
+              >
+                <Bell size={12} aria-hidden="true" />
+                <span>
+                  {discordWebhook?.verified && discordWebhook.enabled
+                    ? "DC 通知已啟用"
+                    : "DC 通知設定"}
+                </span>
+              </button>
+            )
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenWriteKey}
+              className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium hover:bg-[var(--bg-subtle)]"
+              style={{
+                borderColor: hasWriteKey ? "var(--positive)" : "var(--border)",
+                color: hasWriteKey ? "var(--positive-ink)" : "var(--text-secondary)",
+              }}
+              title="管理共用追蹤清單編輯權限"
+            >
+              <KeyRound size={12} aria-hidden="true" />
+              <span>{hasWriteKey ? "已解鎖編輯" : "編輯金鑰"}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onRefresh}

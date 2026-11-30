@@ -318,7 +318,8 @@ describe("context-aware potential filtering (v0.4.0)", () => {
     // Prune incompatible filters when grade drops or category mismatches
     const pruned = pruneUnavailableOptionFilters(
       [
-        { code: 10011, min: 100 }, // basic watt (kept)
+        { code: 10001, min: 10 }, // basic STR (kept on Helmet)
+        { code: 10011, min: 100 }, // basic watt (pruned on Helmet)
         { code: 20101, min: 6 }, // pot STR% grade>=1 (kept)
         { code: 20105, min: 6 }, // pot allStat% grade>=2 (pruned at grade 1)
         { code: 20149, min: 20 }, // weapon BOSS% (pruned on Helmet & at grade 1)
@@ -327,6 +328,27 @@ describe("context-aware potential filtering (v0.4.0)", () => {
       "Helmet",
       FALLBACK_CATEGORY_TREE,
     );
-    expect(pruned.map((f) => f.code)).toEqual([10011, 20101, 20301]);
+    expect(pruned.map((f) => f.code)).toEqual([10001, 20101, 20301]);
+  });
+
+  it("restricts basic ATT/M.ATT (10011/10012) to weapon, accessory, and Gloves/Cape/Shoes/Shield, and attack speed (10035) to weapon only", () => {
+    expect(isOptionAvailableForContext(10011, "WEAPON", FALLBACK_CATEGORY_TREE)).toBe(true);
+    expect(isOptionAvailableForContext(10011, "Gloves", FALLBACK_CATEGORY_TREE)).toBe(true);
+    expect(isOptionAvailableForContext(10011, "Cape", FALLBACK_CATEGORY_TREE)).toBe(true);
+    expect(isOptionAvailableForContext(10011, "Shoes", FALLBACK_CATEGORY_TREE)).toBe(true);
+    expect(isOptionAvailableForContext(10011, "Shield", FALLBACK_CATEGORY_TREE)).toBe(true);
+    expect(isOptionAvailableForContext(10011, "Earring", FALLBACK_CATEGORY_TREE)).toBe(true);
+    expect(isOptionAvailableForContext(10011, "ACCESSORY", FALLBACK_CATEGORY_TREE)).toBe(true);
+
+    // Hidden on ARMOUR broad and Helmet/Top/Bottom/Longcoat
+    expect(isOptionAvailableForContext(10011, "ARMOUR", FALLBACK_CATEGORY_TREE)).toBe(false);
+    expect(isOptionAvailableForContext(10011, "Helmet", FALLBACK_CATEGORY_TREE)).toBe(false);
+    expect(isOptionAvailableForContext(10012, "Top", FALLBACK_CATEGORY_TREE)).toBe(false);
+    expect(isOptionAvailableForContext(10011, "Longcoat", FALLBACK_CATEGORY_TREE)).toBe(false);
+
+    // 10035 Attack Speed strictly weapon-only
+    expect(isOptionAvailableForContext(10035, "OnehandedSword", FALLBACK_CATEGORY_TREE)).toBe(true);
+    expect(isOptionAvailableForContext(10035, "Gloves", FALLBACK_CATEGORY_TREE)).toBe(false);
+    expect(isOptionAvailableForContext(10035, "ARMOUR", FALLBACK_CATEGORY_TREE)).toBe(false);
   });
 });

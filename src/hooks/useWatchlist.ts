@@ -9,9 +9,17 @@ import {
   updateWatchlistItem,
 } from "../lib/api.ts";
 
-export function useWatchlist() {
+export interface UseWatchlistAuthOptions {
+  discordConfigured?: boolean;
+  discordAuthenticated?: boolean;
+  onRequireDiscordLogin?: () => void;
+}
+
+export function useWatchlist(authOpts: UseWatchlistAuthOptions = {}) {
+  const { discordConfigured = false, discordAuthenticated = false, onRequireDiscordLogin } = authOpts;
   const [items, setItems] = useState<WatchlistItem[]>([]);
   const [configured, setConfigured] = useState(true);
+  const [requiresAuth, setRequiresAuth] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -27,6 +35,7 @@ export function useWatchlist() {
       const res = await fetchWatchlist();
       if (seq !== reloadSeqRef.current) return;
       setConfigured(res.configured);
+      setRequiresAuth(Boolean(res.requiresAuth));
       setItems(res.items);
     } catch (err) {
       if (seq !== reloadSeqRef.current) return;
@@ -40,21 +49,45 @@ export function useWatchlist() {
 
   useEffect(() => {
     void reload();
-  }, [reload]);
+  }, [reload, discordAuthenticated]);
 
-  const handleAuthError = useCallback((err: unknown): boolean => {
-    const status = (err as { status?: number } | null)?.status;
-    if (status === 401 || status === 403) {
-      setStoredWatchlistKey("");
-      setHasWriteKey(false);
-      setAuthError(
-        status === 403 ? "密鑰驗證失敗，請確認密碼是否正確。" : "請先設定管理密鑰後再操作。",
-      );
-      setWriteKeyModalOpen(true);
+  const handleAuthError = useCallback(
+    (err: unknown): boolean => {
+      const status = (err as { status?: number } | null)?.status;
+      if (status === 401 || status === 403) {
+        if (discordConfigured) {
+          setRequiresAuth(true);
+          onRequireDiscordLogin?.();
+          return true;
+        }
+        setStoredWatchlistKey("");
+        setHasWriteKey(false);
+        setAuthError(
+          status === 403 ? "密鑰驗證失敗，請確認密碼是否正確。" : "請先設定管理密鑰後再操作。",
+        );
+        setWriteKeyModalOpen(true);
+        return true;
+      }
+      return false;
+    },
+    [discordConfigured, onRequireDiscordLogin],
+  );
+
+  const ensureCanWrite = useCallback((): boolean => {
+    if (discordConfigured) {
+      if (!discordAuthenticated) {
+        onRequireDiscordLogin?.();
+        return false;
+      }
       return true;
     }
-    return false;
-  }, []);
+    if (!getStoredWatchlistKey()) {
+      setAuthError(null);
+      setWriteKeyModalOpen(true);
+      return false;
+    }
+    return true;
+  }, [discordConfigured, discordAuthenticated, onRequireDiscordLogin]);
 
   const saveWriteKey = useCallback((key: string) => {
     setStoredWatchlistKey(key);
@@ -70,11 +103,7 @@ export function useWatchlist() {
 
   const addItem = useCallback(
     async (payload: Parameters<typeof addWatchlistItem>[0]): Promise<boolean> => {
-      if (!getStoredWatchlistKey()) {
-        setAuthError(null);
-        setWriteKeyModalOpen(true);
-        return false;
-      }
+      if (!ensureCanWrite()) return false;
       setError(null);
       try {
         await addWatchlistItem(payload);
@@ -87,16 +116,12 @@ export function useWatchlist() {
         return false;
       }
     },
-    [handleAuthError, reload],
+    [ensureCanWrite, handleAuthError, reload],
   );
 
   const setTargetPrice = useCallback(
     async (id: string, targetPrice: number | null): Promise<boolean> => {
-      if (!getStoredWatchlistKey()) {
-        setAuthError(null);
-        setWriteKeyModalOpen(true);
-        return false;
-      }
+      if (!ensureCanWrite()) return false;
       setError(null);
       try {
         await updateWatchlistItem(id, { target_price: targetPrice });
@@ -109,16 +134,12 @@ export function useWatchlist() {
         return false;
       }
     },
-    [handleAuthError, reload],
+    [ensureCanWrite, handleAuthError, reload],
   );
 
   const removeItem = useCallback(
     async (id: string): Promise<boolean> => {
-      if (!getStoredWatchlistKey()) {
-        setAuthError(null);
-        setWriteKeyModalOpen(true);
-        return false;
-      }
+      if (!ensureCanWrite()) return false;
       setError(null);
       try {
         await deleteWatchlistItem(id);
@@ -131,12 +152,13 @@ export function useWatchlist() {
         return false;
       }
     },
-    [handleAuthError],
+    [ensureCanWrite, handleAuthError],
   );
 
   return {
     items,
     configured,
+    requiresAuth,
     loading,
     error,
     authError,

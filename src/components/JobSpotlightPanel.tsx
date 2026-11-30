@@ -250,7 +250,8 @@ export function JobSpotlightPanel({
 
   const commitPctInput = (e?: FormEvent) => {
     e?.preventDefault();
-    const clamped = clampSpotlightThreshold(pctInput, job, slot);
+    const minAllowed = statOp === "lt" ? 2 : 1;
+    const clamped = Math.max(minAllowed, clampSpotlightThreshold(pctInput, job, slot));
     setPctInput(String(clamped));
     if (clamped !== statPct) {
       onStatPctChange(clamped);
@@ -449,109 +450,6 @@ export function JobSpotlightPanel({
                   <span>防具與飾品（主屬%）</span>
                 </button>
               </div>
-
-              {slot === "armour_accessory" && (
-                <div
-                  className="flex flex-wrap items-center gap-1.5 sm:border-l sm:pl-2.5"
-                  style={{ borderColor: "var(--border)" }}
-                >
-                  <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
-                    主屬%
-                  </span>
-                  <div className="flex items-center gap-0.5" role="group" aria-label="比較運算子">
-                    {SPOTLIGHT_STAT_OP_ORDER.map((op) => (
-                      <button
-                        key={op}
-                        type="button"
-                        aria-pressed={statOp === op}
-                        aria-label={`主屬性比較條件 ${SPOTLIGHT_STAT_OP_SYMBOLS[op]}`}
-                        onClick={() => onStatOpChange(op)}
-                        className="min-w-7 rounded border px-2 py-0.5 text-xs font-semibold"
-                        style={{
-                          borderColor: statOp === op ? "var(--accent)" : "var(--border)",
-                          backgroundColor:
-                            statOp === op ? "var(--accent-soft)" : "var(--bg-surface)",
-                          color: statOp === op ? "var(--accent-text)" : "var(--text-primary)",
-                        }}
-                      >
-                        {SPOTLIGHT_STAT_OP_SYMBOLS[op]}
-                      </button>
-                    ))}
-                  </div>
-
-                  <form onSubmit={commitPctInput} className="inline-flex items-center gap-1">
-                    <input
-                      type="number"
-                      min={1}
-                      max={45}
-                      value={pctInput}
-                      onChange={(e) => setPctInput(e.target.value)}
-                      onBlur={() => commitPctInput()}
-                      aria-label="主屬性百分比數值"
-                      className="tabular-nums w-14 rounded border px-2 py-0.5 text-xs font-semibold"
-                      style={{
-                        borderColor: "var(--border)",
-                        backgroundColor: "var(--bg-surface)",
-                        color: "var(--text-primary)",
-                      }}
-                    />
-                    <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                      %
-                    </span>
-                  </form>
-
-                  <div className="flex items-center gap-1" role="group" aria-label="快速門檻">
-                    {STAT_PRESETS.map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        aria-pressed={statPct === preset}
-                        onClick={() => {
-                          setPctInput(String(preset));
-                          onStatPctChange(preset);
-                        }}
-                        className="tabular-nums rounded border px-2 py-0.5 text-[11px] font-medium"
-                        style={{
-                          borderColor: statPct === preset ? "var(--accent)" : "var(--border)",
-                          color: statPct === preset ? "var(--accent-text)" : "var(--text-secondary)",
-                          backgroundColor:
-                            statPct === preset ? "var(--accent-soft)" : "var(--bg-surface)",
-                        }}
-                      >
-                        {preset}%
-                      </button>
-                    ))}
-                  </div>
-
-                  {job === "pirate" && (
-                    <div
-                      className="flex items-center gap-1 border-l pl-2"
-                      style={{ borderColor: "var(--border)" }}
-                    >
-                      {(["ALL", "STR", "DEX"] as const).map((st) => (
-                        <button
-                          key={st}
-                          type="button"
-                          aria-pressed={pirateStatFilter === st}
-                          onClick={() => setPirateStatFilter(st)}
-                          className="rounded border px-2 py-0.5 text-[11px] font-medium"
-                          style={{
-                            borderColor: pirateStatFilter === st ? "var(--accent)" : "var(--border)",
-                            color:
-                              pirateStatFilter === st
-                                ? "var(--accent-text)"
-                                : "var(--text-secondary)",
-                            backgroundColor:
-                              pirateStatFilter === st ? "var(--accent-soft)" : "var(--bg-surface)",
-                          }}
-                        >
-                          {st === "ALL" ? "全部" : st}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
             </div>
 
             <span
@@ -566,100 +464,158 @@ export function JobSpotlightPanel({
             </span>
           </div>
 
-          {slot === "weapon" && (
-            <div
-              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2"
-              style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                <span
-                  className="rounded px-1.5 py-0.5 text-[11px] font-semibold"
-                  style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-text)" }}
-                >
-                  稀有 / 罕見
-                </span>
-                <span className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
-                  {isMageWeapon ? "潛能魔攻 % 總和" : "潛能物攻總和"}
-                </span>
+          {/* Unified Dedicated Filter Bar for both Weapon and Armour/Accessory */}
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2"
+            style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className="rounded px-1.5 py-0.5 text-[11px] font-semibold"
+                style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-text)" }}
+              >
+                {slot === "weapon" ? "稀有 / 罕見" : "主屬潛能"}
+              </span>
+              <span className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
+                {slot === "weapon"
+                  ? isMageWeapon
+                    ? "潛能魔攻 % 總和"
+                    : "潛能物攻總和"
+                  : `${jobCfg.stats.map((s) => s.statLabel).join(" / ")} % 總和`}
+              </span>
 
-                <div className="flex items-center gap-0.5" role="group" aria-label="武器條件比較運算子">
-                  {SPOTLIGHT_STAT_OP_ORDER.map((op) => (
-                    <button
-                      key={op}
-                      type="button"
-                      aria-pressed={statOp === op}
-                      aria-label={`武器條件 ${SPOTLIGHT_STAT_OP_SYMBOLS[op]}`}
-                      onClick={() => onStatOpChange(op)}
-                      className="min-w-7 rounded border px-2 py-0.5 text-xs font-semibold"
-                      style={{
-                        borderColor: statOp === op ? "var(--accent)" : "var(--border)",
-                        backgroundColor:
-                          statOp === op ? "var(--accent-soft)" : "var(--bg-surface)",
-                        color: statOp === op ? "var(--accent-text)" : "var(--text-primary)",
-                      }}
-                    >
-                      {SPOTLIGHT_STAT_OP_SYMBOLS[op]}
-                    </button>
-                  ))}
-                </div>
-
-                <form onSubmit={commitPctInput} className="inline-flex items-center gap-1.5">
-                  <input
-                    type="number"
-                    min={statOp === "lt" ? 2 : 1}
-                    max={maxSpotlightThreshold(job, "weapon")}
-                    value={pctInput}
-                    onChange={(e) => setPctInput(e.target.value)}
-                    onBlur={() => commitPctInput()}
-                    aria-label={isMageWeapon ? "潛能魔攻百分比門檻" : "潛能物攻數值門檻"}
-                    className="tabular-nums w-16 rounded border px-2 py-0.5 text-xs font-semibold"
-                    style={{
-                      borderColor: "var(--border)",
-                      backgroundColor: "var(--bg-surface)",
-                      color: "var(--text-primary)",
-                    }}
-                  />
-                  <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {isMageWeapon ? "%" : "物攻"}
-                  </span>
+              <div
+                className="flex items-center gap-0.5"
+                role="group"
+                aria-label={slot === "weapon" ? "武器條件比較運算子" : "防具主屬比較運算子"}
+              >
+                {SPOTLIGHT_STAT_OP_ORDER.map((op) => (
                   <button
-                    type="submit"
-                    className="rounded border px-2 py-0.5 text-[11px] font-semibold hover:bg-[var(--bg-subtle)]"
-                    style={{
-                      borderColor: "var(--border)",
-                      backgroundColor: "var(--bg-surface)",
-                      color: "var(--text-primary)",
-                    }}
-                  >
-                    套用
-                  </button>
-                </form>
-              </div>
-
-              <div className="flex items-center gap-1" role="group" aria-label="武器快速門檻">
-                {(isMageWeapon ? MAGE_WEAPON_PRESETS : PHYS_WEAPON_PRESETS).map((preset) => (
-                  <button
-                    key={preset}
+                    key={op}
                     type="button"
-                    aria-pressed={statPct === preset}
+                    aria-pressed={statOp === op}
+                    aria-label={`${slot === "weapon" ? "武器條件" : "主屬性比較條件"} ${SPOTLIGHT_STAT_OP_SYMBOLS[op]}`}
                     onClick={() => {
-                      setPctInput(String(preset));
-                      onStatPctChange(preset);
+                      onStatOpChange(op);
+                      if (op === "lt" && statPct < 2) {
+                        setPctInput("2");
+                        onStatPctChange(2);
+                      }
                     }}
-                    className="tabular-nums rounded border px-2 py-0.5 text-[11px] font-medium"
+                    className="min-w-7 rounded border px-2 py-0.5 text-xs font-semibold"
                     style={{
-                      borderColor: statPct === preset ? "var(--accent)" : "var(--border)",
-                      color: statPct === preset ? "var(--accent-text)" : "var(--text-secondary)",
+                      borderColor: statOp === op ? "var(--accent)" : "var(--border)",
                       backgroundColor:
-                        statPct === preset ? "var(--accent-soft)" : "var(--bg-surface)",
+                        statOp === op ? "var(--accent-soft)" : "var(--bg-surface)",
+                      color: statOp === op ? "var(--accent-text)" : "var(--text-primary)",
                     }}
                   >
-                    {isMageWeapon ? `${preset}%` : `+${preset}`}
+                    {SPOTLIGHT_STAT_OP_SYMBOLS[op]}
                   </button>
                 ))}
               </div>
+
+              <form onSubmit={commitPctInput} className="inline-flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min={statOp === "lt" ? 2 : 1}
+                  max={maxSpotlightThreshold(job, slot)}
+                  value={pctInput}
+                  onChange={(e) => setPctInput(e.target.value)}
+                  onBlur={() => commitPctInput()}
+                  aria-label={
+                    slot === "weapon"
+                      ? isMageWeapon
+                        ? "潛能魔攻百分比門檻"
+                        : "潛能物攻數值門檻"
+                      : "主屬性百分比門檻"
+                  }
+                  className="tabular-nums w-16 rounded border px-2 py-0.5 text-xs font-semibold"
+                  style={{
+                    borderColor: "var(--border)",
+                    backgroundColor: "var(--bg-surface)",
+                    color: "var(--text-primary)",
+                  }}
+                />
+                <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                  {slot === "weapon" ? (isMageWeapon ? "%" : "物攻") : "%"}
+                </span>
+                <button
+                  type="submit"
+                  className="rounded border px-2 py-0.5 text-[11px] font-semibold hover:bg-[var(--bg-subtle)]"
+                  style={{
+                    borderColor: "var(--border)",
+                    backgroundColor: "var(--bg-surface)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  套用
+                </button>
+              </form>
+
+              {slot === "armour_accessory" && job === "pirate" && (
+                <div
+                  className="flex items-center gap-1 sm:border-l sm:pl-2"
+                  style={{ borderColor: "var(--border)" }}
+                  role="group"
+                  aria-label="海盜主屬性篩選"
+                >
+                  {(["ALL", "STR", "DEX"] as const).map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      aria-pressed={pirateStatFilter === st}
+                      onClick={() => setPirateStatFilter(st)}
+                      className="rounded border px-2 py-0.5 text-[11px] font-medium"
+                      style={{
+                        borderColor: pirateStatFilter === st ? "var(--accent)" : "var(--border)",
+                        color:
+                          pirateStatFilter === st
+                            ? "var(--accent-text)"
+                            : "var(--text-secondary)",
+                        backgroundColor:
+                          pirateStatFilter === st ? "var(--accent-soft)" : "var(--bg-surface)",
+                      }}
+                    >
+                      {st === "ALL" ? "全部" : st}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
-          )}
+
+            <div
+              className="flex items-center gap-1"
+              role="group"
+              aria-label={slot === "weapon" ? "武器快速門檻" : "防具快速門檻"}
+            >
+              {(slot === "weapon"
+                ? isMageWeapon
+                  ? MAGE_WEAPON_PRESETS
+                  : PHYS_WEAPON_PRESETS
+                : STAT_PRESETS
+              ).map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  aria-pressed={statPct === preset}
+                  onClick={() => {
+                    setPctInput(String(preset));
+                    onStatPctChange(preset);
+                  }}
+                  className="tabular-nums rounded border px-2 py-0.5 text-[11px] font-medium"
+                  style={{
+                    borderColor: statPct === preset ? "var(--accent)" : "var(--border)",
+                    color: statPct === preset ? "var(--accent-text)" : "var(--text-secondary)",
+                    backgroundColor:
+                      statPct === preset ? "var(--accent-soft)" : "var(--bg-surface)",
+                  }}
+                >
+                  {slot === "weapon" && !isMageWeapon ? `+${preset}` : `${preset}%`}
+                </button>
+              ))}
+            </div>
+          </div>
 
           {/* Sort Strip */}
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">

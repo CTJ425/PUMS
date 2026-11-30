@@ -15,6 +15,8 @@ import type {
   BenchmarkEntry,
   BenchmarksResponse,
   CategoriesResponse,
+  DiscordAuthStatus,
+  DiscordWebhookStatus,
   ExtraRecord,
   GameInfoItemsFile,
   GroupedItem,
@@ -243,9 +245,56 @@ export async function fetchGameInfoItems(): Promise<GameInfoItemsFile> {
 
 export async function fetchWatchlist(): Promise<{
   configured: boolean;
+  requiresAuth?: boolean;
   items: WatchlistItem[];
 }> {
   return fetchJson("/api/watchlist");
+}
+
+export async function fetchDiscordAuthStatus(): Promise<DiscordAuthStatus> {
+  return fetchJson("/api/auth/me");
+}
+
+export async function logoutDiscord(): Promise<void> {
+  await fetchJson("/api/auth/logout", { method: "POST" });
+}
+
+export async function fetchDiscordWebhookStatus(): Promise<DiscordWebhookStatus> {
+  return fetchJson("/api/notifications/webhook");
+}
+
+export async function requestDiscordWebhookVerify(
+  webhookUrl: string,
+): Promise<DiscordWebhookStatus> {
+  return fetchJson("/api/notifications/webhook/request-verify", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ webhookUrl }),
+  });
+}
+
+export async function confirmDiscordWebhookVerify(
+  code: string,
+): Promise<DiscordWebhookStatus> {
+  return fetchJson("/api/notifications/webhook/confirm", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code }),
+  });
+}
+
+export async function setDiscordWebhookEnabled(
+  enabled: boolean,
+): Promise<DiscordWebhookStatus> {
+  return fetchJson("/api/notifications/webhook", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export async function deleteDiscordWebhook(): Promise<DiscordWebhookStatus> {
+  return fetchJson("/api/notifications/webhook", { method: "DELETE" });
 }
 
 export async function fetchWatchlistHistory(
