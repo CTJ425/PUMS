@@ -101,6 +101,11 @@ const SPOTLIGHT_PRESETS: ReadonlyArray<{ job: SpotlightJobId; slot: SpotlightSlo
 let cachedLocaleMap: Map<string, string> | null = null;
 let cachedLocaleFetchedAt = 0;
 
+export function resetLocaleCacheForTests(): void {
+  cachedLocaleMap = null;
+  cachedLocaleFetchedAt = 0;
+}
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 class SubrequestBudget {
@@ -311,12 +316,23 @@ async function scanSpotlightVariants(params: {
   statPct: number;
   reservedAfterScan: number;
   now: Date;
+  requestSpacingMs?: number;
 }): Promise<{
   ok: true;
   response: SpotlightResponse;
   scopeKey: string;
 } | { ok: false; skipped: string; scopeKey: string }> {
-  const { env, budget, job, slot, statOp, statPct, reservedAfterScan, now } = params;
+  const {
+    env,
+    budget,
+    job,
+    slot,
+    statOp,
+    statPct,
+    reservedAfterScan,
+    now,
+    requestSpacingMs = REQUEST_SPACING_MS,
+  } = params;
   const scopeKey = buildSpotlightScopeKey(job, slot, statOp, statPct);
   const queries = buildSpotlightGroupedQueries(job, slot, statOp, statPct);
   if (queries.length === 0) {
@@ -330,7 +346,7 @@ async function scanSpotlightVariants(params: {
     if (!budget.canSpend(1 + reservedAfterScan)) {
       return { ok: false, skipped: "budget_exhausted_grouped", scopeKey };
     }
-    if (i > 0) await sleep(REQUEST_SPACING_MS);
+    if (i > 0 && requestSpacingMs > 0) await sleep(requestSpacingMs);
     const spec = queries[i];
     const qs = new URLSearchParams({
       itemCategory: spec.itemCategory,
@@ -379,7 +395,7 @@ async function scanSpotlightVariants(params: {
   let transientFailures = 0;
 
   for (let i = 0; i < picked.length; i++) {
-    await sleep(REQUEST_SPACING_MS);
+    if (requestSpacingMs > 0) await sleep(requestSpacingMs);
     const entry = picked[i];
     const qs = new URLSearchParams({
       itemCode: entry.base.itemCode,
@@ -469,7 +485,30 @@ async function scanSpotlightVariants(params: {
   };
 }
 
-export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<{
+export type DiscordPushReason =
+  | "pushed"
+  | "no_matching_variants"
+  | "all_deduped_or_filtered"
+  | "global_disabled"
+  | "no_eligible_job"
+  | "config_read_error"
+  | "rules_read_error"
+  | "history_read_error"
+  | "invalid_webhook"
+  | "discord_error"
+  | "scan_skipped"
+  | "watchlist_rate_limited"
+  | "budget_exhausted";
+
+export interface DiscordPushDiagnostic {
+  reason: DiscordPushReason;
+  jobId?: SpotlightJobId;
+  slot?: SpotlightSlot;
+  candidates?: number;
+  error?: string;
+}
+
+export interface CronSyncSummary {
   skippedReason?: string;
   attempted: number;
   written: number;
@@ -478,7 +517,19 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
   spotlightDealsPushed?: number;
   subrequestsUsed?: number;
   spotlight?: { scopeKey: string; matches: number; skipped?: string };
-}> {
+  discordPush?: DiscordPushDiagnostic;
+}
+
+export interface RunWatchlistSyncOptions {
+  requestSpacingMs?: number;
+}
+
+export async function runWatchlistSync(
+  env: CronEnv,
+  now = new Date(),
+  options: RunWatchlistSyncOptions = {},
+): Promise<CronSyncSummary> {
+  const requestSpacingMs = options.requestSpacingMs ?? REQUEST_SPACING_MS;
   const supabaseUrl = env.SUPABASE_URL?.trim();
   const serviceKey = env.SUPABASE_SERVICE_ROLE_KEY?.trim();
   if (!supabaseUrl || !serviceKey) {
@@ -550,7 +601,7 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
         pushRules.map((r) => ({
           jobId: r.job_id,
           enabled: r.enabled,
-          hasWebhook: Boolean(r.webhook_url),
+          hasWebhook: Boolean(r.webhook_url?.trim()),
           pushWeapon: r.push_weapon,
           pushArmour: r.push_armour,
           lastWeaponScannedAt: r.last_weapon_scanned_at,
@@ -558,6 +609,16 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
         })),
       )
     : null;
+
+  let discordPush: DiscordPushDiagnostic | undefined = !pushCfgRes.ok
+    ? { reason: "config_read_error", error: `http_${pushCfgRes.status}` }
+    : !pushRulesRes.ok
+      ? { reason: "rules_read_error", error: `http_${pushRulesRes.status}` }
+      : !pushCfg?.enabled
+        ? { reason: "global_disabled" }
+        : !nextPushTarget
+          ? { reason: "no_eligible_job" }
+          : undefined;
 
   // Cap watchlist items per run to 10 when Spotlight push is active so Spotlight is never starved
   const watchlistLimit = nextPushTarget
@@ -590,7 +651,7 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
   for (let idx = 0; idx < items.length; idx++) {
     if (!budget.canSpend(4)) break;
     const item = items[idx];
-    if (idx > 0) await sleep(REQUEST_SPACING_MS);
+    if (idx > 0 && requestSpacingMs > 0) await sleep(requestSpacingMs);
 
     const qs = new URLSearchParams({
       itemCode: item.item_code,
@@ -706,66 +767,86 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
   let spotlight: { scopeKey: string; matches: number; skipped?: string } | undefined;
   let spotlightDealsPushed = 0;
 
-  if (!hitRateLimit && budget.canSpend(8)) {
-    if (nextPushTarget && pushCfg) {
-      const rule = pushRules.find((r) => r.job_id === nextPushTarget.jobId)!;
-      const isWeapon = nextPushTarget.slot === "weapon";
-      const ruleOp = isWeapon ? rule.weapon_op : rule.armour_op;
-      const ruleThreshold = isWeapon ? rule.weapon_threshold : rule.armour_threshold;
-      const ruleMaxPrice = isWeapon ? rule.weapon_max_price : rule.armour_max_price;
+  if (hitRateLimit || !budget.canSpend(8)) {
+    discordPush = {
+      reason: hitRateLimit ? "watchlist_rate_limited" : "budget_exhausted",
+      ...(nextPushTarget ? { jobId: nextPushTarget.jobId, slot: nextPushTarget.slot } : {}),
+    };
+  } else if (nextPushTarget && pushCfg) {
+    const rule = pushRules.find((r) => r.job_id === nextPushTarget.jobId)!;
+    const isWeapon = nextPushTarget.slot === "weapon";
+    const ruleOp = isWeapon ? rule.weapon_op : rule.armour_op;
+    const ruleThreshold = isWeapon ? rule.weapon_threshold : rule.armour_threshold;
+    const ruleMaxPrice = isWeapon ? rule.weapon_max_price : rule.armour_max_price;
 
-      // Scan default superset when rule is covered so web UI cache stays warm in the same scan
-      const useSuperset = isCoveredByDefaultSuperset(
-        nextPushTarget.jobId,
-        nextPushTarget.slot,
-        ruleOp,
-        ruleThreshold,
-      );
-      const scanOp: SpotlightStatOp = useSuperset ? "gte" : ruleOp;
-      const scanPct = useSuperset
-        ? defaultSpotlightThreshold(nextPushTarget.jobId, nextPushTarget.slot)
-        : ruleThreshold;
+    // Scan default superset when rule is covered so web UI cache stays warm in the same scan
+    const useSuperset = isCoveredByDefaultSuperset(
+      nextPushTarget.jobId,
+      nextPushTarget.slot,
+      ruleOp,
+      ruleThreshold,
+    );
+    const scanOp: SpotlightStatOp = useSuperset ? "gte" : ruleOp;
+    const scanPct = useSuperset
+      ? defaultSpotlightThreshold(nextPushTarget.jobId, nextPushTarget.slot)
+      : ruleThreshold;
 
-      // Reserve 7 subrequests: snapshot upsert + history read + benchmark read + locale + Discord POST + history upsert + rule PATCH
-      const scanRes = await scanSpotlightVariants({
-        env,
-        budget,
-        job: nextPushTarget.jobId,
+    // Reserve 8 subrequests: snapshot upsert + history read + benchmark read + locale + Discord POST (incl. 429 retry) + history upsert + rule PATCH
+    const scanRes = await scanSpotlightVariants({
+      env,
+      budget,
+      job: nextPushTarget.jobId,
+      slot: nextPushTarget.slot,
+      statOp: scanOp,
+      statPct: scanPct,
+      reservedAfterScan: 8,
+      now,
+      requestSpacingMs,
+    });
+
+    if (!scanRes.ok) {
+      spotlight = { scopeKey: scanRes.scopeKey, matches: 0, skipped: scanRes.skipped };
+      discordPush = {
+        reason: "scan_skipped",
+        jobId: nextPushTarget.jobId,
         slot: nextPushTarget.slot,
-        statOp: scanOp,
-        statPct: scanPct,
-        reservedAfterScan: 7,
-        now,
-      });
+        error: scanRes.skipped,
+      };
+    } else {
+      // Persist spotlight_snapshots cache for Web UI
+      if (budget.canSpend(1)) {
+        budget.consume(1);
+        await fetch(`${baseDb}/rest/v1/spotlight_snapshots?on_conflict=scope_key`, {
+          method: "POST",
+          headers: { ...dbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
+          body: JSON.stringify({
+            scope_key: scanRes.scopeKey,
+            payload: scanRes.response,
+            fetched_at: scanRes.response.fetchedAt,
+          }),
+        }).catch(() => {});
+      }
 
-      if (!scanRes.ok) {
-        spotlight = { scopeKey: scanRes.scopeKey, matches: 0, skipped: scanRes.skipped };
+      const effectiveResponse =
+        (useSuperset
+          ? filterSpotlightSuperset(scanRes.response, ruleOp, ruleThreshold)
+          : scanRes.response) ?? scanRes.response;
+
+      // Read dedupe history for this (job, slot)
+      const histRes = await fetchJson<DiscordPushHistoryRow[]>(
+        `${baseDb}/rest/v1/discord_push_history?select=variant_id,last_pushed_price,last_pushed_at&job_id=eq.${encodeURIComponent(nextPushTarget.jobId)}&slot=eq.${encodeURIComponent(nextPushTarget.slot)}`,
+        budget,
+        { headers: dbHeaders },
+      );
+
+      if (!histRes.ok) {
+        discordPush = {
+          reason: "history_read_error",
+          jobId: nextPushTarget.jobId,
+          slot: nextPushTarget.slot,
+          error: `http_${histRes.status}`,
+        };
       } else {
-        // Persist spotlight_snapshots cache for Web UI
-        if (budget.canSpend(1)) {
-          budget.consume(1);
-          await fetch(`${baseDb}/rest/v1/spotlight_snapshots?on_conflict=scope_key`, {
-            method: "POST",
-            headers: { ...dbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
-            body: JSON.stringify({
-              scope_key: scanRes.scopeKey,
-              payload: scanRes.response,
-              fetched_at: scanRes.response.fetchedAt,
-            }),
-          }).catch(() => {});
-        }
-
-        const effectiveResponse =
-          (useSuperset
-            ? filterSpotlightSuperset(scanRes.response, ruleOp, ruleThreshold)
-            : scanRes.response) ?? scanRes.response;
-
-        // Read dedupe history for this (job, slot)
-        const histRes = await fetchJson<DiscordPushHistoryRow[]>(
-          `${baseDb}/rest/v1/discord_push_history?select=variant_id,last_pushed_price,last_pushed_at&job_id=eq.${encodeURIComponent(nextPushTarget.jobId)}&slot=eq.${encodeURIComponent(nextPushTarget.slot)}`,
-          budget,
-          { headers: dbHeaders },
-        );
         const historyMap = new Map<string, DiscordPushHistoryEntry>();
         for (const h of histRes.data ?? []) {
           historyMap.set(h.variant_id, {
@@ -787,10 +868,33 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
         let jobErrorPatch: string | null | undefined = undefined;
         let disableJob = false;
 
-        if (deals.length > 0) {
+        if (effectiveResponse.variants.length === 0) {
+          discordPush = {
+            reason: "no_matching_variants",
+            jobId: nextPushTarget.jobId,
+            slot: nextPushTarget.slot,
+            candidates: 0,
+          };
+        } else if (deals.length === 0) {
+          discordPush = {
+            reason: "all_deduped_or_filtered",
+            jobId: nextPushTarget.jobId,
+            slot: nextPushTarget.slot,
+            candidates: 0,
+          };
+        } else {
           const targetUrl = resolveJobWebhookTarget(rule.webhook_url);
 
-          if (targetUrl) {
+          if (!targetUrl) {
+            jobErrorPatch = "webhook_invalid";
+            discordPush = {
+              reason: "invalid_webhook",
+              jobId: nextPushTarget.jobId,
+              slot: nextPushTarget.slot,
+              candidates: deals.length,
+              error: "webhook_invalid",
+            };
+          } else {
             // Fetch 30d avg benchmarks for the <=5 selected deals
             const avgMap = new Map<string, number | null>();
             const inKeys = deals.map((d) => escapePostgrestInToken(d.variant.variantId)).join(",");
@@ -829,6 +933,12 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
             if (postRes.ok) {
               spotlightDealsPushed = deals.length;
               jobErrorPatch = null;
+              discordPush = {
+                reason: "pushed",
+                jobId: nextPushTarget.jobId,
+                slot: nextPushTarget.slot,
+                candidates: deals.length,
+              };
               if (budget.canSpend(1)) {
                 budget.consume(1);
                 await fetch(
@@ -846,12 +956,29 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
                       })),
                     ),
                   },
-                ).catch(() => {});
+                )
+                  .then((res) => {
+                    if (!res.ok) {
+                      console.warn(`[cron] discord_push_history POST failed: ${res.status}`);
+                    }
+                  })
+                  .catch((err) => {
+                    console.warn(
+                      `[cron] discord_push_history POST error: ${err instanceof Error ? err.message : String(err)}`,
+                    );
+                  });
               }
             } else {
               const classified = classifyDiscordError(postRes.status, postRes.bodyText);
               jobErrorPatch = classified.codeKey;
               disableJob = classified.disableJob;
+              discordPush = {
+                reason: "discord_error",
+                jobId: nextPushTarget.jobId,
+                slot: nextPushTarget.slot,
+                candidates: deals.length,
+                error: classified.codeKey,
+              };
             }
           }
         }
@@ -871,45 +998,56 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
               headers: dbHeaders,
               body: JSON.stringify(rulePatch),
             },
-          ).catch(() => {});
+          )
+            .then((res) => {
+              if (!res.ok) {
+                console.warn(`[cron] discord_job_rules PATCH failed: ${res.status}`);
+              }
+            })
+            .catch((err) => {
+              console.warn(
+                `[cron] discord_job_rules PATCH error: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
         }
+      }
 
-        spotlight = {
-          scopeKey: scanRes.scopeKey,
-          matches: effectiveResponse.totalMatches,
-        };
-      }
+      spotlight = {
+        scopeKey: scanRes.scopeKey,
+        matches: effectiveResponse.totalMatches,
+      };
+    }
+  } else {
+    // Fallback: rotate 10 default Spotlight presets to keep Web UI warm when Discord push is off
+    const slotIdx = Math.floor(nowMs / 300_000) % SPOTLIGHT_PRESETS.length;
+    const { job, slot } = SPOTLIGHT_PRESETS[slotIdx];
+    const scanRes = await scanSpotlightVariants({
+      env,
+      budget,
+      job,
+      slot,
+      statOp: "gte",
+      statPct: defaultSpotlightThreshold(job, slot),
+      reservedAfterScan: 1,
+      now,
+      requestSpacingMs,
+    });
+    if (!scanRes.ok) {
+      spotlight = { scopeKey: scanRes.scopeKey, matches: 0, skipped: scanRes.skipped };
     } else {
-      // Fallback: rotate 10 default Spotlight presets to keep Web UI warm when Discord push is off
-      const slotIdx = Math.floor(nowMs / 300_000) % SPOTLIGHT_PRESETS.length;
-      const { job, slot } = SPOTLIGHT_PRESETS[slotIdx];
-      const scanRes = await scanSpotlightVariants({
-        env,
-        budget,
-        job,
-        slot,
-        statOp: "gte",
-        statPct: defaultSpotlightThreshold(job, slot),
-        reservedAfterScan: 1,
-        now,
-      });
-      if (!scanRes.ok) {
-        spotlight = { scopeKey: scanRes.scopeKey, matches: 0, skipped: scanRes.skipped };
-      } else {
-        if (budget.canSpend(1)) {
-          budget.consume(1);
-          await fetch(`${baseDb}/rest/v1/spotlight_snapshots?on_conflict=scope_key`, {
-            method: "POST",
-            headers: { ...dbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
-            body: JSON.stringify({
-              scope_key: scanRes.scopeKey,
-              payload: scanRes.response,
-              fetched_at: scanRes.response.fetchedAt,
-            }),
-          }).catch(() => {});
-        }
-        spotlight = { scopeKey: scanRes.scopeKey, matches: scanRes.response.totalMatches };
+      if (budget.canSpend(1)) {
+        budget.consume(1);
+        await fetch(`${baseDb}/rest/v1/spotlight_snapshots?on_conflict=scope_key`, {
+          method: "POST",
+          headers: { ...dbHeaders, Prefer: "resolution=merge-duplicates,return=minimal" },
+          body: JSON.stringify({
+            scope_key: scanRes.scopeKey,
+            payload: scanRes.response,
+            fetched_at: scanRes.response.fetchedAt,
+          }),
+        }).catch(() => {});
       }
+      spotlight = { scopeKey: scanRes.scopeKey, matches: scanRes.response.totalMatches };
     }
   }
 
@@ -921,7 +1059,29 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
     spotlightDealsPushed,
     subrequestsUsed: budget.used,
     spotlight,
+    discordPush,
   };
+}
+
+const WARN_PUSH_REASONS = new Set<DiscordPushReason>([
+  "config_read_error",
+  "rules_read_error",
+  "history_read_error",
+  "discord_error",
+  "invalid_webhook",
+  "watchlist_rate_limited",
+  "budget_exhausted",
+]);
+
+export function resolveCronLogLevel(summary: CronSyncSummary): "info" | "warn" {
+  if (
+    summary.skippedReason ||
+    summary.spotlight?.skipped ||
+    (summary.discordPush && WARN_PUSH_REASONS.has(summary.discordPush.reason))
+  ) {
+    return "warn";
+  }
+  return "info";
 }
 
 async function persistCronLog(
@@ -933,23 +1093,30 @@ async function persistCronLog(
 ): Promise<void> {
   const baseDb = env.SUPABASE_URL?.trim().replace(/\/+$/, "");
   if (!baseDb || !env.SUPABASE_SERVICE_ROLE_KEY?.trim()) return;
-  await fetch(`${baseDb}/rest/v1/api_logs`, {
-    method: "POST",
-    headers: { ...supabaseHeaders(env), Prefer: "return=minimal" },
-    body: JSON.stringify([
-      {
-        ts: new Date().toISOString(),
-        source: "cron",
-        level,
-        event,
-        route: "cron/scheduled",
-        status: level === "error" ? 500 : 200,
-        ms: Math.max(0, Math.trunc(ms)),
-        detail,
-      },
-    ]),
-    signal: AbortSignal.timeout(4000),
-  }).catch(() => {});
+  try {
+    const res = await fetch(`${baseDb}/rest/v1/api_logs`, {
+      method: "POST",
+      headers: { ...supabaseHeaders(env), Prefer: "return=minimal" },
+      body: JSON.stringify([
+        {
+          ts: new Date().toISOString(),
+          source: "cron",
+          level,
+          event,
+          route: "cron/scheduled",
+          status: level === "error" ? 500 : 200,
+          ms: Math.max(0, Math.trunc(ms)),
+          detail,
+        },
+      ]),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) {
+      console.warn(`[cron] persistCronLog failed: ${res.status}`);
+    }
+  } catch (err) {
+    console.warn(`[cron] persistCronLog error: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 export default {
@@ -959,7 +1126,7 @@ export default {
       runWatchlistSync(env)
         .then(async (summary) => {
           const ms = Date.now() - startedAt;
-          const level = summary.skippedReason || summary.spotlight?.skipped ? "warn" : "info";
+          const level = resolveCronLogLevel(summary);
           console.log(
             JSON.stringify({
               ts: new Date().toISOString(),
@@ -969,7 +1136,7 @@ export default {
               ...summary,
             }),
           );
-          await persistCronLog(env, level, "cron_sync", ms, summary);
+          await persistCronLog(env, level, "cron_sync", ms, summary as unknown as Record<string, unknown>);
         })
         .catch(async (err) => {
           const ms = Date.now() - startedAt;

@@ -907,7 +907,11 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
                         <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">
                           {log.ms != null ? `${log.ms} ms` : "-"}
                         </td>
-                        <td className="max-w-[320px] truncate px-3 py-2 font-mono" style={{ color: "var(--text-secondary)" }}>
+                        <td
+                          className="max-w-[320px] truncate px-3 py-2 font-mono"
+                          style={{ color: "var(--text-secondary)" }}
+                          title={log.detail ? JSON.stringify(log.detail) : undefined}
+                        >
                           {log.detail ? JSON.stringify(log.detail) : log.event}
                         </td>
                       </tr>
