@@ -2,7 +2,8 @@ import {
   classifyDiscordError,
   resolveJobWebhookTarget,
 } from "../../../../shared/discordPush.ts";
-import { SPOTLIGHT_JOBS, isSpotlightJobId } from "../../../../shared/spotlight.ts";
+import { SPOTLIGHT_JOBS, isSpotlightJobId, type SpotlightJobId } from "../../../../shared/spotlight.ts";
+import { buildSignedTooltipUrl, type TooltipCardPayload } from "../../../../shared/tooltipCard.ts";
 import {
   isSupabaseConfigured,
   privateJsonResponse,
@@ -20,6 +21,65 @@ const DISCORD_USER_AGENT = "PUMS-Market-Companion/1.0";
 function redactErrorSummary(err: unknown): string {
   const raw = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
   return raw.replace(/https?:\/\/\S+/gi, "[redacted-url]").slice(0, 200);
+}
+
+function buildSampleTestTooltipPayload(jobId: SpotlightJobId): TooltipCardPayload {
+  const presets: Record<
+    SpotlightJobId,
+    { t: string; st: string; j: string[]; m: string; bs: string[]; pt: string[] }
+  > = {
+    warrior: {
+      t: "測試範例・雙手劍 (+2)",
+      st: "雙手劍",
+      j: ["Warrior"],
+      m: "物攻 +32",
+      bs: ["物攻 +118", "STR +16", "DEX +6"],
+      pt: ["物攻 +16", "物攻 +16", "STR +6%"],
+    },
+    archer: {
+      t: "測試範例・長弓 (+2)",
+      st: "弓",
+      j: ["Archer"],
+      m: "物攻 +30",
+      bs: ["物攻 +105", "DEX +18"],
+      pt: ["物攻 +15", "物攻 +15", "DEX +6%"],
+    },
+    thief: {
+      t: "測試範例・拳套 (+2)",
+      st: "拳套",
+      j: ["Thief"],
+      m: "物攻 +30",
+      bs: ["物攻 +68", "LUK +15"],
+      pt: ["物攻 +15", "物攻 +15", "LUK +6%"],
+    },
+    magician: {
+      t: "測試範例・長杖 (+2)",
+      st: "長杖",
+      j: ["Magician"],
+      m: "魔攻 +12%",
+      bs: ["魔攻 +132", "INT +14", "LUK +6"],
+      pt: ["魔攻 +6%", "魔攻 +6%", "INT +6%"],
+    },
+    pirate: {
+      t: "測試範例・火槍 (+2)",
+      st: "火槍",
+      j: ["Pirate"],
+      m: "物攻 +30",
+      bs: ["物攻 +92", "DEX +14"],
+      pt: ["物攻 +15", "物攻 +15", "DEX +6%"],
+    },
+  };
+  const preset = presets[jobId];
+  return {
+    ...preset,
+    g: "罕見",
+    p: 88_000_000,
+    pp: 110_000_000,
+    a: 120_000_000,
+    c: 2,
+    sc: "可用 2 卷・已衝 +5・結晶加工 2 顆",
+    cr: true,
+  };
 }
 
 export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) => {
@@ -78,6 +138,13 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
 
     const nowIso = new Date().toISOString();
     const jobLabel = SPOTLIGHT_JOBS[jobId].labelZh;
+    const origin = new URL(request.url).origin;
+    const sampleImageUrl = await buildSignedTooltipUrl(
+      origin,
+      buildSampleTestTooltipPayload(jobId),
+      env.SUPABASE_SERVICE_ROLE_KEY!.trim(),
+    );
+
     let discordRes: Response;
     let discordText = "";
     const controller = new AbortController();
@@ -96,8 +163,9 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
           embeds: [
             {
               title: `✅ 測試連線成功｜${jobLabel}專屬推送頻道`,
-              description: `此頻道已成功綁定 **${jobLabel}** 的職業重點裝備自動推送。`,
+              description: `此頻道已成功綁定 **${jobLabel}** 的職業重點裝備自動推送（下方為楓之谷浮動框卡片預覽）。`,
               color: 0x15803d,
+              image: { url: sampleImageUrl },
               timestamp: nowIso,
             },
           ],

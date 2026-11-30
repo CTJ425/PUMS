@@ -1,6 +1,6 @@
 # 玩樂宇宙交易所看板（Rebirth Maple Market Companion）
 
-> 目前版本：**`v0.8.4`**（修復 DC 測試推送 CF Workers 502 與 `market/items/grouped` 429 斷路保護）
+> 目前版本：**`v0.9.0`**（楓之谷點陣浮動框 PNG 推播卡片、事件驅動防洗版推播、`*/2` 加速輪詢與測試預覽）
 
 整合 **繁體中文雙語詞典**、**67 項官方能力與潛能進階篩選**、**各職業重點裝備即時掃描**、**30 日歷史均價價差比較（方案 A）** 與 **5 分鐘定時低價追蹤看板** 的全端 Web 應用，部署架構採用 **Cloudflare Pages（靜態前端 + Pages Functions）**、**Cloudflare Workers Cron** 與 **Supabase（PostgreSQL）**。
 

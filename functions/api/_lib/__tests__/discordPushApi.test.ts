@@ -81,6 +81,7 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
     };
     const jobRows = new Map<string, Record<string, unknown>>();
     let lastDiscordUrl = "";
+    let lastDiscordBody: { embeds?: Array<{ image?: { url?: string } }> } | null = null;
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -88,6 +89,9 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
 
       if (url.startsWith("https://discord.com/api/webhooks/")) {
         lastDiscordUrl = url;
+        lastDiscordBody = JSON.parse(String(init?.body ?? "{}")) as {
+          embeds?: Array<{ image?: { url?: string } }>;
+        };
         return new Response(null, { status: 204 });
       }
 
@@ -320,6 +324,10 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
     );
     expect(testRes.status).toBe(200);
     expect(lastDiscordUrl).toBe(PARENT_WEBHOOK);
+    const parsedDiscordBody = lastDiscordBody as { embeds?: Array<{ image?: { url?: string } }> } | null;
+    expect(parsedDiscordBody?.embeds?.[0]?.image?.url).toMatch(
+      /^https:\/\/pums\.pages\.dev\/api\/card\/tooltip\?d=.+&s=[A-Za-z0-9_-]{22}$/,
+    );
 
     // 6. Logout revokes session server-side
     const logoutRes = await adminLogout(
