@@ -79,7 +79,7 @@ interface DiscordPushHistoryRow {
 }
 
 interface BenchmarkCacheRow {
-  item_key: string;
+  canonical_key: string;
   avg_price_30d: number | null;
 }
 
@@ -795,12 +795,12 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
             const avgMap = new Map<string, number | null>();
             const inKeys = deals.map((d) => escapePostgrestInToken(d.variant.variantId)).join(",");
             const benchRes = await fetchJson<BenchmarkCacheRow[]>(
-              `${baseDb}/rest/v1/benchmark_cache?select=item_key,avg_price_30d&item_key=in.(${encodeURIComponent(inKeys)})`,
+              `${baseDb}/rest/v1/benchmark_cache?select=canonical_key,avg_price_30d&canonical_key=in.(${encodeURIComponent(inKeys)})`,
               budget,
               { headers: dbHeaders },
             );
             for (const b of benchRes.data ?? []) {
-              avgMap.set(b.item_key, b.avg_price_30d);
+              avgMap.set(b.canonical_key, b.avg_price_30d);
             }
 
             // Resolve zh-TW names (cached 6h in isolate)

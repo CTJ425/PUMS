@@ -361,9 +361,6 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
               <Lock size={18} aria-hidden="true" style={{ color: "var(--accent-text)" }} />
               <h2 className="text-base font-bold">管理員登入</h2>
             </div>
-            <p className="mb-4 text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-              請輸入您在 Supabase <code>admin_accounts</code> 建立的管理員帳號與密碼。
-            </p>
             <form onSubmit={(e) => void handleLoginSubmit(e)} className="space-y-3 text-xs">
               <label className="block space-y-1">
                 <span className="font-semibold">帳號</span>
