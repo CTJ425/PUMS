@@ -81,6 +81,45 @@ function summarizeCraftedGems(
     .join("、");
 }
 
+interface ClientSpotlightCacheEntry {
+  cachedAt: number;
+  data: SpotlightResponse;
+}
+
+const CLIENT_SPOTLIGHT_FRESH_MS = 5 * 60_000;
+const CLIENT_SPOTLIGHT_STALE_MS = 20_000;
+const CLIENT_SPOTLIGHT_MAX_ENTRIES = 40;
+const clientSpotlightCache = new Map<string, ClientSpotlightCacheEntry>();
+
+function spotlightClientKey(
+  job: SpotlightJobId,
+  slot: SpotlightSlot,
+  statOp: SpotlightStatOp,
+  statPct: number,
+): string {
+  return slot === "weapon" ? `${job}:weapon` : `${job}:${slot}:${statOp}:${statPct}`;
+}
+
+function getClientSpotlightCache(key: string): SpotlightResponse | null {
+  const hit = clientSpotlightCache.get(key);
+  if (!hit) return null;
+  const maxAge = hit.data.stale ? CLIENT_SPOTLIGHT_STALE_MS : CLIENT_SPOTLIGHT_FRESH_MS;
+  if (Date.now() - hit.cachedAt >= maxAge) {
+    clientSpotlightCache.delete(key);
+    return null;
+  }
+  return hit.data;
+}
+
+function setClientSpotlightCache(key: string, data: SpotlightResponse): void {
+  clientSpotlightCache.delete(key);
+  clientSpotlightCache.set(key, { cachedAt: Date.now(), data });
+  if (clientSpotlightCache.size > CLIENT_SPOTLIGHT_MAX_ENTRIES) {
+    const oldest = clientSpotlightCache.keys().next().value;
+    if (oldest) clientSpotlightCache.delete(oldest);
+  }
+}
+
 export function JobSpotlightPanel({
   job,
   slot,
@@ -117,7 +156,21 @@ export function JobSpotlightPanel({
       targetSlot: SpotlightSlot,
       targetOp: SpotlightStatOp,
       targetPct: number,
+      forceRefresh = false,
     ) => {
+      const cacheKey = spotlightClientKey(targetJob, targetSlot, targetOp, targetPct);
+      if (!forceRefresh) {
+        const cached = getClientSpotlightCache(cacheKey);
+        if (cached) {
+          abortControllerRef.current?.abort();
+          requestSeqRef.current += 1;
+          setData(cached);
+          setError(null);
+          setLoading(false);
+          return;
+        }
+      }
+
       abortControllerRef.current?.abort();
       const controller = new AbortController();
       abortControllerRef.current = controller;
@@ -133,6 +186,7 @@ export function JobSpotlightPanel({
           controller.signal,
         );
         if (seq !== requestSeqRef.current || controller.signal.aborted) return;
+        setClientSpotlightCache(cacheKey, res);
         setData(res);
       } catch (err) {
         if (
@@ -331,7 +385,7 @@ export function JobSpotlightPanel({
             )}
             <button
               type="button"
-              onClick={() => void loadSpotlight(job, slot, statOp, statPct)}
+              onClick={() => void loadSpotlight(job, slot, statOp, statPct, true)}
               disabled={loading}
               className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium hover:bg-[var(--bg-subtle)]"
               style={{ borderColor: "var(--border)", color: "var(--text-primary)" }}

@@ -161,6 +161,8 @@ function buildCanonicalUpstreamUrl(
   return `${UPSTREAM_BASE}${route.upstreamPath}${qs ? `?${qs}` : ""}`;
 }
 
+export type CircuitScope = "interactive" | "background";
+
 export interface UpstreamFetchOptions {
   timeoutMs?: number;
   retries?: number;
@@ -168,6 +170,8 @@ export interface UpstreamFetchOptions {
   signal?: AbortSignal;
   /** Bypass isolate-level single-flight deduplication (default: false) */
   skipSingleFlight?: boolean;
+  /** Asymmetric circuit breaker bucket (default: "interactive") */
+  circuitScope?: CircuitScope;
 }
 
 export interface UpstreamFetchResult {
@@ -180,16 +184,29 @@ export interface UpstreamFetchResult {
 }
 
 const CIRCUIT_COOLDOWN_MS = 18_000;
-let circuitOpenUntil = 0;
+const circuitOpenUntil: Record<CircuitScope, number> = {
+  interactive: 0,
+  background: 0,
+};
 const inFlightFetches = new Map<string, Promise<UpstreamFetchResult>>();
 const revalidatingKeys = new Set<string>();
 
-export function isUpstreamCircuitOpen(): boolean {
-  return Date.now() < circuitOpenUntil;
+/**
+ * Asymmetric circuit breaker:
+ * - "interactive" only checks its own cooldown (background 429 never locks out user search/spotlight).
+ * - "background" yields whenever either background OR interactive is cooling down.
+ */
+export function isUpstreamCircuitOpen(scope: CircuitScope = "interactive"): boolean {
+  const now = Date.now();
+  if (scope === "interactive") {
+    return now < circuitOpenUntil.interactive;
+  }
+  return now < circuitOpenUntil.background || now < circuitOpenUntil.interactive;
 }
 
 export function resetUpstreamCircuitBreaker(): void {
-  circuitOpenUntil = 0;
+  circuitOpenUntil.interactive = 0;
+  circuitOpenUntil.background = 0;
   inFlightFetches.clear();
   revalidatingKeys.clear();
 }
@@ -294,7 +311,8 @@ async function performUpstreamFetch(
     return { ok: false, status: 499, text: "", parsed: null };
   }
 
-  if (isUpstreamCircuitOpen()) {
+  const scope: CircuitScope = options?.circuitScope ?? "interactive";
+  if (isUpstreamCircuitOpen(scope)) {
     return { ok: false, status: 429, text: "", parsed: null, circuitOpen: true };
   }
 
@@ -318,7 +336,7 @@ async function performUpstreamFetch(
       return { ...relayRes, viaRelay: true };
     }
     if (relayRes.status === 429 || relayRes.status === 403) {
-      circuitOpenUntil = Date.now() + CIRCUIT_COOLDOWN_MS;
+      circuitOpenUntil[scope] = Date.now() + CIRCUIT_COOLDOWN_MS;
       return { ...relayRes, viaRelay: true };
     }
     // Only fall back to direct upstream when relay itself appears offline/unreachable
@@ -332,7 +350,7 @@ async function performUpstreamFetch(
 
   const directRes = await fetchSingleTarget(url, baseHeaders, timeoutMs, maxRetries, options?.signal);
   if (directRes.status === 429 || directRes.status === 403) {
-    circuitOpenUntil = Date.now() + CIRCUIT_COOLDOWN_MS;
+    circuitOpenUntil[scope] = Date.now() + CIRCUIT_COOLDOWN_MS;
   }
   return {
     ok: directRes.ok,
@@ -441,21 +459,7 @@ export async function handleMarketProxy(
   const canonicalSearch = new URL(upstreamUrl).search;
   const kvKey = `market:${upstreamUrl}`;
 
-  if (route.useKv && env.MARKET_CACHE) {
-    const cachedText = await env.MARKET_CACHE.get(kvKey, "text").catch(() => null);
-    if (cachedText) {
-      return new Response(cachedText, {
-        status: 200,
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": `public, max-age=${route.ttlSeconds}`,
-          "X-Proxy-Cache": "KV-HIT",
-        },
-      });
-    }
-  }
-
-  // Single same-origin Edge Cache entry storing up to staleSeconds with application-level SWR
+  // 1. Check same-origin Edge Cache FIRST (fastest, skips KV latency on warm hits)
   const cache = (caches as unknown as { default?: Cache }).default;
   const edgeCacheUrl = new URL(
     `/_edge-cache/market/${subPath}${canonicalSearch}`,
@@ -481,18 +485,23 @@ export async function handleMarketProxy(
         });
       }
 
-      // Stale hit: serve immediately and revalidate in background if circuit is closed
-      const circuitOpen = isUpstreamCircuitOpen();
+      // Stale hit: serve immediately and revalidate in background using "background" circuit scope
+      const circuitOpen = isUpstreamCircuitOpen("background");
       if (!circuitOpen && !revalidatingKeys.has(edgeCacheUrl)) {
         revalidatingKeys.add(edgeCacheUrl);
         ctx.waitUntil(
-          fetchUpstreamJson(upstreamUrl, { retries: 0, env })
+          fetchUpstreamJson(upstreamUrl, { retries: 0, env, circuitScope: "background" })
             .then(async (fresh) => {
               if (!fresh.ok) return;
               const nowMs = Date.now();
               await cache
                 .put(edgeCacheKey, buildEdgeCacheResponse(fresh.text, route, nowMs, "EDGE-CACHE"))
                 .catch(() => {});
+              if (route.useKv && env.MARKET_CACHE) {
+                await env.MARKET_CACHE.put(kvKey, fresh.text, {
+                  expirationTtl: Math.max(60, route.staleSeconds),
+                }).catch(() => {});
+              }
               maybeFeedBenchmarkCacheFromTimeseries(subPath, upstreamUrl, fresh.parsed, env, ctx);
             })
             .catch(() => {})
@@ -508,6 +517,28 @@ export async function handleMarketProxy(
           "Content-Type": "application/json; charset=utf-8",
           "Cache-Control": "no-store",
           "X-Proxy-Cache": circuitOpen ? "STALE-CIRCUIT-OPEN" : "STALE-REVALIDATING",
+        },
+      });
+    }
+  }
+
+  // 2. Check KV for static routes (categories) and backfill Edge Cache on hit
+  if (route.useKv && env.MARKET_CACHE) {
+    const cachedText = await env.MARKET_CACHE.get(kvKey, "text").catch(() => null);
+    if (cachedText) {
+      if (cache) {
+        ctx.waitUntil(
+          cache
+            .put(edgeCacheKey, buildEdgeCacheResponse(cachedText, route, Date.now(), "EDGE-CACHE"))
+            .catch(() => {}),
+        );
+      }
+      return new Response(cachedText, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": `public, max-age=${route.ttlSeconds}`,
+          "X-Proxy-Cache": "KV-HIT",
         },
       });
     }
@@ -684,11 +715,20 @@ export async function handleDictProxy(
     return jsonResponse({ error: "Unknown dictionary" }, 404);
   }
 
+  const cache = (caches as unknown as { default?: Cache }).default;
+  const cacheKey = new Request(new URL(`/api/dict/${name}`, request.url).toString(), {
+    method: "GET",
+  });
+  if (cache) {
+    const hit = await cache.match(cacheKey).catch(() => undefined);
+    if (hit) return hit;
+  }
+
   const kvKey = `dict:payload:${name}`;
   if (env.MARKET_CACHE) {
-    const cached = await env.MARKET_CACHE.get(kvKey, "text");
+    const cached = await env.MARKET_CACHE.get(kvKey, "text").catch(() => null);
     if (cached) {
-      return new Response(cached, {
+      const kvRes = new Response(cached, {
         status: 200,
         headers: {
           "Content-Type": "application/json; charset=utf-8",
@@ -697,16 +737,11 @@ export async function handleDictProxy(
           "X-Proxy-Cache": "KV-HIT",
         },
       });
+      if (cache) {
+        ctx.waitUntil(cache.put(cacheKey, kvRes.clone()).catch(() => {}));
+      }
+      return kvRes;
     }
-  }
-
-  const cache = (caches as unknown as { default?: Cache }).default;
-  const cacheKey = new Request(new URL(`/api/dict/${name}`, request.url).toString(), {
-    method: "GET",
-  });
-  if (cache) {
-    const hit = await cache.match(cacheKey);
-    if (hit) return hit;
   }
 
   const targetUrl =

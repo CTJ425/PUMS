@@ -91,6 +91,53 @@ describe("upstream cache, single-flight, circuit breaker & relay (EGM Phase 1 & 
     expect(rateLimitMock).toHaveBeenCalledTimes(1);
   });
 
+  it("isolates background 429 circuit breaker from interactive queries (asymmetric yield)", async () => {
+    const rateLimitMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ code: "RATE_LIMIT" }), {
+          status: 429,
+          headers: { "Content-Type": "application/json" },
+        }),
+      ),
+    );
+    globalThis.fetch = rateLimitMock as unknown as typeof fetch;
+
+    // Background 429 opens background bucket ONLY
+    const bgRes = await fetchUpstreamJson("https://rebirth-maple.com/api/marketplace/status", {
+      circuitScope: "background",
+      retries: 0,
+    });
+    expect(bgRes.status).toBe(429);
+    expect(isUpstreamCircuitOpen("background")).toBe(true);
+    expect(isUpstreamCircuitOpen("interactive")).toBe(false);
+
+    // Interactive request is NOT blocked by background 429
+    const okMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ code: "SUCCESS", data: { closed: false } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    globalThis.fetch = okMock as unknown as typeof fetch;
+
+    const interactiveRes = await fetchUpstreamJson(
+      "https://rebirth-maple.com/api/marketplace/status",
+      { circuitScope: "interactive", retries: 0 },
+    );
+    expect(interactiveRes.ok).toBe(true);
+    expect(okMock).toHaveBeenCalledTimes(1);
+
+    // Conversely, interactive 429 causes BOTH interactive AND background to yield
+    resetUpstreamCircuitBreaker();
+    globalThis.fetch = rateLimitMock as unknown as typeof fetch;
+    await fetchUpstreamJson("https://rebirth-maple.com/api/marketplace/status", {
+      circuitScope: "interactive",
+      retries: 0,
+    });
+    expect(isUpstreamCircuitOpen("interactive")).toBe(true);
+    expect(isUpstreamCircuitOpen("background")).toBe(true);
+  });
+
   it("does NOT retry TimeoutError (prevents 20s timeout black hole)", async () => {
     const timeoutErr = new DOMException("The operation timed out", "TimeoutError");
     const fetchMock = vi.fn().mockRejectedValue(timeoutErr);

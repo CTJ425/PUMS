@@ -75,24 +75,42 @@ export async function upsertBenchmarkCacheBatch(
 }
 
 /**
+ * Read one or more Spotlight snapshots from Supabase in 1 subrequest.
+ */
+export async function getSpotlightSnapshotsBatch(
+  env: PagesEnv,
+  scopeKeys: readonly string[],
+): Promise<Map<string, { payload: SpotlightResponse; fetchedAtMs: number }>> {
+  const result = new Map<string, { payload: SpotlightResponse; fetchedAtMs: number }>();
+  if (!isSupabaseConfigured(env) || scopeKeys.length === 0) return result;
+
+  const uniqueKeys = [...new Set(scopeKeys)];
+  const filter =
+    uniqueKeys.length === 1
+      ? `scope_key=eq.${encodeURIComponent(uniqueKeys[0])}`
+      : `scope_key=in.${encodePostgrestInList(uniqueKeys)}`;
+  const query = `spotlight_snapshots?${filter}&select=scope_key,payload,fetched_at&limit=${uniqueKeys.length}`;
+  const res = await supabaseFetch<SpotlightSnapshotRow[]>(env, query, { method: "GET" });
+  if (!res.ok || !Array.isArray(res.data)) return result;
+
+  for (const row of res.data) {
+    if (!row?.scope_key || !row.payload || !Array.isArray(row.payload.variants)) continue;
+    const fetchedAtMs = Date.parse(row.fetched_at || row.payload.fetchedAt);
+    if (!Number.isFinite(fetchedAtMs)) continue;
+    result.set(row.scope_key, { payload: row.payload, fetchedAtMs });
+  }
+  return result;
+}
+
+/**
  * Read a single Spotlight snapshot from Supabase in 1 subrequest.
  */
 export async function getSpotlightSnapshot(
   env: PagesEnv,
   scopeKey: string,
 ): Promise<{ payload: SpotlightResponse; fetchedAtMs: number } | null> {
-  if (!isSupabaseConfigured(env)) return null;
-
-  const query = `spotlight_snapshots?scope_key=eq.${encodeURIComponent(scopeKey)}&select=payload,fetched_at&limit=1`;
-  const res = await supabaseFetch<SpotlightSnapshotRow[]>(env, query, { method: "GET" });
-  if (!res.ok || !Array.isArray(res.data) || res.data.length === 0) return null;
-
-  const row = res.data[0];
-  if (!row?.payload || !Array.isArray(row.payload.variants)) return null;
-  const fetchedAtMs = Date.parse(row.fetched_at || row.payload.fetchedAt);
-  if (!Number.isFinite(fetchedAtMs)) return null;
-
-  return { payload: row.payload, fetchedAtMs };
+  const map = await getSpotlightSnapshotsBatch(env, [scopeKey]);
+  return map.get(scopeKey) ?? null;
 }
 
 /**

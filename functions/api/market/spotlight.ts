@@ -17,23 +17,30 @@ import {
 } from "../../../shared/spotlight.ts";
 import type { GroupedItem, PagedResponse } from "../../../shared/types.ts";
 import { runWithConcurrency } from "../_lib/concurrency.ts";
-import { getSpotlightSnapshot, upsertSpotlightSnapshot } from "../_lib/supabaseCache.ts";
+import { getSpotlightSnapshotsBatch, upsertSpotlightSnapshot } from "../_lib/supabaseCache.ts";
 import {
   UPSTREAM_BASE,
   fetchUpstreamJson,
+  isUpstreamCircuitOpen,
   jsonResponse,
+  type CircuitScope,
   type PagesEnv,
   type WaitUntilContext,
 } from "../_lib/upstream.ts";
 
-const FRESH_TTL_SECONDS = 240; // 4 minutes fresh window
-const STALE_TTL_SECONDS = 1800; // 30 minutes stale-on-error backup window
+const FRESH_TTL_SECONDS = 600; // 10 minutes fresh window (aligned with Cron pre-warming)
+const SWR_MAX_AGE_SECONDS = 3600; // 60 minutes SWR window: serve immediately + background refresh
+const BROWSER_CACHE_SECONDS = 60; // Short client HTTP cache so manual rescan picks up fresh data
 const PARTIAL_EDGE_TTL_SECONDS = 60;
+const REVALIDATE_LOCK_MS = 35_000; // Auto-expires if Cloudflare terminates a >30s waitUntil
+const BACKGROUND_SCAN_DEADLINE_MS = 22_000;
 const GROUPED_PAGE_SIZE = 50;
 const GROUPED_GAP_MS = 180;
 const OPTIONS_PAGE_SIZE = 100;
 const OPTIONS_CONCURRENCY = 1;
-const OPTIONS_GAP_MS = 200;
+const OPTIONS_GAP_MS = 220;
+
+const revalidatingScopes = new Map<string, number>();
 
 interface GroupedQuerySpec {
   itemCategory: string;
@@ -46,6 +53,29 @@ interface CandidateEntry {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function buildScopeKey(
+  job: SpotlightJobId,
+  slot: SpotlightSlot,
+  statOp: SpotlightStatOp,
+  statPct: number,
+): string {
+  return slot === "weapon" ? `${job}:weapon` : `${job}:${slot}:${statOp}:${statPct}`;
+}
+
+function buildEdgeCacheKey(
+  origin: string,
+  job: SpotlightJobId,
+  slot: SpotlightSlot,
+  statOp: SpotlightStatOp,
+  statPct: number,
+): Request {
+  const path =
+    slot === "weapon"
+      ? `/api/market/spotlight?job=${job}&slot=weapon`
+      : `/api/market/spotlight?job=${job}&slot=${slot}&statOp=${statOp}&statPct=${statPct}`;
+  return new Request(new URL(path, origin).toString(), { method: "GET" });
+}
 
 function buildStatOptionRange(optionCode: string, op: SpotlightStatOp, pct: number): string | null {
   switch (op) {
@@ -98,139 +128,55 @@ function isFreshMs(fetchedAtMs: number): boolean {
   return Date.now() - fetchedAtMs < FRESH_TTL_SECONDS * 1000;
 }
 
-function buildStaleResponse(payload: SpotlightResponse): Response {
+function isWithinSwrWindowMs(fetchedAtMs: number): boolean {
+  return Date.now() - fetchedAtMs < SWR_MAX_AGE_SECONDS * 1000;
+}
+
+function buildStaleResponse(payload: SpotlightResponse, cacheTag = "STALE-ON-ERROR"): Response {
   return new Response(JSON.stringify({ ...payload, stale: true }), {
     status: 200,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": "no-store",
-      "X-Proxy-Cache": "STALE-ON-ERROR",
+      "X-Proxy-Cache": cacheTag,
     },
   });
 }
 
-export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
-  const { request, env } = context;
-  const ctx: WaitUntilContext = context;
-  const reqUrl = new URL(request.url);
-  const rawJob = reqUrl.searchParams.get("job") ?? "warrior";
-  const rawSlot = reqUrl.searchParams.get("slot") ?? "weapon";
-  const rawStatOp = reqUrl.searchParams.get("statOp") ?? "gte";
-  const rawStatPct = reqUrl.searchParams.get("statPct");
+function buildEdgePayload(jsonText: string, maxAgeSeconds = SWR_MAX_AGE_SECONDS): Response {
+  return new Response(jsonText, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": `public, max-age=${maxAgeSeconds}`,
+    },
+  });
+}
 
-  if (!isSpotlightJobId(rawJob)) {
-    return jsonResponse({ error: `Invalid job parameter: ${rawJob}` }, 400);
-  }
-  if (!isSpotlightSlot(rawSlot)) {
-    return jsonResponse({ error: `Invalid slot parameter: ${rawSlot}` }, 400);
-  }
-  if (!isSpotlightStatOp(rawStatOp)) {
-    return jsonResponse({ error: `Invalid statOp parameter: ${rawStatOp}` }, 400);
-  }
+interface LiveScanResult {
+  body: SpotlightResponse | null;
+  aborted: boolean;
+  clientAborted: boolean;
+  rateLimitedStatus: number | null;
+}
 
-  const job: SpotlightJobId = rawJob;
-  const slot: SpotlightSlot = rawSlot;
-  const statOp: SpotlightStatOp = rawStatOp;
-  const statPct = clampStatPct(rawStatPct ?? ARMOUR_MAIN_STAT_PCT_MIN);
-  const scopeKey =
-    slot === "weapon" ? `${job}:weapon` : `${job}:${slot}:${statOp}:${statPct}`;
-  const defaultSupersetScope = `${job}:armour_accessory:gte:${ARMOUR_MAIN_STAT_PCT_MIN}`;
-
-  const cache = (caches as unknown as { default?: Cache }).default;
-  const cachePath =
-    slot === "weapon"
-      ? `/api/market/spotlight?job=${job}&slot=weapon`
-      : `/api/market/spotlight?job=${job}&slot=${slot}&statOp=${statOp}&statPct=${statPct}`;
-  const edgeCacheKey = new Request(new URL(cachePath, request.url).toString(), { method: "GET" });
-
-  // 1. L1 Edge Cache lookup (fast, zero DB ops)
-  let staleFallback: SpotlightResponse | null = null;
-  if (cache) {
-    const hit = await cache.match(edgeCacheKey).catch(() => undefined);
-    if (hit) {
-      const hitText = await hit.text().catch(() => null);
-      const parsed = parseCachedSpotlight(hitText);
-      if (parsed) {
-        const ts = Date.parse(parsed.fetchedAt);
-        if (Number.isFinite(ts) && isFreshMs(ts)) {
-          return new Response(hitText!, {
-            status: 200,
-            headers: {
-              "Content-Type": "application/json; charset=utf-8",
-              "Cache-Control": `public, max-age=${FRESH_TTL_SECONDS}`,
-              "X-Proxy-Cache": "EDGE-HIT",
-            },
-          });
-        }
-        staleFallback = parsed;
-      }
-    }
-  }
-
-  // 2. L2 Supabase shared cache (0 KV writes; also served from Cron pre-warming!)
-  const exactSnap = await getSpotlightSnapshot(env, scopeKey);
-  if (exactSnap) {
-    if (isFreshMs(exactSnap.fetchedAtMs)) {
-      const jsonText = JSON.stringify(exactSnap.payload);
-      const dbRes = new Response(jsonText, {
-        status: 200,
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": `public, max-age=${FRESH_TTL_SECONDS}`,
-          "X-Proxy-Cache": "SUPABASE-HIT",
-        },
-      });
-      if (cache) {
-        ctx.waitUntil(
-          cache
-            .put(
-              edgeCacheKey,
-              new Response(jsonText, {
-                status: 200,
-                headers: {
-                  "Content-Type": "application/json; charset=utf-8",
-                  "Cache-Control": `public, max-age=${STALE_TTL_SECONDS}`,
-                },
-              }),
-            )
-            .catch(() => {}),
-        );
-      }
-      return dbRes;
-    }
-    staleFallback = exactSnap.payload;
-  }
-
-  // 3. TRIZ Superset in-memory filter: if user asks for a stricter armour_accessory threshold
-  //    (e.g. >= 21% or = 18%), filter the pre-warmed base superset (>= 15%) with 0 upstream calls!
-  if (slot === "armour_accessory" && scopeKey !== defaultSupersetScope) {
-    const baseSnap = await getSpotlightSnapshot(env, defaultSupersetScope);
-    if (baseSnap) {
-      const filtered = filterSpotlightSuperset(baseSnap.payload, statOp, statPct);
-      if (filtered) {
-        if (isFreshMs(baseSnap.fetchedAtMs)) {
-          return new Response(JSON.stringify(filtered), {
-            status: 200,
-            headers: {
-              "Content-Type": "application/json; charset=utf-8",
-              "Cache-Control": `public, max-age=${FRESH_TTL_SECONDS}`,
-              "X-Proxy-Cache": "SUPERSET-HIT",
-            },
-          });
-        }
-        if (!staleFallback) staleFallback = filtered;
-      }
-    }
-  }
-
-  // 4. Live upstream scan (respects request.signal.aborted + grouped query pacing + Relay)
+async function runLiveSpotlightScan(params: {
+  job: SpotlightJobId;
+  slot: SpotlightSlot;
+  statOp: SpotlightStatOp;
+  statPct: number;
+  env: PagesEnv;
+  signal?: AbortSignal;
+  circuitScope: CircuitScope;
+}): Promise<LiveScanResult> {
+  const { job, slot, statOp, statPct, env, signal, circuitScope } = params;
   const queries = buildGroupedQueries(job, slot, statOp, statPct);
   const candidateMap = new Map<string, CandidateEntry>();
   let rateLimitedStatus: number | null = null;
 
   for (let i = 0; i < queries.length; i++) {
-    if (request.signal.aborted) {
-      return jsonResponse({ error: "Request aborted" }, 499);
+    if (signal?.aborted) {
+      return { body: null, aborted: true, clientAborted: true, rateLimitedStatus: null };
     }
     if (i > 0) await sleep(GROUPED_GAP_MS);
 
@@ -245,7 +191,8 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
     const res = await fetchUpstreamJson(upstreamUrl, {
       retries: 0,
       env,
-      signal: request.signal,
+      signal,
+      circuitScope,
     });
 
     if (res.circuitOpen || res.status === 403 || res.status === 429 || res.status === 503) {
@@ -274,16 +221,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
   }
 
   if (rateLimitedStatus != null && candidateMap.size === 0) {
-    if (staleFallback) {
-      return buildStaleResponse(staleFallback);
-    }
-    return jsonResponse(
-      {
-        error: "官方交易所查詢較頻繁，請稍候幾秒後點擊「重新掃描」。",
-        upstreamStatus: rateLimitedStatus,
-      },
-      rateLimitedStatus === 429 ? 429 : 502,
-    );
+    return { body: null, aborted: true, clientAborted: false, rateLimitedStatus };
   }
 
   const sortedCandidates = [...candidateMap.values()].toSorted(
@@ -299,7 +237,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
     ? []
     : await runWithConcurrency(
         picked.map((entry) => async () => {
-          if (aborted || request.signal.aborted) return [] as GroupedItem[];
+          if (aborted || signal?.aborted) return [] as GroupedItem[];
           const qs = new URLSearchParams({
             itemCode: entry.base.itemCode,
             itemMainType: entry.base.itemMainType,
@@ -316,7 +254,8 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
           const res = await fetchUpstreamJson(url, {
             retries: 0,
             env,
-            signal: request.signal,
+            signal,
+            circuitScope,
           });
           if (
             res.circuitOpen ||
@@ -327,6 +266,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
             !res.parsed
           ) {
             aborted = true;
+            if (rateLimitedStatus == null) rateLimitedStatus = res.status || 429;
             return [] as GroupedItem[];
           }
           const page = res.parsed.data as PagedResponse<GroupedItem>;
@@ -336,8 +276,8 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
         OPTIONS_GAP_MS,
       );
 
-  if (request.signal.aborted) {
-    return jsonResponse({ error: "Request aborted" }, 499);
+  if (signal?.aborted) {
+    return { body: null, aborted: true, clientAborted: true, rateLimitedStatus };
   }
 
   const variantMap = new Map<string, SpotlightVariant>();
@@ -391,20 +331,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
   );
 
   if (aborted && variants.length === 0) {
-    if (staleFallback) {
-      return buildStaleResponse(staleFallback);
-    }
-    return jsonResponse(
-      {
-        error: "官方交易所查詢較頻繁，請稍候幾秒後點擊「重新掃描」。",
-        upstreamStatus: rateLimitedStatus ?? 429,
-      },
-      429,
-    );
-  }
-
-  if (aborted && staleFallback && staleFallback.variants.length > variants.length) {
-    return buildStaleResponse(staleFallback);
+    return { body: null, aborted: true, clientAborted: false, rateLimitedStatus };
   }
 
   const body: SpotlightResponse = {
@@ -419,38 +346,258 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
     variants,
   };
 
-  const jsonText = JSON.stringify(body);
+  return { body, aborted, clientAborted: false, rateLimitedStatus };
+}
+
+/**
+ * Trigger a deduplicated background SWR refresh using an independent deadline signal
+ * (never reuses request.signal) and "background" circuit scope.
+ */
+function scheduleBackgroundSpotlightRefresh(params: {
+  job: SpotlightJobId;
+  slot: SpotlightSlot;
+  statOp: SpotlightStatOp;
+  statPct: number;
+  origin: string;
+  env: PagesEnv;
+  ctx: WaitUntilContext;
+  cache?: Cache;
+}): void {
+  const { job, slot, statOp, statPct, origin, env, ctx, cache } = params;
+  if (isUpstreamCircuitOpen("background")) return;
+
+  const targetScope = buildScopeKey(job, slot, statOp, statPct);
+  const now = Date.now();
+  const lockExpiry = revalidatingScopes.get(targetScope) ?? 0;
+  if (now < lockExpiry) return;
+
+  revalidatingScopes.set(targetScope, now + REVALIDATE_LOCK_MS);
+  ctx.waitUntil(
+    runLiveSpotlightScan({
+      job,
+      slot,
+      statOp,
+      statPct,
+      env,
+      signal: AbortSignal.timeout(BACKGROUND_SCAN_DEADLINE_MS),
+      circuitScope: "background",
+    })
+      .then(async (result) => {
+        if (!result.body || result.aborted) return;
+        const jsonText = JSON.stringify(result.body);
+        await upsertSpotlightSnapshot(env, targetScope, result.body).catch(() => {});
+        if (cache) {
+          const targetEdgeKey = buildEdgeCacheKey(origin, job, slot, statOp, statPct);
+          await cache.put(targetEdgeKey, buildEdgePayload(jsonText)).catch(() => {});
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        revalidatingScopes.delete(targetScope);
+      }),
+  );
+}
+
+export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
+  const { request, env } = context;
+  const ctx: WaitUntilContext = context;
+  const reqUrl = new URL(request.url);
+  const rawJob = reqUrl.searchParams.get("job") ?? "warrior";
+  const rawSlot = reqUrl.searchParams.get("slot") ?? "weapon";
+  const rawStatOp = reqUrl.searchParams.get("statOp") ?? "gte";
+  const rawStatPct = reqUrl.searchParams.get("statPct");
+
+  if (!isSpotlightJobId(rawJob)) {
+    return jsonResponse({ error: `Invalid job parameter: ${rawJob}` }, 400);
+  }
+  if (!isSpotlightSlot(rawSlot)) {
+    return jsonResponse({ error: `Invalid slot parameter: ${rawSlot}` }, 400);
+  }
+  if (!isSpotlightStatOp(rawStatOp)) {
+    return jsonResponse({ error: `Invalid statOp parameter: ${rawStatOp}` }, 400);
+  }
+
+  const job: SpotlightJobId = rawJob;
+  const slot: SpotlightSlot = rawSlot;
+  const statOp: SpotlightStatOp = rawStatOp;
+  const statPct = clampStatPct(rawStatPct ?? ARMOUR_MAIN_STAT_PCT_MIN);
+  const scopeKey = buildScopeKey(job, slot, statOp, statPct);
+  const defaultSupersetScope = `${job}:armour_accessory:gte:${ARMOUR_MAIN_STAT_PCT_MIN}`;
+
+  const cache = (caches as unknown as { default?: Cache }).default;
+  const edgeCacheKey = buildEdgeCacheKey(reqUrl.origin, job, slot, statOp, statPct);
+
+  // 1. L1 Edge Cache lookup (fast, zero DB ops)
+  let staleFallback: SpotlightResponse | null = null;
+  if (cache) {
+    const hit = await cache.match(edgeCacheKey).catch(() => undefined);
+    if (hit) {
+      const hitText = await hit.text().catch(() => null);
+      const parsed = parseCachedSpotlight(hitText);
+      if (parsed) {
+        const ts = Date.parse(parsed.fetchedAt);
+        if (Number.isFinite(ts) && isFreshMs(ts)) {
+          return new Response(hitText!, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": `public, max-age=${BROWSER_CACHE_SECONDS}`,
+              "X-Proxy-Cache": "EDGE-HIT",
+            },
+          });
+        }
+        staleFallback = parsed;
+      }
+    }
+  }
+
+  // 2. L2 Supabase shared cache — single batch read (1 key for weapon/default, 2 keys for custom armour)
+  const keysToFetch =
+    slot === "armour_accessory" && scopeKey !== defaultSupersetScope
+      ? [scopeKey, defaultSupersetScope]
+      : [scopeKey];
+  const dbSnapshots = await getSpotlightSnapshotsBatch(env, keysToFetch);
+  const exactSnap = dbSnapshots.get(scopeKey) ?? null;
+
+  if (exactSnap) {
+    const jsonText = JSON.stringify(exactSnap.payload);
+    if (isFreshMs(exactSnap.fetchedAtMs)) {
+      if (cache) {
+        ctx.waitUntil(cache.put(edgeCacheKey, buildEdgePayload(jsonText)).catch(() => {}));
+      }
+      return new Response(jsonText, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": `public, max-age=${BROWSER_CACHE_SECONDS}`,
+          "X-Proxy-Cache": "SUPABASE-HIT",
+        },
+      });
+    }
+
+    // True SWR: within 60-minute window -> return immediately & refresh in background!
+    if (isWithinSwrWindowMs(exactSnap.fetchedAtMs)) {
+      scheduleBackgroundSpotlightRefresh({
+        job,
+        slot,
+        statOp,
+        statPct,
+        origin: reqUrl.origin,
+        env,
+        ctx,
+        cache,
+      });
+      return new Response(jsonText, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Proxy-Cache": "SUPABASE-SWR",
+        },
+      });
+    }
+    staleFallback = exactSnap.payload;
+  }
+
+  // 3. TRIZ Superset in-memory filter (from the same single batch DB query!)
+  if (slot === "armour_accessory" && scopeKey !== defaultSupersetScope) {
+    const baseSnap = dbSnapshots.get(defaultSupersetScope) ?? null;
+    if (baseSnap) {
+      const filtered = filterSpotlightSuperset(baseSnap.payload, statOp, statPct);
+      if (filtered) {
+        const filteredText = JSON.stringify(filtered);
+        if (isFreshMs(baseSnap.fetchedAtMs)) {
+          if (cache) {
+            ctx.waitUntil(cache.put(edgeCacheKey, buildEdgePayload(filteredText)).catch(() => {}));
+          }
+          return new Response(filteredText, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": `public, max-age=${BROWSER_CACHE_SECONDS}`,
+              "X-Proxy-Cache": "SUPERSET-HIT",
+            },
+          });
+        }
+        // Superset SWR: return filtered snapshot immediately & refresh the shared base superset in background!
+        if (isWithinSwrWindowMs(baseSnap.fetchedAtMs)) {
+          scheduleBackgroundSpotlightRefresh({
+            job,
+            slot: "armour_accessory",
+            statOp: "gte",
+            statPct: ARMOUR_MAIN_STAT_PCT_MIN,
+            origin: reqUrl.origin,
+            env,
+            ctx,
+            cache,
+          });
+          return new Response(filteredText, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "no-store",
+              "X-Proxy-Cache": "SUPERSET-SWR",
+            },
+          });
+        }
+        if (!staleFallback) staleFallback = filtered;
+      }
+    }
+  }
+
+  // 4. Cold miss (> 60m or never scanned): run foreground scan with interactive circuit scope
+  const scan = await runLiveSpotlightScan({
+    job,
+    slot,
+    statOp,
+    statPct,
+    env,
+    signal: request.signal,
+    circuitScope: "interactive",
+  });
+
+  if (scan.clientAborted) {
+    return jsonResponse({ error: "Request aborted" }, 499);
+  }
+
+  if (!scan.body) {
+    if (staleFallback) {
+      return buildStaleResponse(staleFallback);
+    }
+    return jsonResponse(
+      {
+        error: "官方交易所查詢較頻繁，請稍候幾秒後點擊「重新掃描」。",
+        upstreamStatus: scan.rateLimitedStatus ?? 429,
+      },
+      scan.rateLimitedStatus === 429 ? 429 : 502,
+    );
+  }
+
+  if (scan.aborted && staleFallback && staleFallback.variants.length > scan.body.variants.length) {
+    return buildStaleResponse(staleFallback);
+  }
+
+  const jsonText = JSON.stringify(scan.body);
   const response = new Response(jsonText, {
     status: 200,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": aborted
+      "Cache-Control": scan.aborted
         ? `public, max-age=${PARTIAL_EDGE_TTL_SECONDS}`
-        : `public, max-age=${FRESH_TTL_SECONDS}`,
-      "X-Proxy-Cache": aborted ? "PARTIAL" : "MISS",
+        : `public, max-age=${BROWSER_CACHE_SECONDS}`,
+      "X-Proxy-Cache": scan.aborted ? "PARTIAL" : "MISS",
     },
   });
 
-  if (!aborted) {
-    ctx.waitUntil(upsertSpotlightSnapshot(env, scopeKey, body).catch(() => {}));
+  if (!scan.aborted) {
+    ctx.waitUntil(upsertSpotlightSnapshot(env, scopeKey, scan.body).catch(() => {}));
     if (cache) {
-      ctx.waitUntil(
-        cache
-          .put(
-            edgeCacheKey,
-            new Response(jsonText, {
-              status: 200,
-              headers: {
-                "Content-Type": "application/json; charset=utf-8",
-                "Cache-Control": `public, max-age=${STALE_TTL_SECONDS}`,
-              },
-            }),
-          )
-          .catch(() => {}),
-      );
+      ctx.waitUntil(cache.put(edgeCacheKey, buildEdgePayload(jsonText)).catch(() => {}));
     }
   } else if (cache) {
-    ctx.waitUntil(cache.put(edgeCacheKey, response.clone()).catch(() => {}));
+    ctx.waitUntil(
+      cache.put(edgeCacheKey, buildEdgePayload(jsonText, PARTIAL_EDGE_TTL_SECONDS)).catch(() => {}),
+    );
   }
 
   return response;

@@ -229,6 +229,7 @@ export const onRequestPost: PagesFunction<PagesEnv> = async (context) => {
           retries: 0,
           env,
           signal: request.signal,
+          circuitScope: "background",
         });
 
         if (
