@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowLeft,
   Bell,
+  History,
   Lock,
   LogOut,
   RefreshCw,
@@ -26,14 +27,117 @@ import {
   saveDiscordPushAdminState,
   testDiscordPushJob,
   type AdminMetricsResponse,
+  type ApiLogEntry,
 } from "../lib/api.ts";
-import { formatRelativeTime } from "../lib/format.ts";
+import { formatMesoCompact, formatRelativeTime } from "../lib/format.ts";
 
 interface AdminPageProps {
   onBackToMarket: () => void;
 }
 
-type AdminTab = "discord" | "metrics";
+type AdminTab = "discord" | "pushLogs" | "metrics";
+
+interface PushLogDisplay {
+  kindLabel: string;
+  targetLabel: string;
+  statusLabel: string;
+  statusTone: "ok" | "neutral" | "warn" | "error";
+  summaryText: string;
+  pushedCount: number;
+}
+
+const PUSH_REASON_LABELS: Record<string, { label: string; tone: "ok" | "neutral" | "warn" | "error" }> = {
+  pushed: { label: "已推播", tone: "ok" },
+  all_deduped_or_filtered: { label: "無新低價（略過）", tone: "neutral" },
+  no_matching_variants: { label: "無達標裝備", tone: "neutral" },
+  global_disabled: { label: "總開關未啟用", tone: "neutral" },
+  no_eligible_job: { label: "無啟用職業", tone: "neutral" },
+  scan_skipped: { label: "掃描略過", tone: "warn" },
+  watchlist_rate_limited: { label: "上游限流", tone: "warn" },
+  budget_exhausted: { label: "子請求額度不足", tone: "warn" },
+  discord_error: { label: "Discord 發送失敗", tone: "error" },
+  invalid_webhook: { label: "Webhook 無效", tone: "error" },
+  config_read_error: { label: "設定讀取失敗", tone: "error" },
+  rules_read_error: { label: "規則讀取失敗", tone: "error" },
+  history_read_error: { label: "去重紀錄讀取失敗", tone: "error" },
+};
+
+function formatPushTarget(jobId?: string, slot?: string): string {
+  if (!jobId) return "-";
+  const jobLabel = jobId in SPOTLIGHT_JOBS ? SPOTLIGHT_JOBS[jobId as SpotlightJobId].labelZh : jobId;
+  if (!slot) return jobLabel;
+  return `${jobLabel}・${slot === "weapon" ? "武器" : "防具／飾品"}`;
+}
+
+function formatPushLogRow(log: ApiLogEntry): PushLogDisplay {
+  const detail = (log.detail ?? {}) as Record<string, unknown>;
+
+  if (log.event === "discord_push_test") {
+    const jobId = typeof detail.jobId === "string" ? detail.jobId : undefined;
+    const ok = (log.status ?? 500) < 400;
+    const reason = typeof detail.reason === "string" ? detail.reason : "";
+    return {
+      kindLabel: "手動測試",
+      targetLabel: formatPushTarget(jobId),
+      statusLabel: ok ? "測試成功" : "測試失敗",
+      statusTone: ok ? "ok" : "error",
+      summaryText: ok ? "已發送含楓之谷浮動框預覽圖的測試通知" : reason || `HTTP ${log.status ?? "-"}`,
+      pushedCount: 0,
+    };
+  }
+
+  if (log.event === "cron_sync_fatal") {
+    return {
+      kindLabel: "排程錯誤",
+      targetLabel: "-",
+      statusLabel: "嚴重錯誤",
+      statusTone: "error",
+      summaryText: typeof detail.error === "string" ? detail.error : "排程執行失敗",
+      pushedCount: 0,
+    };
+  }
+
+  const dp = (detail.discordPush ?? null) as {
+    reason?: string;
+    jobId?: string;
+    slot?: string;
+    candidates?: number;
+    error?: string;
+    pushedItems?: Array<{ name: string; price: number; reason: string }>;
+  } | null;
+  const spotlight = (detail.spotlight ?? null) as {
+    scopeKey?: string;
+    matches?: number;
+    skipped?: string;
+  } | null;
+
+  const reason = dp?.reason ?? (spotlight?.skipped ? "scan_skipped" : "unknown");
+  const meta = PUSH_REASON_LABELS[reason] ?? { label: reason, tone: "neutral" as const };
+  const pushedCount =
+    typeof detail.spotlightDealsPushed === "number" ? detail.spotlightDealsPushed : 0;
+
+  let summaryText = "";
+  if (reason === "pushed" && Array.isArray(dp?.pushedItems) && dp.pushedItems.length > 0) {
+    summaryText = dp.pushedItems
+      .map((item) => `${item.reason === "price_drop" ? "📉 " : ""}${item.name} (${formatMesoCompact(item.price)})`)
+      .join("、");
+  } else if (dp?.error) {
+    summaryText = `錯誤：${dp.error}`;
+  } else if (spotlight?.scopeKey) {
+    summaryText = `掃描 ${spotlight.scopeKey}（符合 ${spotlight.matches ?? 0} 件）`;
+  } else {
+    summaryText = typeof detail.skippedReason === "string" ? detail.skippedReason : "-";
+  }
+
+  return {
+    kindLabel: "自動排程",
+    targetLabel: formatPushTarget(dp?.jobId, dp?.slot),
+    statusLabel: reason === "pushed" ? `已推播 ${pushedCount} 件` : meta.label,
+    statusTone: meta.tone,
+    summaryText,
+    pushedCount,
+  };
+}
 
 interface JobDraft extends DiscordJobRuleDto {
   webhookUrlInput: string;
@@ -324,6 +428,25 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
               >
                 <Bell size={14} aria-hidden="true" />
                 <span>Discord 自動推送設定</span>
+              </button>
+              <button
+                id="admin-page-tab-push-logs"
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "pushLogs"}
+                aria-controls="admin-page-panel-push-logs"
+                tabIndex={activeTab === "pushLogs" ? 0 : -1}
+                onClick={() => {
+                  setActiveTab("pushLogs");
+                  if (!metrics && !loadingMetrics) void loadMetrics();
+                }}
+                className="inline-flex items-center gap-1.5 py-2.5 text-xs font-semibold"
+                style={{
+                  color: activeTab === "pushLogs" ? "var(--accent-text)" : "var(--text-secondary)",
+                }}
+              >
+                <History size={14} aria-hidden="true" />
+                <span>推播紀錄</span>
               </button>
               <button
                 id="admin-page-tab-metrics"
@@ -764,6 +887,177 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
               </>
             )}
           </form>
+        ) : activeTab === "pushLogs" ? (
+          <div
+            id="admin-page-panel-push-logs"
+            role="tabpanel"
+            aria-labelledby="admin-page-tab-push-logs"
+            className="space-y-5 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                顯示最近 50 筆 Discord 自動排程掃描與手動測試推送紀錄（保留 7 天）。
+              </p>
+              <button
+                type="button"
+                disabled={loadingMetrics}
+                onClick={() => void loadMetrics(logLevelFilter, logEventFilter)}
+                className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold hover:bg-[var(--bg-subtle)]"
+                style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+              >
+                <RefreshCw size={13} className={loadingMetrics ? "animate-spin" : ""} aria-hidden="true" />
+                <span>重新整理</span>
+              </button>
+            </div>
+
+            {metricsError && (
+              <div
+                role="status"
+                className="rounded-lg border px-3 py-2 font-medium"
+                style={{
+                  borderColor: "var(--negative)",
+                  color: "var(--negative)",
+                  backgroundColor: "var(--negative-soft)",
+                }}
+              >
+                {metricsError}
+              </div>
+            )}
+
+            {(() => {
+              const rows = (metrics?.pushLogs ?? []).map((log) => ({
+                log,
+                view: formatPushLogRow(log),
+              }));
+              const successRuns = rows.filter((r) => r.view.statusTone === "ok").length;
+              const totalPushedItems = rows.reduce((sum, r) => sum + r.view.pushedCount, 0);
+              const skippedRuns = rows.filter((r) => r.view.statusTone === "neutral").length;
+              const errorRuns = rows.filter(
+                (r) => r.view.statusTone === "error" || r.view.statusTone === "warn",
+              ).length;
+
+              return (
+                <>
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div
+                      className="rounded-xl border p-3.5"
+                      style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+                    >
+                      <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                        成功推播／測試次數
+                      </div>
+                      <div className="mt-1 text-lg font-bold tabular-nums" style={{ color: "var(--positive)" }}>
+                        {successRuns}
+                      </div>
+                    </div>
+                    <div
+                      className="rounded-xl border p-3.5"
+                      style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+                    >
+                      <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                        累計推播裝備數
+                      </div>
+                      <div className="mt-1 text-lg font-bold tabular-nums">{totalPushedItems}</div>
+                    </div>
+                    <div
+                      className="rounded-xl border p-3.5"
+                      style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+                    >
+                      <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                        無新貨／略過次數
+                      </div>
+                      <div className="mt-1 text-lg font-bold tabular-nums" style={{ color: "var(--text-secondary)" }}>
+                        {skippedRuns}
+                      </div>
+                    </div>
+                    <div
+                      className="rounded-xl border p-3.5"
+                      style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+                    >
+                      <div className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                        異常／警示次數
+                      </div>
+                      <div
+                        className="mt-1 text-lg font-bold tabular-nums"
+                        style={{ color: errorRuns > 0 ? "var(--negative)" : "var(--text-secondary)" }}
+                      >
+                        {errorRuns}
+                      </div>
+                    </div>
+                  </div>
+
+                  <section
+                    className="overflow-x-auto rounded-xl border"
+                    style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+                  >
+                    <div
+                      className="border-b px-4 py-2.5 font-bold"
+                      style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-subtle)" }}
+                    >
+                      最近 50 筆 Discord 推播與排程明細
+                    </div>
+                    {rows.length === 0 ? (
+                      <p className="p-6 text-center" style={{ color: "var(--text-secondary)" }}>
+                        尚無推播紀錄，待下次 2 分鐘排程或發送測試推送後即會顯示。
+                      </p>
+                    ) : (
+                      <table className="w-full text-left text-[11px]">
+                        <thead style={{ color: "var(--text-secondary)" }}>
+                          <tr className="border-b" style={{ borderColor: "var(--border)" }}>
+                            <th className="px-3 py-2">時間</th>
+                            <th className="px-3 py-2">類型</th>
+                            <th className="px-3 py-2">職業 / 部位</th>
+                            <th className="px-3 py-2">狀態</th>
+                            <th className="px-3 py-2 text-right">耗時</th>
+                            <th className="px-3 py-2">推播內容／說明</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {rows.map(({ log, view }) => {
+                            const badgeStyle =
+                              view.statusTone === "ok"
+                                ? { backgroundColor: "var(--positive-soft)", color: "var(--positive)" }
+                                : view.statusTone === "error"
+                                  ? { backgroundColor: "var(--negative-soft)", color: "var(--negative)" }
+                                  : view.statusTone === "warn"
+                                    ? { backgroundColor: "var(--accent-soft)", color: "var(--accent-text)" }
+                                    : { backgroundColor: "var(--bg-subtle)", color: "var(--text-secondary)" };
+                            return (
+                              <tr key={log.id} className="border-t align-top" style={{ borderColor: "var(--border)" }}>
+                                <td className="whitespace-nowrap px-3 py-2 tabular-nums" style={{ color: "var(--text-secondary)" }}>
+                                  {formatRelativeTime(log.ts)}
+                                </td>
+                                <td className="whitespace-nowrap px-3 py-2 font-medium">{view.kindLabel}</td>
+                                <td className="whitespace-nowrap px-3 py-2">{view.targetLabel}</td>
+                                <td className="whitespace-nowrap px-3 py-2">
+                                  <span
+                                    className="rounded px-1.5 py-0.5 text-[10px] font-bold"
+                                    style={badgeStyle}
+                                  >
+                                    {view.statusLabel}
+                                  </span>
+                                </td>
+                                <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">
+                                  {log.ms != null ? `${log.ms} ms` : "-"}
+                                </td>
+                                <td
+                                  className="max-w-[420px] truncate px-3 py-2"
+                                  style={{ color: "var(--text-secondary)" }}
+                                  title={view.summaryText}
+                                >
+                                  {view.summaryText}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    )}
+                  </section>
+                </>
+              );
+            })()}
+          </div>
         ) : (
           /* Tab 2: Chart-First Performance & Structured Logs */
           <div
@@ -805,7 +1099,8 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
                   <option value="api_proxy">API 代理回源 (api_proxy)</option>
                   <option value="api_spotlight">Spotlight 掃描</option>
                   <option value="api_benchmarks">30日均價查詢</option>
-                  <option value="cron_sync">5分鐘 Cron 排程</option>
+                  <option value="cron_sync">Cron 自動排程 (cron_sync)</option>
+                  <option value="discord_push_test">Discord 測試推送 (discord_push_test)</option>
                   <option value="cron_sync_fatal">Cron 嚴重錯誤</option>
                 </select>
               </div>

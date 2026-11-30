@@ -502,12 +502,19 @@ export type DiscordPushReason =
   | "watchlist_rate_limited"
   | "budget_exhausted";
 
+export interface DiscordPushedItemSummary {
+  name: string;
+  price: number;
+  reason: "new" | "price_drop" | "cooldown_elapsed";
+}
+
 export interface DiscordPushDiagnostic {
   reason: DiscordPushReason;
   jobId?: SpotlightJobId;
   slot?: SpotlightSlot;
   candidates?: number;
   error?: string;
+  pushedItems?: DiscordPushedItemSummary[];
 }
 
 export interface CronSyncSummary {
@@ -965,6 +972,11 @@ export async function runWatchlistSync(
                 jobId: nextPushTarget.jobId,
                 slot: nextPushTarget.slot,
                 candidates: deals.length,
+                pushedItems: deals.map((d) => ({
+                  name: resolveZhTwName(d.variant.nameKo),
+                  price: d.variant.minPrice,
+                  reason: d.reason,
+                })),
               };
               if (budget.canSpend(1)) {
                 budget.consume(1);

@@ -229,6 +229,7 @@ describe("Cron Worker runWatchlistSync & Discord Spotlight Push (TDD)", () => {
       jobId: "warrior",
       slot: "weapon",
       candidates: 1,
+      pushedItems: [{ name: "測試大劍", price: 50_000_000, reason: "new" }],
     });
     expect(resolveCronLogLevel(summary)).toBe("info");
 

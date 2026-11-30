@@ -81,7 +81,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env }) =>
     logFilters.push(`event=eq.${encodeURIComponent(rawEvent)}`);
   }
 
-  const [metricsRes, logsRes] = await Promise.all([
+  const [metricsRes, logsRes, pushLogsRes] = await Promise.all([
     supabaseFetch<{
       summary: ApiMetricsSummary;
       byRoute: ApiRouteMetric[];
@@ -89,6 +89,10 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env }) =>
       byLevel?: ApiLevelBreakdown;
     }>(env, "rpc/get_api_metrics_24h", { method: "POST", body: "{}" }),
     supabaseFetch<ApiLogEntry[]>(env, `api_logs?${logFilters.join("&")}`),
+    supabaseFetch<ApiLogEntry[]>(
+      env,
+      "api_logs?select=id,ts,source,level,event,route,status,cache,via_relay,ms,detail&event=in.(cron_sync,cron_sync_fatal,discord_push_test)&order=ts.desc&limit=50",
+    ),
   ]);
 
   if (!metricsRes.ok || !logsRes.ok) {
@@ -99,6 +103,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env }) =>
   }
 
   const logs = logsRes.data ?? [];
+  const pushLogs = pushLogsRes.ok ? (pushLogsRes.data ?? []) : [];
   const fallbackByLevel: ApiLevelBreakdown = logs.reduce(
     (acc, row) => {
       if (row.level === "error") acc.error += 1;
@@ -125,6 +130,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env }) =>
       hourly: metricsRes.data?.hourly ?? [],
       byLevel: metricsRes.data?.byLevel ?? fallbackByLevel,
       logs,
+      pushLogs,
     },
     200,
   );

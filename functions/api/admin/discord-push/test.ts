@@ -4,6 +4,7 @@ import {
 } from "../../../../shared/discordPush.ts";
 import { SPOTLIGHT_JOBS, isSpotlightJobId, type SpotlightJobId } from "../../../../shared/spotlight.ts";
 import { buildSignedTooltipUrl, type TooltipCardPayload } from "../../../../shared/tooltipCard.ts";
+import { emitLog } from "../../_lib/logger.ts";
 import {
   isSupabaseConfigured,
   privateJsonResponse,
@@ -82,7 +83,8 @@ function buildSampleTestTooltipPayload(jobId: SpotlightJobId): TooltipCardPayloa
   };
 }
 
-export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) => {
+export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, waitUntil }) => {
+  const startedAt = Date.now();
   try {
     if (!verifySameOrigin(request)) {
       return privateJsonResponse({ error: "Invalid request origin" }, 403);
@@ -178,6 +180,19 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
         console.error(
           `[discord-push/test] rejected redirect status=${discordRes.status} job=${jobId}`,
         );
+        emitLog(
+          "warn",
+          {
+            event: "discord_push_test",
+            route: "admin/discord-push/test",
+            status: 502,
+            ms: Date.now() - startedAt,
+            jobId,
+            reason: "discord_redirect_blocked",
+          },
+          env,
+          { waitUntil },
+        );
         return privateJsonResponse(
           {
             error: "Discord Webhook 回傳了非預期的重新導向，已基於安全考量中止發送。",
@@ -198,14 +213,29 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
       console.error(
         `[discord-push/test] fetch failed job=${jobId} timeout=${isTimeout}: ${redactErrorSummary(err)}`,
       );
+      const code = isTimeout ? "discord_timeout" : "discord_network_error";
+      const status = isTimeout ? 504 : 502;
+      emitLog(
+        "warn",
+        {
+          event: "discord_push_test",
+          route: "admin/discord-push/test",
+          status,
+          ms: Date.now() - startedAt,
+          jobId,
+          reason: code,
+        },
+        env,
+        { waitUntil },
+      );
       return privateJsonResponse(
         {
           error: isTimeout
             ? "連線至 Discord Webhook 逾時（超過 8 秒），請稍後再試。"
             : "無法連線至 Discord Webhook，請確認網址是否正確或稍後再試。",
-          code: isTimeout ? "discord_timeout" : "discord_network_error",
+          code,
         },
-        isTimeout ? 504 : 502,
+        status,
       );
     } finally {
       clearTimeout(timer);
@@ -221,6 +251,19 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
           body: JSON.stringify({ last_error: classified.codeKey }),
         },
       );
+      emitLog(
+        "warn",
+        {
+          event: "discord_push_test",
+          route: "admin/discord-push/test",
+          status: 400,
+          ms: Date.now() - startedAt,
+          jobId,
+          reason: classified.codeKey,
+        },
+        env,
+        { waitUntil },
+      );
       return privateJsonResponse({ error: classified.userMessageZh, code: classified.codeKey }, 400);
     }
 
@@ -231,6 +274,20 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env }) =
         method: "PATCH",
         body: JSON.stringify({ last_test_sent_at: nowIso, last_error: null }),
       },
+    );
+
+    emitLog(
+      "info",
+      {
+        event: "discord_push_test",
+        route: "admin/discord-push/test",
+        status: 200,
+        ms: Date.now() - startedAt,
+        jobId,
+        reason: "ok",
+      },
+      env,
+      { waitUntil },
     );
 
     return privateJsonResponse({ ok: true, sentAt: nowIso }, 200);

@@ -80,6 +80,7 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
       updated_at: null,
     };
     const jobRows = new Map<string, Record<string, unknown>>();
+    const postedApiLogs: Array<{ event?: string; detail?: Record<string, unknown> }> = [];
     let lastDiscordUrl = "";
     let lastDiscordBody: { embeds?: Array<{ image?: { url?: string } }> } | null = null;
 
@@ -157,6 +158,14 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
       }
 
       if (url.includes("/rest/v1/api_logs")) {
+        if (method === "POST") {
+          const rows = JSON.parse(String(init?.body ?? "[]")) as Array<{
+            event?: string;
+            detail?: Record<string, unknown>;
+          }>;
+          postedApiLogs.push(...rows);
+          return new Response(null, { status: 201 });
+        }
         return new Response(
           JSON.stringify([
             {
@@ -283,9 +292,11 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
     const metricsBody = (await metricsRes.json()) as {
       summary: { avg_ms: number; p95_ms: number };
       logs: unknown[];
+      pushLogs?: unknown[];
     };
     expect(metricsBody.summary.avg_ms).toBe(145);
     expect(metricsBody.logs).toHaveLength(1);
+    expect(Array.isArray(metricsBody.pushLogs)).toBe(true);
 
     // 4. PUT discord-push stores per-job webhook & never leaks plaintext in GET
     const putRes = await adminPushPut(
@@ -328,6 +339,7 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
     expect(parsedDiscordBody?.embeds?.[0]?.image?.url).toMatch(
       /^https:\/\/pums\.pages\.dev\/api\/card\/tooltip\?d=.+&s=[A-Za-z0-9_-]{22}$/,
     );
+    expect(postedApiLogs.some((r) => r.event === "discord_push_test")).toBe(true);
 
     // 6. Logout revokes session server-side
     const logoutRes = await adminLogout(

@@ -316,6 +316,7 @@ export interface AdminMetricsResponse {
   hourly: ApiHourlyBucket[];
   byLevel: ApiLevelBreakdown;
   logs: ApiLogEntry[];
+  pushLogs?: ApiLogEntry[];
 }
 
 export async function fetchAdminMe(): Promise<AdminAuthStatus> {
