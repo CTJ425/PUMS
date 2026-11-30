@@ -7,6 +7,7 @@ import {
 import { canonicalizeItemKey } from "../../shared/itemKey.ts";
 import { toEpochMs } from "../../shared/marketMath.ts";
 import type { SelectedOptionFilter } from "../../shared/optionCodes.ts";
+import { SPOTLIGHT_JOBS, type SpotlightJobId } from "../../shared/spotlight.ts";
 import type { CategoryNode, GroupedItem, MarketStatus } from "../../shared/types.ts";
 import { fetchCategories, fetchGroupedItems, fetchMarketStatus } from "../lib/api.ts";
 import type { BilingualDictionary } from "../lib/dictionary.ts";
@@ -50,6 +51,7 @@ function isAbortError(err: unknown): boolean {
 
 export interface InitialMarketSearchState {
   category?: string | null;
+  job?: SpotlightJobId | null;
   query?: string;
   options?: SelectedOptionFilter[];
 }
@@ -63,6 +65,9 @@ export function useMarketSearch(
   const [categories, setCategories] = useState<CategoryNode[]>(FALLBACK_CATEGORY_TREE);
   const [selectedCategory, setSelectedCategory] = useState<string | null>(
     () => initial?.category ?? null,
+  );
+  const [selectedJob, setSelectedJob] = useState<SpotlightJobId | null>(
+    () => initial?.job ?? null,
   );
   const [queryText, setQueryText] = useState(() => initial?.query ?? "");
   const [pickedKoName, setPickedKoName] = useState<string | null>(null);
@@ -104,7 +109,11 @@ export function useMarketSearch(
     itemSubType,
     requiresSubtype,
     supportsOptionFilters,
+    supportsJobFilter,
   } = categoryParams;
+
+  const effectiveJobId = supportsJobFilter ? selectedJob : null;
+  const upstreamJob = effectiveJobId ? SPOTLIGHT_JOBS[effectiveJobId].upstreamJob : undefined;
 
   const searchResolution = useMemo(() => {
     if (pickedKoName) {
@@ -166,6 +175,7 @@ export function useMarketSearch(
               c: itemCategory ?? "",
               m: itemMainType ?? "",
               s: itemSubType ?? "",
+              j: upstreamJob ?? "",
               n: apiName ?? "",
               o: effectiveOptions,
             })
@@ -219,6 +229,7 @@ export function useMarketSearch(
                     itemMainType,
                     itemSubType,
                     itemName: cand.koName,
+                    job: upstreamJob,
                     size: 10,
                     options: effectiveOptions,
                   },
@@ -259,6 +270,7 @@ export function useMarketSearch(
             itemMainType,
             itemSubType,
             itemName: apiName,
+            job: upstreamJob,
             size: pageSize,
             options: effectiveOptions,
           },
@@ -305,6 +317,7 @@ export function useMarketSearch(
       requiresSubtype,
       searchResolution.candidates,
       submittedMultiSearch,
+      upstreamJob,
     ],
   );
 
@@ -330,6 +343,7 @@ export function useMarketSearch(
           itemMainType: categoryParams.itemMainType,
           itemSubType: categoryParams.itemSubType,
           itemName: searchResolution.mode === "direct" ? searchResolution.apiName : undefined,
+          job: upstreamJob,
           cursor: nextCursor,
           size: pageSize,
           options: effectiveOptions,
@@ -368,7 +382,7 @@ export function useMarketSearch(
         setLoadingMore(false);
       }
     }
-  }, [categoryParams, effectiveOptions, hasNext, loadingMore, nextCursor, pageSize, searchResolution]);
+  }, [categoryParams, effectiveOptions, hasNext, loadingMore, nextCursor, pageSize, searchResolution, upstreamJob]);
 
   const sortedItems = useMemo(() => {
     const factor = sortDir === "ascending" ? 1 : -1;
@@ -388,6 +402,20 @@ export function useMarketSearch(
     setSelectedCategory(val);
     setOptionFilters([]);
     setSubmittedMultiSearch(false);
+    setItems([]);
+    setHasNext(false);
+    setNextCursor(null);
+  }, []);
+
+  const selectJob = useCallback((val: SpotlightJobId | null) => {
+    setSelectedJob(val);
+    // Avoid silent 0-result conflict with advanced option 11307 (要求職業)
+    if (val !== null) {
+      setOptionFilters((prev) => {
+        const next = prev.filter((f) => f.code !== 11307);
+        return next.length === prev.length ? prev : next;
+      });
+    }
     setItems([]);
     setHasNext(false);
     setNextCursor(null);
@@ -416,6 +444,9 @@ export function useMarketSearch(
     categories,
     selectedCategory,
     selectCategory,
+    selectedJob,
+    effectiveJobId,
+    selectJob,
     categoryParams,
     queryText,
     updateQueryText,

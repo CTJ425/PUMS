@@ -7,6 +7,11 @@ import {
   hasAllStatConflict,
   type SelectedOptionFilter,
 } from "../../shared/optionCodes.ts";
+import {
+  SPOTLIGHT_JOBS,
+  SPOTLIGHT_JOB_ORDER,
+  type SpotlightJobId,
+} from "../../shared/spotlight.ts";
 import type { CategoryNode } from "../../shared/types.ts";
 
 const POTENTIAL_GRADE_CODE = 20301;
@@ -37,6 +42,9 @@ interface CategorySidebarProps {
   categories: CategoryNode[];
   selectedCategory: string | null;
   onSelectCategory: (val: string | null) => void;
+  selectedJob: SpotlightJobId | null;
+  supportsJobFilter: boolean;
+  onSelectJob: (val: SpotlightJobId | null) => void;
   supportsOptionFilters: boolean;
   optionFilters: SelectedOptionFilter[];
   onChangeOptionFilters: (
@@ -51,6 +59,9 @@ export function CategorySidebar({
   categories,
   selectedCategory,
   onSelectCategory,
+  selectedJob,
+  supportsJobFilter,
+  onSelectJob,
   supportsOptionFilters,
   optionFilters,
   onChangeOptionFilters,
@@ -340,6 +351,64 @@ export function CategorySidebar({
         borderColor: "var(--border)",
       }}
     >
+      {/* Section 0: Job Filter Pills */}
+      <section
+        className="shrink-0 border-b px-3.5 py-2.5"
+        style={{ borderColor: "var(--border)" }}
+        aria-label="職業篩選"
+      >
+        <div className="mb-1.5 flex items-center justify-between">
+          <h2 className="text-xs font-bold tracking-wide" style={{ color: "var(--text-primary)" }}>
+            職業篩選
+          </h2>
+          {!supportsJobFilter && (
+            <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+              非裝備不適用
+            </span>
+          )}
+        </div>
+        <div
+          className={`grid grid-cols-3 gap-1 ${!supportsJobFilter ? "opacity-50" : ""}`}
+          role="group"
+          aria-label="選擇職業"
+        >
+          <button
+            type="button"
+            disabled={!supportsJobFilter}
+            aria-pressed={selectedJob === null}
+            onClick={() => onSelectJob(null)}
+            className="rounded-md border px-1.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed"
+            style={{
+              borderColor: selectedJob === null ? "var(--accent)" : "var(--border)",
+              backgroundColor: selectedJob === null ? "var(--accent-soft)" : "var(--bg-canvas)",
+              color: selectedJob === null ? "var(--accent-text)" : "var(--text-secondary)",
+            }}
+          >
+            全部
+          </button>
+          {SPOTLIGHT_JOB_ORDER.map((jobId) => {
+            const active = selectedJob === jobId;
+            return (
+              <button
+                key={jobId}
+                type="button"
+                disabled={!supportsJobFilter}
+                aria-pressed={active}
+                onClick={() => onSelectJob(active ? null : jobId)}
+                className="rounded-md border px-1.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed"
+                style={{
+                  borderColor: active ? "var(--accent)" : "var(--border)",
+                  backgroundColor: active ? "var(--accent-soft)" : "var(--bg-canvas)",
+                  color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                }}
+              >
+                {SPOTLIGHT_JOBS[jobId].labelZh}
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
       {/* Section 1: Category Tree */}
       <section className="flex min-h-0 flex-1 flex-col p-3.5">
         <div className="mb-2 flex items-center justify-between">

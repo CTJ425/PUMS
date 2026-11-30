@@ -276,6 +276,7 @@ export interface ResolvedCategoryParams {
   itemSubType?: string;
   requiresSubtype: boolean;
   supportsOptionFilters: boolean;
+  supportsJobFilter: boolean;
 }
 
 /** Matches upstream Rt/dt/xt/Ft category-to-API param mapping in Marketplace-B4yHaBO4.js. */
@@ -284,17 +285,18 @@ export function resolveCategoryApiParams(
   selectedValue: string | null,
 ): ResolvedCategoryParams {
   if (!selectedValue) {
-    return { requiresSubtype: false, supportsOptionFilters: false };
+    return { requiresSubtype: false, supportsOptionFilters: false, supportsJobFilter: true };
   }
   const path = findCategoryPath(tree, selectedValue);
   if (!path || path.length === 0) {
-    return { requiresSubtype: false, supportsOptionFilters: false };
+    return { requiresSubtype: false, supportsOptionFilters: false, supportsJobFilter: true };
   }
   const [root, second, third] = path;
   const leaf = path[path.length - 1];
   const isNonEquip = NON_EQUIP_ROOTS.has(root.value);
   const requiresSubtype = root.value === "EQUIPMENT" && path.length === 1;
   const supportsOptionFilters = root.value === "EQUIPMENT" && path.length >= 2;
+  const supportsJobFilter = !isNonEquip;
 
   const itemCategory = leaf.apiCategory;
   const itemMainType =
@@ -319,5 +321,6 @@ export function resolveCategoryApiParams(
     itemSubType,
     requiresSubtype,
     supportsOptionFilters,
+    supportsJobFilter,
   };
 }

@@ -119,6 +119,7 @@ export interface GroupedSearchParams {
   itemMainType?: string;
   itemSubType?: string;
   itemName?: string;
+  job?: string;
   cursor?: string;
   size?: number;
   options?: SelectedOptionFilter[];
@@ -133,6 +134,7 @@ export async function fetchGroupedItems(
   if (params.itemMainType) qs.set("itemMainType", params.itemMainType);
   if (params.itemSubType) qs.set("itemSubType", params.itemSubType);
   if (params.itemName) qs.set("itemName", params.itemName);
+  if (params.job) qs.set("job", params.job);
   if (params.cursor) qs.set("cursor", params.cursor);
   qs.set("size", String(params.size ?? 20));
   const optionQuery = params.options ? serializeOptionQuery(params.options) : undefined;

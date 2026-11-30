@@ -2,6 +2,7 @@ import { normalizeExtra } from "../../../shared/extraKeys.ts";
 import { canonicalizeItemKey } from "../../../shared/itemKey.ts";
 import { computePeriodAvgMedian } from "../../../shared/marketMath.ts";
 import type { TimeseriesResponse, UpstreamEnvelope } from "../../../shared/types.ts";
+import { emitLog } from "./logger.ts";
 import { upsertBenchmarkCacheBatch } from "./supabaseCache.ts";
 
 export interface PagesEnv {
@@ -124,6 +125,15 @@ export function jsonResponse(body: unknown, status = 200, cacheSeconds = 0): Res
 
 const MAX_PROXY_PARAM_LENGTH = 256;
 const MAX_COMPLEX_EXTRA_LENGTH = 2048;
+const ALLOWED_UPSTREAM_JOBS = new Set([
+  "Warrior",
+  "Magician",
+  "Archer",
+  "Thief",
+  "Pirate",
+  "Common",
+  "Beginner",
+]);
 
 function buildCanonicalUpstreamUrl(
   route: RouteRule,
@@ -155,6 +165,10 @@ function buildCanonicalUpstreamUrl(
       const n = Number(val);
       const validDays = n === 30 || n === 90 ? n : 7;
       clean.set("days", String(validDays));
+    } else if (key === "job") {
+      if (ALLOWED_UPSTREAM_JOBS.has(val)) {
+        clean.set("job", val);
+      }
     } else {
       clean.set(key, val);
     }
@@ -572,6 +586,7 @@ export async function handleMarketProxy(
   env: PagesEnv,
   ctx: WaitUntilContext,
 ): Promise<Response> {
+  const startedAt = Date.now();
   if (request.method !== "GET") {
     return jsonResponse({ error: "Method not allowed" }, 405);
   }
@@ -580,6 +595,7 @@ export async function handleMarketProxy(
     return jsonResponse({ error: "Unknown market endpoint" }, 404);
   }
 
+  const routeName = `market/${subPath}`;
   const reqUrl = new URL(request.url);
   const upstreamUrl = buildCanonicalUpstreamUrl(route, reqUrl.searchParams);
   const canonicalSearch = new URL(upstreamUrl).search;
@@ -601,6 +617,13 @@ export async function handleMarketProxy(
       const hitText = await hit.text();
 
       if (ageMs < route.ttlSeconds * 1000) {
+        emitLog("info", {
+          event: "api_proxy",
+          route: routeName,
+          cache: "EDGE-HIT",
+          status: 200,
+          ms: Date.now() - startedAt,
+        });
         return new Response(hitText, {
           status: 200,
           headers: {
@@ -615,10 +638,21 @@ export async function handleMarketProxy(
       const circuitOpen = isUpstreamCircuitOpen("background");
       if (!circuitOpen && !revalidatingKeys.has(edgeCacheUrl)) {
         revalidatingKeys.add(edgeCacheUrl);
+        const swrStart = Date.now();
         ctx.waitUntil(
           fetchUpstreamJson(upstreamUrl, { retries: 0, env, circuitScope: "background" })
             .then(async (fresh) => {
-              if (!fresh.ok) return;
+              if (!fresh.ok) {
+                emitLog("warn", {
+                  event: "swr_refresh",
+                  route: routeName,
+                  status: fresh.status,
+                  reason: fresh.reason,
+                  viaRelay: fresh.viaRelay,
+                  ms: Date.now() - swrStart,
+                });
+                return;
+              }
               const nowMs = Date.now();
               await cache
                 .put(edgeCacheKey, buildEdgeCacheResponse(fresh.text, route, nowMs, "EDGE-CACHE"))
@@ -629,6 +663,13 @@ export async function handleMarketProxy(
                 }).catch(() => {});
               }
               maybeFeedBenchmarkCacheFromTimeseries(subPath, upstreamUrl, fresh.parsed, env, ctx);
+              emitLog("info", {
+                event: "swr_refresh",
+                route: routeName,
+                status: 200,
+                viaRelay: fresh.viaRelay,
+                ms: Date.now() - swrStart,
+              });
             })
             .catch(() => {})
             .finally(() => {
@@ -637,12 +678,20 @@ export async function handleMarketProxy(
         );
       }
 
+      const staleTag = circuitOpen ? "STALE-CIRCUIT-OPEN" : "STALE-REVALIDATING";
+      emitLog("info", {
+        event: "api_proxy",
+        route: routeName,
+        cache: staleTag,
+        status: 200,
+        ms: Date.now() - startedAt,
+      });
       return new Response(hitText, {
         status: 200,
         headers: {
           "Content-Type": "application/json; charset=utf-8",
           "Cache-Control": "no-store",
-          "X-Proxy-Cache": circuitOpen ? "STALE-CIRCUIT-OPEN" : "STALE-REVALIDATING",
+          "X-Proxy-Cache": staleTag,
         },
       });
     }
@@ -659,6 +708,13 @@ export async function handleMarketProxy(
             .catch(() => {}),
         );
       }
+      emitLog("info", {
+        event: "api_proxy",
+        route: routeName,
+        cache: "KV-HIT",
+        status: 200,
+        ms: Date.now() - startedAt,
+      });
       return new Response(cachedText, {
         status: 200,
         headers: {
@@ -683,6 +739,13 @@ export async function handleMarketProxy(
     signal: request.signal,
   });
   if (request.signal.aborted || upstream.status === 499) {
+    emitLog("info", {
+      event: "api_proxy",
+      route: routeName,
+      cache: "ABORTED",
+      status: 499,
+      ms: Date.now() - startedAt,
+    });
     return jsonResponse({ error: "Request aborted", reason: "aborted" }, 499);
   }
   if (!upstream.ok) {
@@ -694,6 +757,16 @@ export async function handleMarketProxy(
           : upstream.status === 400
             ? 400
             : 502;
+    emitLog(httpStatus >= 500 ? "error" : "warn", {
+      event: "api_proxy",
+      route: routeName,
+      cache: "ERROR",
+      status: httpStatus,
+      reason: upstream.reason ?? "upstream_error",
+      upstreamStatus: upstream.status,
+      viaRelay: Boolean(upstream.viaRelay),
+      ms: Date.now() - startedAt,
+    });
     return jsonResponse(
       {
         error: "Upstream marketplace request failed",
@@ -706,12 +779,21 @@ export async function handleMarketProxy(
   }
 
   const nowMs = Date.now();
+  const missTag = upstream.viaRelay ? "RELAY-MISS" : "MISS";
+  emitLog("info", {
+    event: "api_proxy",
+    route: routeName,
+    cache: missTag,
+    status: 200,
+    viaRelay: Boolean(upstream.viaRelay),
+    ms: nowMs - startedAt,
+  });
   const response = new Response(upstream.text, {
     status: 200,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "Cache-Control": `public, max-age=${route.ttlSeconds}`,
-      "X-Proxy-Cache": upstream.viaRelay ? "RELAY-MISS" : "MISS",
+      "X-Proxy-Cache": missTag,
     },
   });
 

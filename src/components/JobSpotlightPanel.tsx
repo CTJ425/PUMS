@@ -23,7 +23,9 @@ import {
   SPOTLIGHT_JOB_ORDER,
   SPOTLIGHT_STAT_OP_ORDER,
   SPOTLIGHT_STAT_OP_SYMBOLS,
-  clampStatPct,
+  buildSpotlightScopeKey,
+  clampSpotlightThreshold,
+  maxSpotlightThreshold,
   type SpotlightJobId,
   type SpotlightResponse,
   type SpotlightSlot,
@@ -46,6 +48,8 @@ export type SpotlightSortCol = "minPrice" | "numericMetric" | "onSaleCount";
 export type SpotlightSortDir = "ascending" | "descending";
 
 const STAT_PRESETS = [9, 12, 15, 18] as const;
+const PHYS_WEAPON_PRESETS = [24, 28, 32, 36] as const;
+const MAGE_WEAPON_PRESETS = [6, 10, 12, 15] as const;
 
 interface JobSpotlightPanelProps {
   job: SpotlightJobId;
@@ -97,7 +101,7 @@ function spotlightClientKey(
   statOp: SpotlightStatOp,
   statPct: number,
 ): string {
-  return slot === "weapon" ? `${job}:weapon` : `${job}:${slot}:${statOp}:${statPct}`;
+  return buildSpotlightScopeKey(job, slot, statOp, statPct);
 }
 
 function getClientSpotlightCache(key: string): SpotlightResponse | null {
@@ -246,7 +250,7 @@ export function JobSpotlightPanel({
 
   const commitPctInput = (e?: FormEvent) => {
     e?.preventDefault();
-    const clamped = clampStatPct(pctInput, statPct);
+    const clamped = clampSpotlightThreshold(pctInput, job, slot);
     setPctInput(String(clamped));
     if (clamped !== statPct) {
       onStatPctChange(clamped);
@@ -254,16 +258,21 @@ export function JobSpotlightPanel({
   };
 
   const jobCfg = SPOTLIGHT_JOBS[job];
+  const isMageWeapon = slot === "weapon" && job === "magician";
+  const opSym = SPOTLIGHT_STAT_OP_SYMBOLS[statOp];
   const ruleText =
     slot === "weapon"
-      ? jobCfg.weaponRuleLabel
-      : `${jobCfg.stats.map((s) => s.statLabel).join(" / ")} % ${SPOTLIGHT_STAT_OP_SYMBOLS[statOp]} ${statPct}%`;
+      ? isMageWeapon
+        ? `稀有 / 罕見・潛能魔攻 % ${opSym} ${statPct}%`
+        : `稀有 / 罕見・潛能物攻 ${opSym} ${statPct}`
+      : `${jobCfg.stats.map((s) => s.statLabel).join(" / ")} % ${opSym} ${statPct}%`;
 
   const activeData =
     data &&
     data.job === job &&
     data.slot === slot &&
-    (slot === "weapon" || (data.statOp === statOp && data.statPct === statPct))
+    data.statOp === statOp &&
+    data.statPct === statPct
       ? data
       : null;
   const isWaitingForCurrent = loading || (!activeData && !error);
@@ -557,6 +566,101 @@ export function JobSpotlightPanel({
             </span>
           </div>
 
+          {slot === "weapon" && (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2"
+              style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className="rounded px-1.5 py-0.5 text-[11px] font-semibold"
+                  style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-text)" }}
+                >
+                  稀有 / 罕見
+                </span>
+                <span className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
+                  {isMageWeapon ? "潛能魔攻 % 總和" : "潛能物攻總和"}
+                </span>
+
+                <div className="flex items-center gap-0.5" role="group" aria-label="武器條件比較運算子">
+                  {SPOTLIGHT_STAT_OP_ORDER.map((op) => (
+                    <button
+                      key={op}
+                      type="button"
+                      aria-pressed={statOp === op}
+                      aria-label={`武器條件 ${SPOTLIGHT_STAT_OP_SYMBOLS[op]}`}
+                      onClick={() => onStatOpChange(op)}
+                      className="min-w-7 rounded border px-2 py-0.5 text-xs font-semibold"
+                      style={{
+                        borderColor: statOp === op ? "var(--accent)" : "var(--border)",
+                        backgroundColor:
+                          statOp === op ? "var(--accent-soft)" : "var(--bg-surface)",
+                        color: statOp === op ? "var(--accent-text)" : "var(--text-primary)",
+                      }}
+                    >
+                      {SPOTLIGHT_STAT_OP_SYMBOLS[op]}
+                    </button>
+                  ))}
+                </div>
+
+                <form onSubmit={commitPctInput} className="inline-flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={statOp === "lt" ? 2 : 1}
+                    max={maxSpotlightThreshold(job, "weapon")}
+                    value={pctInput}
+                    onChange={(e) => setPctInput(e.target.value)}
+                    onBlur={() => commitPctInput()}
+                    aria-label={isMageWeapon ? "潛能魔攻百分比門檻" : "潛能物攻數值門檻"}
+                    className="tabular-nums w-16 rounded border px-2 py-0.5 text-xs font-semibold"
+                    style={{
+                      borderColor: "var(--border)",
+                      backgroundColor: "var(--bg-surface)",
+                      color: "var(--text-primary)",
+                    }}
+                  />
+                  <span className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                    {isMageWeapon ? "%" : "物攻"}
+                  </span>
+                  <button
+                    type="submit"
+                    className="rounded border px-2 py-0.5 text-[11px] font-semibold hover:bg-[var(--bg-subtle)]"
+                    style={{
+                      borderColor: "var(--border)",
+                      backgroundColor: "var(--bg-surface)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    套用
+                  </button>
+                </form>
+              </div>
+
+              <div className="flex items-center gap-1" role="group" aria-label="武器快速門檻">
+                {(isMageWeapon ? MAGE_WEAPON_PRESETS : PHYS_WEAPON_PRESETS).map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    aria-pressed={statPct === preset}
+                    onClick={() => {
+                      setPctInput(String(preset));
+                      onStatPctChange(preset);
+                    }}
+                    className="tabular-nums rounded border px-2 py-0.5 text-[11px] font-medium"
+                    style={{
+                      borderColor: statPct === preset ? "var(--accent)" : "var(--border)",
+                      color: statPct === preset ? "var(--accent-text)" : "var(--text-secondary)",
+                      backgroundColor:
+                        statPct === preset ? "var(--accent-soft)" : "var(--bg-surface)",
+                    }}
+                  >
+                    {isMageWeapon ? `${preset}%` : `+${preset}`}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Sort Strip */}
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="排序欄位">
@@ -620,7 +724,7 @@ export function JobSpotlightPanel({
           }}
           role="status"
         >
-          提醒：符合條件裝備較多（已優先掃描前 {activeData.candidatesScanned} 款最低價款式），較高價款式可能未全部列入，建議調整主屬%條件縮小範圍。
+          提醒：符合條件裝備較多（已優先掃描前 {activeData.candidatesScanned} 款最低價款式），較高價款式可能未全部列入，建議提高篩選門檻縮小範圍。
         </div>
       )}
 

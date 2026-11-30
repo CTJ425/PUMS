@@ -1,8 +1,9 @@
 import { canonicalizeItemKey } from "../../../shared/itemKey.ts";
 import {
-  ARMOUR_MAIN_STAT_PCT_MIN,
   SPOTLIGHT_JOBS,
-  clampStatPct,
+  buildSpotlightScopeKey,
+  clampSpotlightThreshold,
+  defaultSpotlightThreshold,
   evaluateSpotlightVariant,
   filterSpotlightSuperset,
   isSpotlightJobId,
@@ -17,6 +18,7 @@ import {
 } from "../../../shared/spotlight.ts";
 import type { GroupedItem, PagedResponse } from "../../../shared/types.ts";
 import { runWithConcurrency } from "../_lib/concurrency.ts";
+import { emitLog } from "../_lib/logger.ts";
 import { getSpotlightSnapshotsBatch, upsertSpotlightSnapshot } from "../_lib/supabaseCache.ts";
 import {
   UPSTREAM_BASE,
@@ -54,15 +56,6 @@ interface CandidateEntry {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function buildScopeKey(
-  job: SpotlightJobId,
-  slot: SpotlightSlot,
-  statOp: SpotlightStatOp,
-  statPct: number,
-): string {
-  return slot === "weapon" ? `${job}:weapon` : `${job}:${slot}:${statOp}:${statPct}`;
-}
-
 function buildEdgeCacheKey(
   origin: string,
   job: SpotlightJobId,
@@ -70,10 +63,7 @@ function buildEdgeCacheKey(
   statOp: SpotlightStatOp,
   statPct: number,
 ): Request {
-  const path =
-    slot === "weapon"
-      ? `/api/market/spotlight?job=${job}&slot=weapon`
-      : `/api/market/spotlight?job=${job}&slot=${slot}&statOp=${statOp}&statPct=${statPct}`;
+  const path = `/api/market/spotlight?job=${job}&slot=${slot}&statOp=${statOp}&statPct=${statPct}`;
   return new Request(new URL(path, origin).toString(), { method: "GET" });
 }
 
@@ -97,8 +87,10 @@ function buildGroupedQueries(
   statPct: number,
 ): GroupedQuerySpec[] {
   if (slot === "weapon") {
-    const option = job === "magician" ? "20112:1:,20301:2:3" : "20011:28:,20301:2:3";
-    return [{ itemCategory: "EQUIPMENT_WEAPON", option }];
+    const optionCode = job === "magician" ? "20112" : "20011";
+    const range = buildStatOptionRange(optionCode, statOp, statPct);
+    if (!range) return [];
+    return [{ itemCategory: "EQUIPMENT_WEAPON", option: `${range},20301:2:3` }];
   }
 
   const queries: GroupedQuerySpec[] = [];
@@ -366,12 +358,13 @@ function scheduleBackgroundSpotlightRefresh(params: {
   const { job, slot, statOp, statPct, origin, env, ctx, cache } = params;
   if (isUpstreamCircuitOpen("background")) return;
 
-  const targetScope = buildScopeKey(job, slot, statOp, statPct);
+  const targetScope = buildSpotlightScopeKey(job, slot, statOp, statPct);
   const now = Date.now();
   const lockExpiry = revalidatingScopes.get(targetScope) ?? 0;
   if (now < lockExpiry) return;
 
   revalidatingScopes.set(targetScope, now + REVALIDATE_LOCK_MS);
+  const swrStart = Date.now();
   ctx.waitUntil(
     runLiveSpotlightScan({
       job,
@@ -383,13 +376,31 @@ function scheduleBackgroundSpotlightRefresh(params: {
       circuitScope: "background",
     })
       .then(async (result) => {
-        if (!result.body || result.aborted) return;
+        if (!result.body || result.aborted) {
+          emitLog("warn", {
+            event: "spotlight_swr_refresh",
+            route: "market/spotlight",
+            scopeKey: targetScope,
+            status: result.rateLimitedStatus ?? 502,
+            aborted: result.aborted,
+            ms: Date.now() - swrStart,
+          });
+          return;
+        }
         const jsonText = JSON.stringify(result.body);
         await upsertSpotlightSnapshot(env, targetScope, result.body).catch(() => {});
         if (cache) {
           const targetEdgeKey = buildEdgeCacheKey(origin, job, slot, statOp, statPct);
           await cache.put(targetEdgeKey, buildEdgePayload(jsonText)).catch(() => {});
         }
+        emitLog("info", {
+          event: "spotlight_swr_refresh",
+          route: "market/spotlight",
+          scopeKey: targetScope,
+          status: 200,
+          matches: result.body.totalMatches,
+          ms: Date.now() - swrStart,
+        });
       })
       .catch(() => {})
       .finally(() => {
@@ -399,6 +410,7 @@ function scheduleBackgroundSpotlightRefresh(params: {
 }
 
 export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
+  const startedAt = Date.now();
   const { request, env } = context;
   const ctx: WaitUntilContext = context;
   const reqUrl = new URL(request.url);
@@ -420,9 +432,10 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
   const job: SpotlightJobId = rawJob;
   const slot: SpotlightSlot = rawSlot;
   const statOp: SpotlightStatOp = rawStatOp;
-  const statPct = clampStatPct(rawStatPct ?? ARMOUR_MAIN_STAT_PCT_MIN);
-  const scopeKey = buildScopeKey(job, slot, statOp, statPct);
-  const defaultSupersetScope = `${job}:armour_accessory:gte:${ARMOUR_MAIN_STAT_PCT_MIN}`;
+  const defaultVal = defaultSpotlightThreshold(job, slot);
+  const statPct = clampSpotlightThreshold(rawStatPct ?? defaultVal, job, slot);
+  const scopeKey = buildSpotlightScopeKey(job, slot, statOp, statPct);
+  const defaultSupersetScope = buildSpotlightScopeKey(job, slot, "gte", defaultVal);
 
   const cache = (caches as unknown as { default?: Cache }).default;
   const edgeCacheKey = buildEdgeCacheKey(reqUrl.origin, job, slot, statOp, statPct);
@@ -437,6 +450,15 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
       if (parsed) {
         const ts = Date.parse(parsed.fetchedAt);
         if (Number.isFinite(ts) && isFreshMs(ts)) {
+          emitLog("info", {
+            event: "api_spotlight",
+            route: "market/spotlight",
+            scopeKey,
+            cache: "EDGE-HIT",
+            status: 200,
+            matches: parsed.totalMatches,
+            ms: Date.now() - startedAt,
+          });
           return new Response(hitText!, {
             status: 200,
             headers: {
@@ -451,11 +473,9 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
     }
   }
 
-  // 2. L2 Supabase shared cache — single batch read (1 key for weapon/default, 2 keys for custom armour)
+  // 2. L2 Supabase shared cache — single batch read (1 key for default, 2 keys for custom threshold)
   const keysToFetch =
-    slot === "armour_accessory" && scopeKey !== defaultSupersetScope
-      ? [scopeKey, defaultSupersetScope]
-      : [scopeKey];
+    scopeKey !== defaultSupersetScope ? [scopeKey, defaultSupersetScope] : [scopeKey];
   const dbSnapshots = await getSpotlightSnapshotsBatch(env, keysToFetch);
   const exactSnap = dbSnapshots.get(scopeKey) ?? null;
 
@@ -465,6 +485,15 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
       if (cache) {
         ctx.waitUntil(cache.put(edgeCacheKey, buildEdgePayload(jsonText)).catch(() => {}));
       }
+      emitLog("info", {
+        event: "api_spotlight",
+        route: "market/spotlight",
+        scopeKey,
+        cache: "SUPABASE-HIT",
+        status: 200,
+        matches: exactSnap.payload.totalMatches,
+        ms: Date.now() - startedAt,
+      });
       return new Response(jsonText, {
         status: 200,
         headers: {
@@ -487,6 +516,15 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
         ctx,
         cache,
       });
+      emitLog("info", {
+        event: "api_spotlight",
+        route: "market/spotlight",
+        scopeKey,
+        cache: "SUPABASE-SWR",
+        status: 200,
+        matches: exactSnap.payload.totalMatches,
+        ms: Date.now() - startedAt,
+      });
       return new Response(jsonText, {
         status: 200,
         headers: {
@@ -499,8 +537,8 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
     staleFallback = exactSnap.payload;
   }
 
-  // 3. TRIZ Superset in-memory filter (from the same single batch DB query!)
-  if (slot === "armour_accessory" && scopeKey !== defaultSupersetScope) {
+  // 3. TRIZ Superset in-memory filter (for BOTH weapon & armour_accessory!)
+  if (scopeKey !== defaultSupersetScope) {
     const baseSnap = dbSnapshots.get(defaultSupersetScope) ?? null;
     if (baseSnap) {
       const filtered = filterSpotlightSuperset(baseSnap.payload, statOp, statPct);
@@ -510,6 +548,15 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
           if (cache) {
             ctx.waitUntil(cache.put(edgeCacheKey, buildEdgePayload(filteredText)).catch(() => {}));
           }
+          emitLog("info", {
+            event: "api_spotlight",
+            route: "market/spotlight",
+            scopeKey,
+            cache: "SUPERSET-HIT",
+            status: 200,
+            matches: filtered.totalMatches,
+            ms: Date.now() - startedAt,
+          });
           return new Response(filteredText, {
             status: 200,
             headers: {
@@ -523,13 +570,22 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
         if (isWithinSwrWindowMs(baseSnap.fetchedAtMs)) {
           scheduleBackgroundSpotlightRefresh({
             job,
-            slot: "armour_accessory",
+            slot,
             statOp: "gte",
-            statPct: ARMOUR_MAIN_STAT_PCT_MIN,
+            statPct: defaultVal,
             origin: reqUrl.origin,
             env,
             ctx,
             cache,
+          });
+          emitLog("info", {
+            event: "api_spotlight",
+            route: "market/spotlight",
+            scopeKey,
+            cache: "SUPERSET-SWR",
+            status: 200,
+            matches: filtered.totalMatches,
+            ms: Date.now() - startedAt,
           });
           return new Response(filteredText, {
             status: 200,
@@ -562,22 +618,60 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
 
   if (!scan.body) {
     if (staleFallback) {
+      emitLog("warn", {
+        event: "api_spotlight",
+        route: "market/spotlight",
+        scopeKey,
+        cache: "STALE-ON-ERROR",
+        status: 200,
+        upstreamStatus: scan.rateLimitedStatus ?? 429,
+        ms: Date.now() - startedAt,
+      });
       return buildStaleResponse(staleFallback);
     }
+    const errStatus = scan.rateLimitedStatus === 429 ? 429 : 502;
+    emitLog(errStatus >= 500 ? "error" : "warn", {
+      event: "api_spotlight",
+      route: "market/spotlight",
+      scopeKey,
+      cache: "ERROR",
+      status: errStatus,
+      upstreamStatus: scan.rateLimitedStatus ?? 429,
+      ms: Date.now() - startedAt,
+    });
     return jsonResponse(
       {
         error: "官方交易所查詢較頻繁，請稍候幾秒後點擊「重新掃描」。",
         upstreamStatus: scan.rateLimitedStatus ?? 429,
       },
-      scan.rateLimitedStatus === 429 ? 429 : 502,
+      errStatus,
     );
   }
 
   if (scan.aborted && staleFallback && staleFallback.variants.length > scan.body.variants.length) {
+    emitLog("warn", {
+      event: "api_spotlight",
+      route: "market/spotlight",
+      scopeKey,
+      cache: "STALE-ON-ERROR",
+      status: 200,
+      ms: Date.now() - startedAt,
+    });
     return buildStaleResponse(staleFallback);
   }
 
   const jsonText = JSON.stringify(scan.body);
+  const cacheTag = scan.aborted ? "PARTIAL" : "MISS";
+  emitLog(scan.aborted ? "warn" : "info", {
+    event: "api_spotlight",
+    route: "market/spotlight",
+    scopeKey,
+    cache: cacheTag,
+    status: 200,
+    matches: scan.body.totalMatches,
+    candidatesScanned: scan.body.candidatesScanned,
+    ms: Date.now() - startedAt,
+  });
   const response = new Response(jsonText, {
     status: 200,
     headers: {
@@ -585,7 +679,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async (context) => {
       "Cache-Control": scan.aborted
         ? `public, max-age=${PARTIAL_EDGE_TTL_SECONDS}`
         : `public, max-age=${BROWSER_CACHE_SECONDS}`,
-      "X-Proxy-Cache": scan.aborted ? "PARTIAL" : "MISS",
+      "X-Proxy-Cache": cacheTag,
     },
   });
 

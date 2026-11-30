@@ -1,6 +1,6 @@
 # 玩樂宇宙交易所看板（Rebirth Maple Market Companion）
 
-> 目前版本：**`v0.2.0`**（四層快取架構 + Cron 背景預熱 + 結構化錯誤診斷）
+> 目前版本：**`v0.3.0`**（結構化 JSON 日誌監控 + 全商品職業篩選 + Spotlight 武器自訂門檻）
 
 整合 **繁體中文雙語詞典**、**67 項官方能力與潛能進階篩選**、**各職業重點裝備即時掃描**、**30 日歷史均價價差比較（方案 A）** 與 **5 分鐘定時低價追蹤看板** 的全端 Web 應用，部署架構採用 **Cloudflare Pages（靜態前端 + Pages Functions）**、**Cloudflare Workers Cron** 與 **Supabase（PostgreSQL）**。
 

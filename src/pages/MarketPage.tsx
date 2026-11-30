@@ -11,7 +11,10 @@ import {
 import { clearRateLimitedBenchmarks } from "../hooks/useBenchmarks.ts";
 import {
   ARMOUR_MAIN_STAT_PCT_MIN,
-  clampStatPct,
+  MAGE_WEAPON_MAGIC_PCT_MIN,
+  SPOTLIGHT_JOBS,
+  WEAPON_PHYS_ATT_MIN,
+  clampSpotlightThreshold,
   isSpotlightJobId,
   isSpotlightSlot,
   isSpotlightStatOp,
@@ -37,13 +40,16 @@ export function MarketPage() {
   const initialSearch = useMemo(() => {
     try {
       const sp = new URLSearchParams(window.location.search);
+      const isSpotlightView = sp.get("view") === "spotlight";
+      const rawJob = !isSpotlightView ? sp.get("job") : null;
       return {
         category: sp.get("cat") || null,
+        job: isSpotlightJobId(rawJob) ? rawJob : null,
         query: sp.get("q") || "",
         options: parseOptionQuery(sp.get("opt")),
       };
     } catch {
-      return { category: null, query: "", options: [] };
+      return { category: null, job: null, query: "", options: [] };
     }
   }, []);
   const market = useMarketSearch(dict, dictReady, initialSearch);
@@ -64,7 +70,9 @@ export function MarketPage() {
   const [mobileTab, setMobileTab] = useState<MobileNavTab>(() => viewMode);
   const [spotlightJob, setSpotlightJob] = useState<SpotlightJobId>(() => {
     try {
-      const job = new URLSearchParams(window.location.search).get("job");
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get("view") !== "spotlight") return "warrior";
+      const job = sp.get("job");
       return isSpotlightJobId(job) ? job : "warrior";
     } catch {
       return "warrior";
@@ -78,22 +86,94 @@ export function MarketPage() {
       return "weapon";
     }
   });
-  const [statOp, setStatOp] = useState<SpotlightStatOp>(() => {
+  const [armourOp, setArmourOp] = useState<SpotlightStatOp>(() => {
     try {
-      const op = new URLSearchParams(window.location.search).get("op");
-      return isSpotlightStatOp(op) ? op : "gte";
-    } catch {
-      return "gte";
-    }
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get("slot") === "armour_accessory") {
+        const op = sp.get("op");
+        if (isSpotlightStatOp(op)) return op;
+      }
+    } catch {}
+    return "gte";
   });
-  const [statPct, setStatPct] = useState<number>(() => {
+  const [armourPct, setArmourPct] = useState<number>(() => {
     try {
-      const pct = new URLSearchParams(window.location.search).get("pct");
-      return pct != null ? clampStatPct(pct) : ARMOUR_MAIN_STAT_PCT_MIN;
-    } catch {
-      return ARMOUR_MAIN_STAT_PCT_MIN;
-    }
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get("slot") === "armour_accessory" && sp.get("pct") != null) {
+        return clampSpotlightThreshold(sp.get("pct"), "warrior", "armour_accessory");
+      }
+    } catch {}
+    return ARMOUR_MAIN_STAT_PCT_MIN;
   });
+  const [physWeaponOp, setPhysWeaponOp] = useState<SpotlightStatOp>(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get("slot") !== "armour_accessory" && sp.get("job") !== "magician") {
+        const op = sp.get("op");
+        if (isSpotlightStatOp(op)) return op;
+      }
+    } catch {}
+    return "gte";
+  });
+  const [physWeaponVal, setPhysWeaponVal] = useState<number>(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get("slot") !== "armour_accessory" && sp.get("job") !== "magician" && sp.get("pct") != null) {
+        return clampSpotlightThreshold(sp.get("pct"), "warrior", "weapon");
+      }
+    } catch {}
+    return WEAPON_PHYS_ATT_MIN;
+  });
+  const [mageWeaponOp, setMageWeaponOp] = useState<SpotlightStatOp>(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get("slot") !== "armour_accessory" && sp.get("job") === "magician") {
+        const op = sp.get("op");
+        if (isSpotlightStatOp(op)) return op;
+      }
+    } catch {}
+    return "gte";
+  });
+  const [mageWeaponVal, setMageWeaponVal] = useState<number>(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      if (sp.get("slot") !== "armour_accessory" && sp.get("job") === "magician" && sp.get("pct") != null) {
+        return clampSpotlightThreshold(sp.get("pct"), "magician", "weapon");
+      }
+    } catch {}
+    return MAGE_WEAPON_MAGIC_PCT_MIN;
+  });
+
+  const activeSpotlightOp =
+    spotlightSlot === "armour_accessory"
+      ? armourOp
+      : spotlightJob === "magician"
+        ? mageWeaponOp
+        : physWeaponOp;
+  const activeSpotlightVal =
+    spotlightSlot === "armour_accessory"
+      ? armourPct
+      : spotlightJob === "magician"
+        ? mageWeaponVal
+        : physWeaponVal;
+
+  const handleSpotlightOpChange = useCallback(
+    (op: SpotlightStatOp) => {
+      if (spotlightSlot === "armour_accessory") setArmourOp(op);
+      else if (spotlightJob === "magician") setMageWeaponOp(op);
+      else setPhysWeaponOp(op);
+    },
+    [spotlightJob, spotlightSlot],
+  );
+
+  const handleSpotlightValChange = useCallback(
+    (val: number) => {
+      if (spotlightSlot === "armour_accessory") setArmourPct(val);
+      else if (spotlightJob === "magician") setMageWeaponVal(val);
+      else setPhysWeaponVal(val);
+    },
+    [spotlightJob, spotlightSlot],
+  );
   const [theme, setTheme] = useState<"system" | "light" | "dark">(() => {
     try {
       const saved = localStorage.getItem("color-scheme");
@@ -135,13 +215,12 @@ export function MarketPage() {
       sp.set("view", "spotlight");
       sp.set("job", spotlightJob);
       sp.set("slot", spotlightSlot);
-      if (spotlightSlot === "armour_accessory") {
-        sp.set("op", statOp);
-        sp.set("pct", String(statPct));
-      }
+      sp.set("op", activeSpotlightOp);
+      sp.set("pct", String(activeSpotlightVal));
     } else {
       if (market.queryText.trim()) sp.set("q", market.queryText.trim());
       if (market.selectedCategory) sp.set("cat", market.selectedCategory);
+      if (market.effectiveJobId) sp.set("job", market.effectiveJobId);
       const serialized = serializeOptionUrlQuery(market.optionFilters);
       if (serialized) sp.set("opt", serialized);
     }
@@ -151,10 +230,11 @@ export function MarketPage() {
     viewMode,
     spotlightJob,
     spotlightSlot,
-    statOp,
-    statPct,
+    activeSpotlightOp,
+    activeSpotlightVal,
     market.queryText,
     market.selectedCategory,
+    market.effectiveJobId,
     market.optionFilters,
   ]);
 
@@ -237,6 +317,16 @@ export function MarketPage() {
         },
       });
     }
+    if (market.effectiveJobId) {
+      chips.push({
+        id: `job-${market.effectiveJobId}`,
+        label: `職業：${SPOTLIGHT_JOBS[market.effectiveJobId].labelZh}`,
+        onRemove: () => {
+          setInspectTarget(null);
+          market.selectJob(null);
+        },
+      });
+    }
     if (market.queryText.trim()) {
       chips.push({
         id: "query-text",
@@ -273,6 +363,7 @@ export function MarketPage() {
   const clearAllFilters = useCallback(() => {
     setInspectTarget(null);
     market.selectCategory(null);
+    market.selectJob(null);
     market.updateQueryText("");
     market.setOptionFilters([]);
   }, [market]);
@@ -304,6 +395,9 @@ export function MarketPage() {
           setMobileTab("market");
           if (market.selectedCategory) {
             market.selectCategory(null);
+          }
+          if (market.selectedJob) {
+            market.selectJob(null);
           }
           market.pickCandidate(cand.koName, cand.zhTwName);
           if (cand.itemCode && cand.mainType) {
@@ -366,6 +460,13 @@ export function MarketPage() {
                 market.selectCategory(cat);
                 setViewMode("market");
               }}
+              selectedJob={market.selectedJob}
+              supportsJobFilter={market.categoryParams.supportsJobFilter}
+              onSelectJob={(jobId) => {
+                setInspectTarget(null);
+                market.selectJob(jobId);
+                setViewMode("market");
+              }}
               supportsOptionFilters={market.categoryParams.supportsOptionFilters}
               optionFilters={market.optionFilters}
               onChangeOptionFilters={market.setOptionFilters}
@@ -425,13 +526,13 @@ export function MarketPage() {
               <JobSpotlightPanel
                 job={spotlightJob}
                 slot={spotlightSlot}
-                statOp={statOp}
-                statPct={statPct}
+                statOp={activeSpotlightOp}
+                statPct={activeSpotlightVal}
                 watchlistKeySet={watchlistKeySet}
                 onJobChange={setSpotlightJob}
                 onSlotChange={setSpotlightSlot}
-                onStatOpChange={setStatOp}
-                onStatPctChange={setStatPct}
+                onStatOpChange={handleSpotlightOpChange}
+                onStatPctChange={handleSpotlightValChange}
                 onInspect={(variant) =>
                   setInspectTarget({
                     itemCode: variant.itemCode,

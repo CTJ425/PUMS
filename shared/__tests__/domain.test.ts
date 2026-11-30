@@ -119,6 +119,7 @@ describe("categories mapping", () => {
       itemSubType: undefined,
       requiresSubtype: true,
       supportsOptionFilters: false,
+      supportsJobFilter: true,
     });
 
     expect(resolveCategoryApiParams(FALLBACK_CATEGORY_TREE, "Gloves")).toEqual({
@@ -127,6 +128,7 @@ describe("categories mapping", () => {
       itemSubType: "Gloves",
       requiresSubtype: false,
       supportsOptionFilters: true,
+      supportsJobFilter: true,
     });
 
     expect(resolveCategoryApiParams(FALLBACK_CATEGORY_TREE, "Blade")).toEqual({
@@ -135,7 +137,12 @@ describe("categories mapping", () => {
       itemSubType: "Blade",
       requiresSubtype: false,
       supportsOptionFilters: true,
+      supportsJobFilter: true,
     });
+
+    expect(resolveCategoryApiParams(FALLBACK_CATEGORY_TREE, "CONSUME").supportsJobFilter).toBe(
+      false,
+    );
   });
 });
 

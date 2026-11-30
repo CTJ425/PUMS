@@ -5,9 +5,10 @@ import {
 } from "../../shared/extraKeys.ts";
 import { canonicalizeItemKey, floor5MinBucket } from "../../shared/itemKey.ts";
 import {
-  ARMOUR_MAIN_STAT_PCT_MIN,
   SPOTLIGHT_JOBS,
   SPOTLIGHT_JOB_ORDER,
+  buildSpotlightScopeKey,
+  defaultSpotlightThreshold,
   evaluateSpotlightVariant,
   matchesJobRequirement,
   type SpotlightJobId,
@@ -132,16 +133,15 @@ async function prewarmOneSpotlightPreset(
   const preset = SPOTLIGHT_PRESETS[slotIndex];
   const { job, slot } = preset;
   const statOp = "gte" as const;
-  const statPct = ARMOUR_MAIN_STAT_PCT_MIN;
-  const scopeKey =
-    slot === "weapon" ? `${job}:weapon` : `${job}:${slot}:${statOp}:${statPct}`;
+  const statPct = defaultSpotlightThreshold(job, slot);
+  const scopeKey = buildSpotlightScopeKey(job, slot, statOp, statPct);
 
   const queries: Array<{ itemCategory: string; option: string }> =
     slot === "weapon"
       ? [
           {
             itemCategory: "EQUIPMENT_WEAPON",
-            option: job === "magician" ? "20112:1:,20301:2:3" : "20011:28:,20301:2:3",
+            option: `${job === "magician" ? "20112" : "20011"}:${statPct}:,20301:2:3`,
           },
         ]
       : ["EQUIPMENT_ARMOUR", "EQUIPMENT_ACCESSORY"].flatMap((itemCategory) =>
@@ -480,13 +480,30 @@ export async function runWatchlistSync(env: CronEnv, now = new Date()): Promise<
 
 export default {
   async scheduled(_event: ScheduledEvent, env: CronEnv, ctx: ExecutionContext): Promise<void> {
+    const startedAt = Date.now();
     ctx.waitUntil(
       runWatchlistSync(env)
         .then((summary) => {
-          console.log("[cron] sync summary:", JSON.stringify(summary));
+          console.log(
+            JSON.stringify({
+              ts: new Date().toISOString(),
+              level: "info",
+              event: "cron_sync",
+              ms: Date.now() - startedAt,
+              ...summary,
+            }),
+          );
         })
         .catch((err) => {
-          console.error("[cron] fatal error:", err instanceof Error ? err.message : String(err));
+          console.error(
+            JSON.stringify({
+              ts: new Date().toISOString(),
+              level: "error",
+              event: "cron_sync_fatal",
+              ms: Date.now() - startedAt,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
         }),
     );
   },

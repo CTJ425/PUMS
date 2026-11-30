@@ -126,8 +126,8 @@ describe("evaluateSpotlightVariant", () => {
     expect(tooLow.matched).toBe(false);
   });
 
-  it("matches mage weapon only when Rare/Unique and 2+ Magic ATT % lines", () => {
-    const dualLine = evaluateSpotlightVariant(
+  it("matches mage weapon by Rare/Unique and Magic ATT % total threshold (default >=10% and custom)", () => {
+    const tenPct = evaluateSpotlightVariant(
       {
         g1: "3",
         g2: {
@@ -139,10 +139,11 @@ describe("evaluateSpotlightVariant", () => {
       "magician",
       "weapon",
     );
-    expect(dualLine.matched).toBe(true);
-    expect(dualLine.metricValue).toMatch(/2 排（\+10%）/);
+    expect(tenPct.matched).toBe(true);
+    expect(tenPct.metricValue).toBe("+10%");
+    expect(tenPct.numericMetric).toBe(10);
 
-    const singlePctPlusFlat = evaluateSpotlightVariant(
+    const sixPctBelowDefault = evaluateSpotlightVariant(
       {
         g1: "3",
         g2: {
@@ -153,7 +154,39 @@ describe("evaluateSpotlightVariant", () => {
       "magician",
       "weapon",
     );
-    expect(singlePctPlusFlat.matched).toBe(false);
+    expect(sixPctBelowDefault.matched).toBe(false);
+
+    const sixPctCustom = evaluateSpotlightVariant(
+      {
+        g1: "3",
+        g2: {
+          "1": { gr: { c2: 6 } },
+          "2": { go: { c2: 14 } },
+        },
+      },
+      "magician",
+      "weapon",
+      { op: "gte", pct: 6 },
+    );
+    expect(sixPctCustom.matched).toBe(true);
+    expect(sixPctCustom.metricValue).toBe("+6%");
+
+    // Physical weapon supports thresholds above 45 (e.g. 48)
+    const highPhysWeapon = evaluateSpotlightVariant(
+      {
+        g1: "3",
+        g2: {
+          "1": { go: { c1: 16 } },
+          "2": { go: { c1: 16 } },
+          "3": { go: { c1: 16 } },
+        },
+      },
+      "warrior",
+      "weapon",
+      { op: "gte", pct: 48 },
+    );
+    expect(highPhysWeapon.matched).toBe(true);
+    expect(highPhysWeapon.metricValue).toBe("+48");
   });
 
   it("matches armour & accessory main stat thresholds including custom =9%, >9%, <15%", () => {

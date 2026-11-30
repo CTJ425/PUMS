@@ -3,6 +3,7 @@ import { normalizeExtra, buildTimeseriesExtraParams } from "../../../shared/extr
 import { computePeriodAvgMedian } from "../../../shared/marketMath.ts";
 import type { BenchmarkEntry, TimeseriesResponse } from "../../../shared/types.ts";
 import { runWithConcurrency } from "../_lib/concurrency.ts";
+import { emitLog } from "../_lib/logger.ts";
 import { getBenchmarkCacheBatch, upsertBenchmarkCacheBatch } from "../_lib/supabaseCache.ts";
 import {
   UPSTREAM_BASE,
@@ -108,6 +109,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = () =>
   jsonResponse({ error: "Method not allowed. Use POST with JSON { items }." }, 405);
 
 export const onRequestPost: PagesFunction<PagesEnv> = async (context) => {
+  const startedAt = Date.now();
   const { request, env } = context;
   const ctx: WaitUntilContext = context;
   const reqUrl = new URL(request.url);
@@ -285,6 +287,21 @@ export const onRequestPost: PagesFunction<PagesEnv> = async (context) => {
   if (newlyFetched.length > 0) {
     ctx.waitUntil(upsertBenchmarkCacheBatch(env, newlyFetched).catch(() => {}));
   }
+
+  const edgeHits = requested.length - edgeMisses.length;
+  const dbHits = edgeMisses.length - upstreamMisses.length;
+  const rateLimitedCount = Object.values(benchmarks).filter((b) => b.rateLimited).length;
+  emitLog(rateLimitedCount > 0 ? "warn" : "info", {
+    event: "api_benchmarks",
+    route: "market/benchmarks",
+    status: 200,
+    requested: requested.length,
+    edgeHits,
+    dbHits,
+    upstreamFetched: newlyFetched.length,
+    rateLimited: rateLimitedCount,
+    ms: Date.now() - startedAt,
+  });
 
   // POST responses are non-cacheable per HTTP spec; client caches in localStorage L0
   return jsonResponse({ benchmarks }, 200, 0);

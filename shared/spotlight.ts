@@ -55,7 +55,7 @@ export const SPOTLIGHT_JOBS: Record<SpotlightJobId, SpotlightJobConfig> = {
     labelZh: "法師",
     upstreamJob: "Magician",
     stats: [{ statKey: "b3", statLabel: "INT", optionCode: "20103" }],
-    weaponRuleLabel: "稀有 / 罕見・雙排魔攻%",
+    weaponRuleLabel: "稀有 / 罕見・潛能魔攻 % ≥ 10%",
     armourRuleLabel: "INT % ≥ 15%",
   },
   pirate: {
@@ -80,7 +80,7 @@ export const SPOTLIGHT_JOB_ORDER: SpotlightJobId[] = [
 ];
 
 export const WEAPON_PHYS_ATT_MIN = 28;
-export const MAGE_WEAPON_MAGIC_PCT_LINES_MIN = 2;
+export const MAGE_WEAPON_MAGIC_PCT_MIN = 10;
 export const ARMOUR_MAIN_STAT_PCT_MIN = 15;
 export const ALLOWED_WEAPON_POTENTIAL_GRADES = new Set([2, 3]); // 2=稀有, 3=罕見
 
@@ -156,14 +156,47 @@ export function isSpotlightStatOp(value: string | null): value is SpotlightStatO
   return value === "gte" || value === "gt" || value === "eq" || value === "lt";
 }
 
+export function defaultSpotlightThreshold(job: SpotlightJobId, slot: SpotlightSlot): number {
+  if (slot === "weapon") {
+    return job === "magician" ? MAGE_WEAPON_MAGIC_PCT_MIN : WEAPON_PHYS_ATT_MIN;
+  }
+  return ARMOUR_MAIN_STAT_PCT_MIN;
+}
+
+export function maxSpotlightThreshold(job: SpotlightJobId, slot: SpotlightSlot): number {
+  if (slot === "weapon" && job !== "magician") return 150;
+  return 45;
+}
+
+export function clampSpotlightThreshold(
+  raw: unknown,
+  job: SpotlightJobId,
+  slot: SpotlightSlot,
+): number {
+  const fallback = defaultSpotlightThreshold(job, slot);
+  const maxVal = maxSpotlightThreshold(job, slot);
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(maxVal, Math.trunc(n)));
+}
+
 export function clampStatPct(raw: unknown, fallback = ARMOUR_MAIN_STAT_PCT_MIN): number {
   const n = Number(raw);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(1, Math.min(45, Math.trunc(n)));
 }
 
+export function buildSpotlightScopeKey(
+  job: SpotlightJobId,
+  slot: SpotlightSlot,
+  statOp: SpotlightStatOp,
+  statPct: number,
+): string {
+  return `${job}:${slot}:${statOp}:${statPct}`;
+}
+
 /**
- * Filter a cached broader `armour_accessory` superset (e.g. `gte 15%`) in memory
+ * Filter a cached broader `gte` superset (for BOTH `armour_accessory` and `weapon`) in memory
  * for any stricter user query (`gte >= base`, `gt + 1 >= base`, `eq >= base`) with 0 upstream calls.
  */
 export function filterSpotlightSuperset(
@@ -171,7 +204,7 @@ export function filterSpotlightSuperset(
   targetOp: SpotlightStatOp,
   targetPct: number,
 ): SpotlightResponse | null {
-  if (superset.slot !== "armour_accessory" || superset.statOp !== "gte") return null;
+  if (superset.statOp !== "gte") return null;
 
   const basePct = superset.statPct;
   const isCovered =
@@ -280,8 +313,12 @@ export function evaluateSpotlightVariant(
   rawExtra: ExtraRecord | null | undefined,
   jobId: SpotlightJobId,
   slot: SpotlightSlot,
-  statFilter: { op: SpotlightStatOp; pct: number } = { op: "gte", pct: ARMOUR_MAIN_STAT_PCT_MIN },
+  statFilter?: { op: SpotlightStatOp; pct: number },
 ): SpotlightEvaluation {
+  const effectiveFilter = statFilter ?? {
+    op: "gte" as const,
+    pct: defaultSpotlightThreshold(jobId, slot),
+  };
   const { grade, slots } = parsePotentialSlots(rawExtra);
   const decoded = decodePotentials(rawExtra);
   const potentials = decoded?.lines ?? [];
@@ -304,34 +341,34 @@ export function evaluateSpotlightVariant(
   });
 
   if (slot === "weapon") {
+    const targetOp = effectiveFilter.op;
+    const targetVal = clampSpotlightThreshold(effectiveFilter.pct, jobId, "weapon");
+    const opSym = SPOTLIGHT_STAT_OP_SYMBOLS[targetOp];
+
     if (grade == null || !ALLOWED_WEAPON_POTENTIAL_GRADES.has(grade)) {
       return noMatch("潛能等級不符", SPOTLIGHT_JOBS[jobId].weaponRuleLabel);
     }
 
     if (jobId === "magician") {
-      let lineCount = 0;
       let magicPctTotal = 0;
       for (const s of slots) {
-        const val = readNumericStat(s.gr, "c2");
-        if (val > 0) {
-          lineCount += 1;
-          magicPctTotal += val;
-        }
+        magicPctTotal += readNumericStat(s.gr, "c2");
       }
-      if (lineCount < MAGE_WEAPON_MAGIC_PCT_LINES_MIN) {
-        return noMatch("魔攻%", SPOTLIGHT_JOBS[jobId].weaponRuleLabel);
+      const ruleText = `稀有 / 罕見・潛能魔攻 % ${opSym} ${targetVal}%`;
+      if (!matchesStatThreshold(magicPctTotal, targetOp, targetVal)) {
+        return noMatch("潛能魔攻%", ruleText);
       }
       return {
         matched: true,
         grade,
         gradeLabel,
         potentials,
-        metricLabel: "雙排魔攻%",
-        metricValue: `${lineCount} 排（+${magicPctTotal}%）`,
+        metricLabel: "潛能魔攻%",
+        metricValue: `+${magicPctTotal}%`,
         numericMetric: magicPctTotal,
         matchedStat: null,
         matchedStats: [],
-        ruleSummary: `${gradeLabel ?? ""}・${lineCount} 排魔攻% (+${magicPctTotal}%)`,
+        ruleSummary: `${gradeLabel ?? ""}・潛能魔攻 +${magicPctTotal}%`,
       };
     }
 
@@ -339,8 +376,9 @@ export function evaluateSpotlightVariant(
     for (const s of slots) {
       physAttTotal += readNumericStat(s.go, "c1");
     }
-    if (physAttTotal < WEAPON_PHYS_ATT_MIN) {
-      return noMatch("潛能物攻", SPOTLIGHT_JOBS[jobId].weaponRuleLabel);
+    const ruleText = `稀有 / 罕見・潛能物攻 ${opSym} ${targetVal}`;
+    if (!matchesStatThreshold(physAttTotal, targetOp, targetVal)) {
+      return noMatch("潛能物攻", ruleText);
     }
     return {
       matched: true,
@@ -358,8 +396,8 @@ export function evaluateSpotlightVariant(
 
   // armour_accessory: main stat % matching operator + percentage threshold
   const jobCfg = SPOTLIGHT_JOBS[jobId];
-  const targetOp = statFilter.op;
-  const targetPct = clampStatPct(statFilter.pct);
+  const targetOp = effectiveFilter.op;
+  const targetPct = clampSpotlightThreshold(effectiveFilter.pct, jobId, "armour_accessory");
   const hits: Array<{ label: MainStatLabel; total: number }> = [];
 
   for (const spec of jobCfg.stats) {
