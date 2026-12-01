@@ -91,7 +91,7 @@ export const onRequestGet: PagesFunction<PagesEnv> = async ({ request, env }) =>
     supabaseFetch<ApiLogEntry[]>(env, `api_logs?${logFilters.join("&")}`),
     supabaseFetch<ApiLogEntry[]>(
       env,
-      "api_logs?select=id,ts,source,level,event,route,status,cache,via_relay,ms,detail&event=in.(cron_sync,cron_sync_fatal,discord_push_test)&order=ts.desc&limit=50",
+      "api_logs?select=id,ts,source,level,event,route,status,cache,via_relay,ms,detail&event=in.(cron_sync,cron_summary,cron_sync_fatal,discord_push_test)&order=ts.desc&limit=50",
     ),
   ]);
 

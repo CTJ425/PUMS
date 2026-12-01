@@ -189,39 +189,47 @@ async function runLiveSpotlightScan(params: {
     : await runWithConcurrency(
         picked.map((entry) => async () => {
           if (aborted || signal?.aborted) return [] as GroupedItem[];
-          const qs = new URLSearchParams({
-            itemCode: entry.base.itemCode,
-            itemMainType: entry.base.itemMainType,
-            sort: "PRICE_ASC",
-            size: String(OPTIONS_PAGE_SIZE),
-          });
-          if (entry.base.itemSubType) {
-            qs.set("itemSubType", entry.base.itemSubType);
+          const optionList = entry.options.size > 0 ? [...entry.options] : [""];
+          const combined: GroupedItem[] = [];
+          for (let oi = 0; oi < optionList.length; oi++) {
+            if (aborted || signal?.aborted) break;
+            if (oi > 0) await sleep(OPTIONS_GAP_MS);
+            const opt = optionList[oi];
+            const qs = new URLSearchParams({
+              itemCode: entry.base.itemCode,
+              itemMainType: entry.base.itemMainType,
+              sort: "PRICE_ASC",
+              size: String(OPTIONS_PAGE_SIZE),
+            });
+            if (entry.base.itemSubType) {
+              qs.set("itemSubType", entry.base.itemSubType);
+            }
+            if (opt) {
+              qs.set("option", opt);
+            }
+            const url = `${UPSTREAM_BASE}/api/marketplace/items/grouped/options?${qs.toString()}`;
+            const res = await fetchUpstreamJson(url, {
+              retries: 0,
+              env,
+              signal,
+              circuitScope,
+            });
+            if (
+              res.circuitOpen ||
+              res.status === 403 ||
+              res.status === 429 ||
+              res.status === 503 ||
+              !res.ok ||
+              !res.parsed
+            ) {
+              aborted = true;
+              if (rateLimitedStatus == null) rateLimitedStatus = res.status || 429;
+              break;
+            }
+            const page = res.parsed.data as PagedResponse<GroupedItem>;
+            combined.push(...(page.items ?? []));
           }
-          if (entry.options.size === 1) {
-            qs.set("option", [...entry.options][0]);
-          }
-          const url = `${UPSTREAM_BASE}/api/marketplace/items/grouped/options?${qs.toString()}`;
-          const res = await fetchUpstreamJson(url, {
-            retries: 0,
-            env,
-            signal,
-            circuitScope,
-          });
-          if (
-            res.circuitOpen ||
-            res.status === 403 ||
-            res.status === 429 ||
-            res.status === 503 ||
-            !res.ok ||
-            !res.parsed
-          ) {
-            aborted = true;
-            if (rateLimitedStatus == null) rateLimitedStatus = res.status || 429;
-            return [] as GroupedItem[];
-          }
-          const page = res.parsed.data as PagedResponse<GroupedItem>;
-          return page.items ?? [];
+          return combined;
         }),
         OPTIONS_CONCURRENCY,
         OPTIONS_GAP_MS,

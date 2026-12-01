@@ -48,7 +48,8 @@ interface PushLogDisplay {
 
 const PUSH_REASON_LABELS: Record<string, { label: string; tone: "ok" | "neutral" | "warn" | "error" }> = {
   pushed: { label: "已推播", tone: "ok" },
-  all_deduped_or_filtered: { label: "無新低價（略過）", tone: "neutral" },
+  baseline_seeded: { label: "首次建檔並推播", tone: "ok" },
+  all_deduped_or_filtered: { label: "無新貨（已去重略過）", tone: "neutral" },
   no_matching_variants: { label: "無達標裝備", tone: "neutral" },
   global_disabled: { label: "總開關未啟用", tone: "neutral" },
   no_eligible_job: { label: "無啟用職業", tone: "neutral" },
@@ -60,6 +61,7 @@ const PUSH_REASON_LABELS: Record<string, { label: string; tone: "ok" | "neutral"
   config_read_error: { label: "設定讀取失敗", tone: "error" },
   rules_read_error: { label: "規則讀取失敗", tone: "error" },
   history_read_error: { label: "去重紀錄讀取失敗", tone: "error" },
+  history_claim_error: { label: "推播佔位寫入失敗", tone: "error" },
 };
 
 function formatPushTarget(jobId?: string, slot?: string): string {
@@ -76,13 +78,43 @@ function formatPushLogRow(log: ApiLogEntry): PushLogDisplay {
     const jobId = typeof detail.jobId === "string" ? detail.jobId : undefined;
     const ok = (log.status ?? 500) < 400;
     const reason = typeof detail.reason === "string" ? detail.reason : "";
+    const mode = detail.mode === "summary" ? "summary" : "alert";
     return {
-      kindLabel: "手動測試",
+      kindLabel: mode === "summary" ? "手動測試 (TOP 5)" : "手動測試",
       targetLabel: formatPushTarget(jobId),
       statusLabel: ok ? "測試成功" : "測試失敗",
       statusTone: ok ? "ok" : "error",
-      summaryText: ok ? "已發送含楓之谷浮動框預覽圖的測試通知" : reason || `HTTP ${log.status ?? "-"}`,
+      summaryText: ok
+        ? mode === "summary"
+          ? "已發送 5 合 1 定時 TOP 5 排行榜看板預覽圖"
+          : "已發送含楓之谷浮動框預覽圖的測試通知"
+        : reason || `HTTP ${log.status ?? "-"}`,
       pushedCount: 0,
+    };
+  }
+
+  if (log.event === "cron_summary") {
+    const sd = (detail.summaryDispatch ?? {}) as {
+      slotKey?: string;
+      jobsSent?: number;
+      jobsFailed?: number;
+      skipped?: string;
+    };
+    const sent = typeof sd.jobsSent === "number" ? sd.jobsSent : 0;
+    const failed = typeof sd.jobsFailed === "number" ? sd.jobsFailed : 0;
+    return {
+      kindLabel: "定時 TOP 5",
+      targetLabel: sd.slotKey ? `${sd.slotKey} TST` : "定時看板",
+      statusLabel: sd.skipped
+        ? `略過（${sd.skipped}）`
+        : failed > 0
+          ? `成功 ${sent} / 失敗 ${failed}`
+          : `已發送 ${sent} 職業`,
+      statusTone: sd.skipped ? "neutral" : failed > 0 ? "warn" : "ok",
+      summaryText: sd.skipped
+        ? `定時排行榜未發送：${sd.skipped}`
+        : `完成 ${sd.slotKey ?? ""} 定時 TOP 5 最低價看板發送（${sent} 個職業頻道）`,
+      pushedCount: sent,
     };
   }
 
@@ -117,7 +149,11 @@ function formatPushLogRow(log: ApiLogEntry): PushLogDisplay {
     typeof detail.spotlightDealsPushed === "number" ? detail.spotlightDealsPushed : 0;
 
   let summaryText = "";
-  if (reason === "pushed" && Array.isArray(dp?.pushedItems) && dp.pushedItems.length > 0) {
+  if (
+    (reason === "pushed" || reason === "baseline_seeded") &&
+    Array.isArray(dp?.pushedItems) &&
+    dp.pushedItems.length > 0
+  ) {
     summaryText = dp.pushedItems
       .map((item) => `${item.reason === "price_drop" ? "📉 " : ""}${item.name} (${formatMesoCompact(item.price)})`)
       .join("、");
@@ -132,7 +168,12 @@ function formatPushLogRow(log: ApiLogEntry): PushLogDisplay {
   return {
     kindLabel: "自動排程",
     targetLabel: formatPushTarget(dp?.jobId, dp?.slot),
-    statusLabel: reason === "pushed" ? `已推播 ${pushedCount} 件` : meta.label,
+    statusLabel:
+      reason === "pushed"
+        ? `已推播 ${pushedCount} 件`
+        : reason === "baseline_seeded"
+          ? `首次建檔＋推播 ${pushedCount} 件`
+          : meta.label,
     statusTone: meta.tone,
     summaryText,
     pushedCount,
@@ -188,13 +229,17 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
   // Tab 1: Discord Push State
   const [loadingPush, setLoadingPush] = useState(false);
   const [savingPush, setSavingPush] = useState(false);
-  const [testingTarget, setTestingTarget] = useState<SpotlightJobId | null>(null);
+  const [testingTarget, setTestingTarget] = useState<string | null>(null);
   const [pushStatusMsg, setPushStatusMsg] = useState<{ kind: "ok" | "error"; text: string } | null>(
     null,
   );
   const [enabled, setEnabled] = useState(false);
-  const [cooldownHours, setCooldownHours] = useState("6");
   const [topN, setTopN] = useState("3");
+  const [pushOnPriceDrop, setPushOnPriceDrop] = useState(false);
+  const [minDropPct, setMinDropPct] = useState("5");
+  const [summaryEnabled, setSummaryEnabled] = useState(false);
+  const [summaryHoursTw, setSummaryHoursTw] = useState<number[]>([12, 21]);
+  const [summaryReplacePrevious, setSummaryReplacePrevious] = useState(false);
   const [jobs, setJobs] = useState<JobDraft[]>([]);
 
   // Tab 2: Metrics & Logs State
@@ -206,8 +251,14 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
 
   const applyPushState = useCallback((state: DiscordPushAdminState) => {
     setEnabled(state.config.enabled);
-    setCooldownHours(String(Math.max(1, Math.round(state.config.cooldownMinutes / 60))));
     setTopN(String(state.config.topN));
+    setPushOnPriceDrop(Boolean(state.config.pushOnPriceDrop));
+    setMinDropPct(String(state.config.minDropPct ?? 5));
+    setSummaryEnabled(Boolean(state.config.summaryEnabled));
+    setSummaryHoursTw(
+      Array.isArray(state.config.summaryHoursTw) ? state.config.summaryHoursTw : [12, 21],
+    );
+    setSummaryReplacePrevious(Boolean(state.config.summaryReplacePrevious));
     setJobs(toJobDrafts(state.jobs));
   }, []);
 
@@ -280,19 +331,34 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
     setJobs((prev) => prev.map((j) => (j.jobId === jobId ? { ...j, ...patch } : j)));
   };
 
+  const toggleSummaryHour = (hour: number) => {
+    setSummaryHoursTw((prev) => {
+      if (prev.includes(hour)) {
+        return prev.filter((h) => h !== hour);
+      }
+      if (prev.length >= 6) return prev;
+      return [...prev, hour].sort((a, b) => a - b);
+    });
+  };
+
   const handleSavePush = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingPush) return;
     setSavingPush(true);
     setPushStatusMsg(null);
     try {
-      const parsedHours = Math.max(1, Math.min(168, Math.trunc(Number(cooldownHours) || 6)));
       const parsedTopN = Math.max(1, Math.min(5, Math.trunc(Number(topN) || 3)));
+      const parsedMinDrop = Math.max(1, Math.min(50, Math.trunc(Number(minDropPct) || 5)));
       const next = await saveDiscordPushAdminState({
         config: {
           enabled,
-          cooldownMinutes: parsedHours * 60,
+          cooldownMinutes: 360,
           topN: parsedTopN,
+          pushOnPriceDrop,
+          minDropPct: parsedMinDrop,
+          summaryEnabled,
+          summaryHoursTw,
+          summaryReplacePrevious,
         },
         jobs: jobs.map((j) => ({
           jobId: j.jobId,
@@ -310,7 +376,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
         })),
       });
       applyPushState(next);
-      setPushStatusMsg({ kind: "ok", text: "已儲存 Discord 自動推送規則！現在可直接點擊各職業的「發送測試推送」確認頻道收訊。" });
+      setPushStatusMsg({ kind: "ok", text: "已儲存 Discord 自動推送規則！現在可直接點擊各職業的測試按鈕確認頻道收訊。" });
     } catch (err) {
       if (isAuthFailure(err)) {
         admin.markLoggedOut();
@@ -325,15 +391,16 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
     }
   };
 
-  const handleTestTarget = async (targetId: SpotlightJobId) => {
+  const handleTestTarget = async (targetId: SpotlightJobId, mode: "alert" | "summary" = "alert") => {
     if (testingTarget) return;
-    setTestingTarget(targetId);
+    setTestingTarget(`${targetId}:${mode}`);
     setPushStatusMsg(null);
     try {
-      const res = await testDiscordPushJob(targetId);
+      const res = await testDiscordPushJob(targetId, mode);
+      const label = mode === "summary" ? "TOP 5 看板預覽" : "單件浮動框測試通知";
       setPushStatusMsg({
         kind: "ok",
-        text: `已成功發送「${SPOTLIGHT_JOBS[targetId].labelZh}」測試通知至專屬 Discord 頻道！`,
+        text: `已成功發送「${SPOTLIGHT_JOBS[targetId].labelZh}」${label}至專屬 Discord 頻道！`,
       });
       updateJob(targetId, { lastError: null, lastTestSentAt: res.sentAt });
     } catch (err) {
@@ -559,7 +626,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
               </p>
             ) : (
               <>
-                {/* Global Config Card */}
+                {/* Section A: Real-time New Deal Push Config */}
                 <section
                   className="space-y-4 rounded-xl border p-5"
                   style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
@@ -571,37 +638,118 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
                         checked={enabled}
                         onChange={(e) => setEnabled(e.target.checked)}
                       />
-                      <span>啟用 Discord 自動撿便宜推送（每 5 分鐘輪詢已勾選且已綁定 Webhook 的職業）</span>
+                      <span>啟用 Discord 即時新貨推播（每 2 分鐘全市場差異巡檢，絕不重複推播）</span>
                     </label>
 
-                    <div className="flex flex-wrap items-center gap-4">
-                      <label className="inline-flex items-center gap-1.5">
-                        <span style={{ color: "var(--text-secondary)" }}>去重冷卻</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={168}
-                          value={cooldownHours}
-                          onChange={(e) => setCooldownHours(e.target.value)}
-                          className="tabular-nums w-16 rounded border px-2 py-1 text-center font-semibold"
-                          style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-                        />
-                        <span style={{ color: "var(--text-secondary)" }}>小時</span>
-                      </label>
+                    <label className="inline-flex items-center gap-1.5">
+                      <span style={{ color: "var(--text-secondary)" }}>每次最多推最便宜前</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={5}
+                        value={topN}
+                        onChange={(e) => setTopN(e.target.value)}
+                        className="tabular-nums w-14 rounded border px-2 py-1 text-center font-semibold"
+                        style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+                      />
+                      <span style={{ color: "var(--text-secondary)" }}>筆</span>
+                    </label>
+                  </div>
 
-                      <label className="inline-flex items-center gap-1.5">
-                        <span style={{ color: "var(--text-secondary)" }}>每次推最便宜前</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={5}
-                          value={topN}
-                          onChange={(e) => setTopN(e.target.value)}
-                          className="tabular-nums w-14 rounded border px-2 py-1 text-center font-semibold"
-                          style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
-                        />
-                        <span style={{ color: "var(--text-secondary)" }}>筆</span>
-                      </label>
+                  <div
+                    className="flex flex-wrap items-center gap-4 rounded-lg border px-3.5 py-2.5"
+                    style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-canvas)" }}
+                  >
+                    <span className="font-semibold" style={{ color: "var(--text-secondary)" }}>
+                      去重策略：
+                    </span>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="radio"
+                        name="dedupeMode"
+                        checked={!pushOnPriceDrop}
+                        onChange={() => setPushOnPriceDrop(false)}
+                      />
+                      <span>嚴格只推新上架（推薦，同一變體絕不重複）</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="radio"
+                        name="dedupeMode"
+                        checked={pushOnPriceDrop}
+                        onChange={() => setPushOnPriceDrop(true)}
+                      />
+                      <span>新上架 ＋ 降價達</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={50}
+                        disabled={!pushOnPriceDrop}
+                        value={minDropPct}
+                        onChange={(e) => setMinDropPct(e.target.value)}
+                        className="tabular-nums w-14 rounded border px-1.5 py-0.5 text-center font-semibold disabled:opacity-50"
+                        style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+                      />
+                      <span>% 時再次通知</span>
+                    </label>
+                  </div>
+                </section>
+
+                {/* Section B: Fixed-Time Top-5 Summary Config */}
+                <section
+                  className="space-y-3 rounded-xl border p-5"
+                  style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-sm font-bold">
+                      <input
+                        type="checkbox"
+                        checked={summaryEnabled}
+                        onChange={(e) => setSummaryEnabled(e.target.checked)}
+                      />
+                      <span>啟用定時最低價 TOP 5 排行榜（5 合 1 看板 PNG，台灣時間 UTC+8 整點發送）</span>
+                    </label>
+
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        disabled={!summaryEnabled}
+                        checked={summaryReplacePrevious}
+                        onChange={(e) => setSummaryReplacePrevious(e.target.checked)}
+                      />
+                      <span style={{ color: "var(--text-secondary)" }}>
+                        發送新排行榜時自動收回上一則舊訊息
+                      </span>
+                    </label>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      <span>選擇每日發送整點（最多勾選 6 個時段，目前選取 {summaryHoursTw.length}/6）</span>
+                      <span>
+                        已選：{summaryHoursTw.length > 0 ? summaryHoursTw.map((h) => `${String(h).padStart(2, "0")}:00`).join("、") : "尚未選擇"}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-6 gap-1.5 sm:grid-cols-12">
+                      {Array.from({ length: 24 }, (_, hour) => {
+                        const selected = summaryHoursTw.includes(hour);
+                        return (
+                          <button
+                            key={hour}
+                            type="button"
+                            disabled={!summaryEnabled || (!selected && summaryHoursTw.length >= 6)}
+                            onClick={() => toggleSummaryHour(hour)}
+                            className="tabular-nums rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-40"
+                            style={{
+                              borderColor: selected ? "var(--accent)" : "var(--border)",
+                              backgroundColor: selected ? "var(--accent-soft)" : "var(--bg-canvas)",
+                              color: selected ? "var(--accent-text)" : "var(--text-secondary)",
+                            }}
+                          >
+                            {String(hour).padStart(2, "0")}:00
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 </section>
@@ -663,7 +811,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
                             <button
                               type="button"
                               disabled={testingTarget !== null || savingPush}
-                              onClick={() => void handleTestTarget(job.jobId)}
+                              onClick={() => void handleTestTarget(job.jobId, "alert")}
                               className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold hover:bg-[var(--bg-subtle)] disabled:opacity-50"
                               style={{
                                 borderColor: "var(--accent)",
@@ -672,7 +820,25 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
                               }}
                             >
                               <Send size={12} aria-hidden="true" />
-                              <span>{testingTarget === job.jobId ? "發送中..." : "發送測試推送"}</span>
+                              <span>
+                                {testingTarget === `${job.jobId}:alert` ? "發送中..." : "測試單件推播"}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={testingTarget !== null || savingPush}
+                              onClick={() => void handleTestTarget(job.jobId, "summary")}
+                              className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                              style={{
+                                borderColor: "var(--border)",
+                                backgroundColor: "var(--bg-canvas)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              <Send size={12} aria-hidden="true" />
+                              <span>
+                                {testingTarget === `${job.jobId}:summary` ? "發送中..." : "測試 TOP 5 看板"}
+                              </span>
                             </button>
                           </div>
                         </div>
@@ -872,7 +1038,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
                               : "var(--text-secondary)",
                       }}
                     >
-                      {pushStatusMsg?.text ?? "請先按「儲存推送規則」，再點各職業的「發送測試推送」確認頻道收訊。"}
+                      {pushStatusMsg?.text ?? "請先按「儲存推送規則」，再點各職業的「測試單件推播」或「測試 TOP 5 看板」確認頻道收訊。"}
                     </span>
                     <button
                       type="submit"
@@ -1100,6 +1266,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
                   <option value="api_spotlight">Spotlight 掃描</option>
                   <option value="api_benchmarks">30日均價查詢</option>
                   <option value="cron_sync">Cron 自動排程 (cron_sync)</option>
+                  <option value="cron_summary">定時 TOP 5 看板 (cron_summary)</option>
                   <option value="discord_push_test">Discord 測試推送 (discord_push_test)</option>
                   <option value="cron_sync_fatal">Cron 嚴重錯誤</option>
                 </select>

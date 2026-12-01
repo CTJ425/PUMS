@@ -1,7 +1,7 @@
 import { CATEGORY_LABELS_ZHTW } from "./categories.ts";
 import { parseDiscordWebhookUrl } from "./discord.ts";
 import { parseEquipmentMetadata } from "./extraKeys.ts";
-import type { TooltipCardPayload } from "./tooltipCard.ts";
+import type { TooltipCardPayload, Top5BoardItem, Top5BoardPayload } from "./tooltipCard.ts";
 import {
   SPOTLIGHT_JOBS,
   SPOTLIGHT_JOB_ORDER,
@@ -18,6 +18,11 @@ export interface DiscordPushConfigDto {
   enabled: boolean;
   cooldownMinutes: number;
   topN: number;
+  pushOnPriceDrop: boolean;
+  minDropPct: number;
+  summaryEnabled: boolean;
+  summaryHoursTw: number[];
+  summaryReplacePrevious: boolean;
   updatedAt: string | null;
 }
 
@@ -69,6 +74,24 @@ export function resolveJobWebhookTarget(webhookUrl: string | null | undefined): 
   return parsed.ok ? parsed.url : null;
 }
 
+export function extractWebhookId(webhookUrl: string | null | undefined): string | null {
+  const raw = webhookUrl?.trim() || "";
+  if (!raw) return null;
+  const parsed = parseDiscordWebhookUrl(raw);
+  return parsed.ok ? parsed.webhookId : null;
+}
+
+export function buildRuleSignature(rule: {
+  weaponOp: SpotlightStatOp;
+  weaponThreshold: number;
+  weaponMaxPrice: number | null;
+  armourOp: SpotlightStatOp;
+  armourThreshold: number;
+  armourMaxPrice: number | null;
+}): string {
+  return `${rule.weaponOp}:${rule.weaponThreshold}:${rule.weaponMaxPrice ?? ""}|${rule.armourOp}:${rule.armourThreshold}:${rule.armourMaxPrice ?? ""}`;
+}
+
 export interface ScanTargetRule {
   jobId: SpotlightJobId;
   enabled: boolean;
@@ -77,6 +100,10 @@ export interface ScanTargetRule {
   pushArmour: boolean;
   lastWeaponScannedAt: string | null;
   lastArmourScannedAt: string | null;
+  weaponSweepComplete?: boolean;
+  armourSweepComplete?: boolean;
+  weaponPriorityWarm?: boolean;
+  armourPriorityWarm?: boolean;
 }
 
 export interface NextScanTarget {
@@ -85,29 +112,60 @@ export interface NextScanTarget {
 }
 
 /**
- * Picks the single stalest enabled (job, slot) target that has a configured job webhook.
- * Never-scanned targets (null timestamp) come first; ties break by SPOTLIGHT_JOB_ORDER
- * and `weapon` before `armour_accessory`.
+ * Picks the highest-priority enabled (job, slot) target that has a configured job webhook.
+ * Priority tiers:
+ *   0: Incomplete multi-tick sweep (sweepComplete === false)
+ *   1: Pre-summary priority warming (priorityWarm === true)
+ *   2: Normal rotation (stalest timestamp first)
+ * Ties break by stalest scanned timestamp (null first), SPOTLIGHT_JOB_ORDER, and weapon before armour.
  */
 export function pickNextScanTarget(rules: readonly ScanTargetRule[]): NextScanTarget | null {
   const byJob = new Map(rules.map((r) => [r.jobId, r]));
-  let best: { jobId: SpotlightJobId; slot: SpotlightSlot; scannedMs: number } | null = null;
+  let best: {
+    jobId: SpotlightJobId;
+    slot: SpotlightSlot;
+    tier: number;
+    scannedMs: number;
+  } | null = null;
 
   for (const jobId of SPOTLIGHT_JOB_ORDER) {
     const rule = byJob.get(jobId);
     if (!rule || !rule.enabled || !rule.hasWebhook) continue;
 
-    const slots: Array<{ slot: SpotlightSlot; enabled: boolean; ts: string | null }> = [
-      { slot: "weapon", enabled: rule.pushWeapon, ts: rule.lastWeaponScannedAt },
-      { slot: "armour_accessory", enabled: rule.pushArmour, ts: rule.lastArmourScannedAt },
+    const slots: Array<{
+      slot: SpotlightSlot;
+      enabled: boolean;
+      ts: string | null;
+      sweepComplete: boolean;
+      priorityWarm: boolean;
+    }> = [
+      {
+        slot: "weapon",
+        enabled: rule.pushWeapon,
+        ts: rule.lastWeaponScannedAt,
+        sweepComplete: rule.weaponSweepComplete ?? true,
+        priorityWarm: rule.weaponPriorityWarm ?? false,
+      },
+      {
+        slot: "armour_accessory",
+        enabled: rule.pushArmour,
+        ts: rule.lastArmourScannedAt,
+        sweepComplete: rule.armourSweepComplete ?? true,
+        priorityWarm: rule.armourPriorityWarm ?? false,
+      },
     ];
 
     for (const s of slots) {
       if (!s.enabled) continue;
+      const tier = !s.sweepComplete ? 0 : s.priorityWarm ? 1 : 2;
       const ms = s.ts ? Date.parse(s.ts) : -Infinity;
       const normalizedMs = Number.isFinite(ms) ? ms : -Infinity;
-      if (!best || normalizedMs < best.scannedMs) {
-        best = { jobId, slot: s.slot, scannedMs: normalizedMs };
+      if (
+        !best ||
+        tier < best.tier ||
+        (tier === best.tier && normalizedMs < best.scannedMs)
+      ) {
+        best = { jobId, slot: s.slot, tier, scannedMs: normalizedMs };
       }
     }
   }
@@ -118,6 +176,7 @@ export function pickNextScanTarget(rules: readonly ScanTargetRule[]): NextScanTa
 /**
  * Filters by maxPrice, sorts cheapest-first, deduplicates ALL candidates against
  * discord_push_history, and then slices the top `topN` deals to push.
+ * By default (`pushOnPriceDrop = false`), every previously pushed variant is strictly skipped.
  */
 export function selectDealsToPush(params: {
   variants: readonly SpotlightVariant[];
@@ -126,6 +185,7 @@ export function selectDealsToPush(params: {
   topN: number;
   cooldownMinutes: number;
   nowMs: number;
+  pushOnPriceDrop?: boolean;
   minPriceDropPct?: number;
   repushOnCooldown?: boolean;
 }): SelectedDeal[] {
@@ -136,6 +196,7 @@ export function selectDealsToPush(params: {
     topN,
     cooldownMinutes,
     nowMs,
+    pushOnPriceDrop = false,
     minPriceDropPct = 0.05,
     repushOnCooldown = false,
   } = params;
@@ -151,7 +212,10 @@ export function selectDealsToPush(params: {
     const hist = historyByVariantId.get(variant.variantId);
     if (!hist) {
       selected.push({ variant, reason: "new" });
-    } else if (variant.minPrice <= Math.floor(hist.lastPushedPrice * (1 - minPriceDropPct))) {
+    } else if (
+      pushOnPriceDrop &&
+      variant.minPrice <= Math.floor(hist.lastPushedPrice * (1 - minPriceDropPct))
+    ) {
       selected.push({
         variant,
         reason: "price_drop",
@@ -412,4 +476,202 @@ export function buildSpotlightDiscordEmbeds(params: {
 
     return embed;
   });
+}
+
+export interface TaiwanTimeParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  slotKey: string;
+  timeLabel: string;
+}
+
+const TW_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+export function getTaiwanTimeParts(nowMs: number): TaiwanTimeParts {
+  const tw = new Date(nowMs + TW_OFFSET_MS);
+  const year = tw.getUTCFullYear();
+  const month = tw.getUTCMonth() + 1;
+  const day = tw.getUTCDate();
+  const hour = tw.getUTCHours();
+  const minute = tw.getUTCMinutes();
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    slotKey: `${year}-${pad2(month)}-${pad2(day)}T${pad2(hour)}`,
+    timeLabel: `${pad2(hour)}:${pad2(minute)} TST`,
+  };
+}
+
+/**
+ * Returns true when `nowMs` is within [T - windowMinutes, T) of any scheduled Taiwan hour.
+ */
+export function isWithinPreSummaryWindow(
+  nowMs: number,
+  summaryHoursTw: readonly number[],
+  windowMinutes = 16,
+): boolean {
+  if (!summaryHoursTw.length) return false;
+  const { hour, minute } = getTaiwanTimeParts(nowMs);
+  const nextHour = (hour + 1) % 24;
+  return summaryHoursTw.includes(nextHour) && minute >= 60 - windowMinutes;
+}
+
+function compactScrollCraftForBoard(variant: SpotlightVariant): string {
+  const meta = parseEquipmentMetadata(variant.extra);
+  const parts: string[] = [];
+  if (meta.upgradeRemaining != null) parts.push(`餘${meta.upgradeRemaining}卷`);
+  if (meta.scrollApplied != null && meta.scrollApplied > 0) {
+    parts.push(`+${meta.scrollApplied}`);
+  }
+  if (meta.makerGemCodes.length > 0 || meta.isCrafted) parts.push("加工");
+  return parts.join("/") || "未加工";
+}
+
+export function buildTop5BoardPayload(params: {
+  jobId: SpotlightJobId;
+  slot: SpotlightSlot;
+  op: SpotlightStatOp;
+  threshold: number;
+  variants: readonly SpotlightVariant[];
+  resolveZhTwName: (koName: string) => string;
+  avgPriceByVariantId?: ReadonlyMap<string, number | null>;
+  previousTop5Prices?: Readonly<Record<string, number>> | null;
+  previousRank1VariantId?: string | null;
+  snapshotTimeLabel: string;
+}): Top5BoardPayload {
+  const {
+    jobId,
+    slot,
+    op,
+    threshold,
+    variants,
+    resolveZhTwName,
+    avgPriceByVariantId,
+    previousTop5Prices,
+    previousRank1VariantId,
+    snapshotTimeLabel,
+  } = params;
+  const jobLabel = SPOTLIGHT_JOBS[jobId].labelZh;
+  const slotLabel = slot === "weapon" ? "武器" : "防具／飾品";
+  const metricPrefix =
+    slot === "weapon"
+      ? jobId === "magician"
+        ? "魔攻"
+        : "物攻"
+      : SPOTLIGHT_JOBS[jobId].stats.map((s) => s.statLabel).join("/");
+  const opSym = SPOTLIGHT_STAT_OP_SYMBOLS[op];
+  const ruleText =
+    slot === "weapon"
+      ? `${metricPrefix} ${opSym} ${threshold}`
+      : `${metricPrefix} ${opSym} ${threshold}%`;
+
+  const hasPrev = Boolean(previousTop5Prices && Object.keys(previousTop5Prices).length > 0);
+
+  const items: Top5BoardItem[] = variants.slice(0, 5).map((v, idx) => {
+    const rank = idx + 1;
+    const prevPrice = previousTop5Prices?.[v.variantId];
+    let tag: Top5BoardItem["tag"] = "HOLD";
+    let dropPct: number | undefined;
+    if (hasPrev) {
+      if (prevPrice == null) {
+        tag = "NEW";
+      } else if (v.minPrice < prevPrice && prevPrice > 0) {
+        const pct = Math.round(((prevPrice - v.minPrice) / prevPrice) * 100);
+        if (pct >= 1) {
+          tag = "DROP";
+          dropPct = pct;
+        } else if (rank === 1 && previousRank1VariantId === v.variantId) {
+          tag = "CROWN";
+        }
+      } else if (rank === 1 && previousRank1VariantId === v.variantId) {
+        tag = "CROWN";
+      }
+    }
+    const avg30 = avgPriceByVariantId?.get(v.variantId) ?? null;
+    const subTypeLabel = (v.subType && CATEGORY_LABELS_ZHTW[v.subType]) || slotLabel;
+
+    return {
+      r: rank,
+      t: resolveZhTwName(v.nameKo),
+      ...(v.gradeLabel ? { g: v.gradeLabel } : {}),
+      st: subTypeLabel,
+      p: v.minPrice,
+      ...(avg30 != null && avg30 > 0 ? { a: Math.trunc(avg30) } : {}),
+      c: v.onSaleCount,
+      m: v.metricLabel,
+      sc: compactScrollCraftForBoard(v),
+      pt: v.potentials.slice(0, 2).join(" / "),
+      ...(tag !== "HOLD" ? { tag } : {}),
+      ...(dropPct != null ? { dropPct } : {}),
+      ic: v.itemCode ? `${v.nameKo}_${v.itemCode}.png` : `${v.nameKo}.png`,
+      ko: v.nameKo,
+      ...(v.itemCode ? { cd: v.itemCode } : {}),
+    };
+  });
+
+  return {
+    jb: jobLabel,
+    sl: slotLabel,
+    ru: ruleText,
+    ts: snapshotTimeLabel,
+    it: items,
+  };
+}
+
+export function buildSummaryDiscordEmbed(params: {
+  jobId: SpotlightJobId;
+  slot: SpotlightSlot;
+  op: SpotlightStatOp;
+  threshold: number;
+  boardUrl?: string;
+  itemCount: number;
+  staleWarning?: boolean;
+  publicAppUrl?: string;
+  nowIso: string;
+}): Record<string, unknown> {
+  const {
+    jobId,
+    slot,
+    op,
+    threshold,
+    boardUrl,
+    itemCount,
+    staleWarning = false,
+    publicAppUrl,
+    nowIso,
+  } = params;
+  const jobLabel = SPOTLIGHT_JOBS[jobId].labelZh;
+  const slotLabel = slot === "weapon" ? "武器" : "防具／飾品";
+  const baseApp = publicAppUrl?.trim().replace(/\/+$/, "") || "";
+  const footerNote = staleWarning
+    ? `⚠️ 快照超過 60 分鐘未更新・PUMS 交易所定時排行榜`
+    : `PUMS 交易所定時最低價 TOP 5・${jobLabel} ${slotLabel}`;
+
+  const embed: Record<string, unknown> = {
+    title: `📊 定時 TOP 5 最低價｜${jobLabel}・${slotLabel}`,
+    color: slot === "weapon" ? 0xd97706 : 0x2563eb,
+    footer: { text: footerNote },
+    timestamp: nowIso,
+  };
+
+  if (itemCount === 0) {
+    embed.description = "目前無符合設定門檻與價格上限之在售裝備。";
+  } else if (boardUrl) {
+    embed.image = { url: boardUrl };
+  } else {
+    embed.description = `目前共有 ${itemCount} 件符合門檻之最低價裝備（請點擊標題前往網站檢視完整排行榜）。`;
+  }
+
+  if (baseApp) {
+    embed.url = `${baseApp}/?view=spotlight&job=${jobId}&slot=${slot}&op=${op}&pct=${threshold}`;
+  }
+
+  return embed;
 }

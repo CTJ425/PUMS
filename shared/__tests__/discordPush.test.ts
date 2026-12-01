@@ -118,7 +118,7 @@ describe("discordPush pure rule engine", () => {
       ["v6", { variantId: "v6", lastPushedPrice: 20_000_000, lastPushedAt: recentIso }],
     ]);
 
-    const deals = selectDealsToPush({
+    const dealsStrict = selectDealsToPush({
       variants,
       historyByVariantId: history,
       maxPrice: 50_000_000,
@@ -126,10 +126,48 @@ describe("discordPush pure rule engine", () => {
       cooldownMinutes: 360,
       nowMs: t0,
     });
-    expect(deals.map((d) => [d.variant.variantId, d.reason])).toEqual([
+    // Strict zero-duplicate default (pushOnPriceDrop=false): only brand-new v7 pushes!
+    expect(dealsStrict.map((d) => [d.variant.variantId, d.reason])).toEqual([["v7", "new"]]);
+
+    const dealsWithDrop = selectDealsToPush({
+      variants,
+      historyByVariantId: history,
+      maxPrice: 50_000_000,
+      topN: 3,
+      cooldownMinutes: 360,
+      nowMs: t0,
+      pushOnPriceDrop: true,
+    });
+    expect(dealsWithDrop.map((d) => [d.variant.variantId, d.reason])).toEqual([
       ["v3", "price_drop"],
       ["v7", "new"],
     ]);
+  });
+
+  it("prioritizes incomplete multi-tick sweeps (sweepComplete=false) in pickNextScanTarget", () => {
+    const picked = pickNextScanTarget([
+      {
+        jobId: "warrior",
+        enabled: true,
+        hasWebhook: true,
+        pushWeapon: true,
+        pushArmour: false,
+        lastWeaponScannedAt: "2026-11-30T05:00:00Z",
+        lastArmourScannedAt: null,
+        weaponSweepComplete: true,
+      },
+      {
+        jobId: "archer",
+        enabled: true,
+        hasWebhook: true,
+        pushWeapon: true,
+        pushArmour: false,
+        lastWeaponScannedAt: "2026-11-30T06:00:00Z",
+        lastArmourScannedAt: null,
+        weaponSweepComplete: false,
+      },
+    ]);
+    expect(picked).toEqual({ jobId: "archer", slot: "weapon" });
   });
 
   it("builds shared Spotlight grouped queries for gte/gt/eq/lt and checks default superset coverage", () => {

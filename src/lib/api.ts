@@ -359,6 +359,11 @@ export interface SaveDiscordPushPayload {
     enabled: boolean;
     cooldownMinutes: number;
     topN: number;
+    pushOnPriceDrop: boolean;
+    minDropPct: number;
+    summaryEnabled: boolean;
+    summaryHoursTw: number[];
+    summaryReplacePrevious: boolean;
   };
   jobs: Array<{
     jobId: SpotlightJobId;
@@ -388,11 +393,12 @@ export async function saveDiscordPushAdminState(
 
 export async function testDiscordPushJob(
   jobId: SpotlightJobId,
+  mode: "alert" | "summary" = "alert",
 ): Promise<{ ok: boolean; sentAt: string }> {
   return fetchJson("/api/admin/discord-push/test", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ jobId }),
+    body: JSON.stringify({ jobId, mode }),
   });
 }
 

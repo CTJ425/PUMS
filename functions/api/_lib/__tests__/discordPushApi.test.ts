@@ -485,4 +485,178 @@ describe("Admin Auth + Discord Push + Metrics API Smoke & Integration (v0.7.0)",
     expect(calledUrl).toBe("https://example.supabase.co/rest/v1/discord_job_rules?select=job_id");
     expect(calledApiKey).toBe("sb_secret_trimmed");
   });
+
+  it("saves v1.0 config fields, accepts weaponThreshold=150, resets baseline_seeded on rule loosening, and sends Top-5 board test preview", async () => {
+    const rawToken = "b".repeat(64);
+    const cookiePair = `__Host-pums_admin_session=${rawToken}`;
+    let savedConfigRow: Record<string, unknown> = {
+      id: "default",
+      enabled: false,
+      cooldown_minutes: 360,
+      top_n: 3,
+      push_on_price_drop: false,
+      min_drop_pct: 5,
+      summary_enabled: false,
+      summary_hours_tw: [12, 21],
+      summary_replace_previous: false,
+      updated_at: null,
+    };
+    const jobRows = new Map<string, Record<string, unknown>>([
+      [
+        "warrior",
+        {
+          job_id: "warrior",
+          enabled: true,
+          webhook_url: PARENT_WEBHOOK,
+          webhook_id: "111111111111111111",
+          webhook_preview: ".../webhooks/111111…/6789-_",
+          push_weapon: true,
+          weapon_op: "gte",
+          weapon_threshold: 45,
+          weapon_max_price: null,
+          push_armour: true,
+          armour_op: "gte",
+          armour_threshold: 18,
+          armour_max_price: null,
+          weapon_baseline_seeded: true,
+          armour_baseline_seeded: true,
+          last_weapon_scanned_at: null,
+          last_armour_scanned_at: null,
+          last_test_sent_at: null,
+          last_error: null,
+          updated_at: null,
+        },
+      ],
+    ]);
+    let lastBoardImageUrl = "";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/rest/v1/admin_sessions")) {
+        return new Response(
+          JSON.stringify([{ admin_id: "admin", expires_at: "2099-01-01T00:00:00Z" }]),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/rest/v1/admin_accounts")) {
+        return new Response(JSON.stringify([{ username: "admin" }]), { status: 200 });
+      }
+      if (url.includes("/rest/v1/discord_push_config")) {
+        if (method === "GET") return new Response(JSON.stringify([savedConfigRow]), { status: 200 });
+        if (method === "POST") {
+          const rows = JSON.parse(String(init?.body ?? "[]")) as Record<string, unknown>[];
+          savedConfigRow = { ...savedConfigRow, ...rows[0] };
+          return new Response(null, { status: 201 });
+        }
+      }
+      if (url.includes("/rest/v1/discord_job_rules")) {
+        if (method === "GET") {
+          const match = /job_id=eq\.([a-z]+)/.exec(url);
+          if (match) {
+            const hit = jobRows.get(match[1]);
+            return new Response(JSON.stringify(hit ? [hit] : []), { status: 200 });
+          }
+          return new Response(JSON.stringify([...jobRows.values()]), { status: 200 });
+        }
+        if (method === "POST") {
+          const rows = JSON.parse(String(init?.body ?? "[]")) as Record<string, unknown>[];
+          for (const r of rows) {
+            jobRows.set(String(r.job_id), { ...(jobRows.get(String(r.job_id)) ?? {}), ...r });
+          }
+          return new Response(null, { status: 201 });
+        }
+        if (method === "PATCH") {
+          return new Response(null, { status: 204 });
+        }
+      }
+      if (url.includes("/rest/v1/api_logs")) {
+        return new Response(null, { status: 201 });
+      }
+      if (url.startsWith("https://discord.com/api/webhooks/")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          embeds?: Array<{ image?: { url?: string } }>;
+        };
+        lastBoardImageUrl = body.embeds?.[0]?.image?.url ?? "";
+        return new Response(null, { status: 204 });
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    // Rejects >6 summary hours
+    const tooManyHours = await adminPushPut(
+      makeCtx(
+        new Request("https://pums.pages.dev/api/admin/discord-push", {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: cookiePair,
+            Origin: "https://pums.pages.dev",
+          },
+          body: JSON.stringify({
+            config: { summaryHoursTw: [0, 4, 8, 12, 16, 20, 23] },
+          }),
+        }),
+      ),
+    );
+    expect(tooManyHours.status).toBe(400);
+
+    // Accepts weaponThreshold=150 and loosening warrior threshold 45 -> 30 resets weapon_baseline_seeded
+    const okPut = await adminPushPut(
+      makeCtx(
+        new Request("https://pums.pages.dev/api/admin/discord-push", {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: cookiePair,
+            Origin: "https://pums.pages.dev",
+          },
+          body: JSON.stringify({
+            config: {
+              enabled: true,
+              pushOnPriceDrop: true,
+              minDropPct: 10,
+              summaryEnabled: true,
+              summaryHoursTw: [12, 21],
+              summaryReplacePrevious: true,
+            },
+            jobs: [
+              { jobId: "warrior", enabled: true, weaponThreshold: 30, armourThreshold: 18 },
+              { jobId: "archer", enabled: false, weaponThreshold: 150 },
+            ],
+          }),
+        }),
+      ),
+    );
+    expect(okPut.status).toBe(200);
+    expect(savedConfigRow).toMatchObject({
+      push_on_price_drop: true,
+      min_drop_pct: 10,
+      summary_enabled: true,
+      summary_hours_tw: [12, 21],
+      summary_replace_previous: true,
+    });
+    expect(jobRows.get("warrior")?.weapon_baseline_seeded).toBe(false);
+    expect(jobRows.get("warrior")?.armour_baseline_seeded).toBe(true);
+    expect(jobRows.get("archer")?.weapon_threshold).toBe(150);
+
+    // mode="summary" sends signed /api/card/board URL
+    const summaryTestRes = await adminPushTest(
+      makeCtx(
+        new Request("https://pums.pages.dev/api/admin/discord-push/test", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: cookiePair,
+            Origin: "https://pums.pages.dev",
+          },
+          body: JSON.stringify({ jobId: "warrior", mode: "summary" }),
+        }),
+      ),
+    );
+    expect(summaryTestRes.status).toBe(200);
+    expect(lastBoardImageUrl).toMatch(
+      /^https:\/\/pums\.pages\.dev\/api\/card\/board\?d=.+&s=[A-Za-z0-9_-]{22}$/,
+    );
+  });
 });

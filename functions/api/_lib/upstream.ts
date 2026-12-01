@@ -3,6 +3,7 @@ import { canonicalizeItemKey } from "../../../shared/itemKey.ts";
 import { computePeriodAvgMedian } from "../../../shared/marketMath.ts";
 import type { TimeseriesResponse, UpstreamEnvelope } from "../../../shared/types.ts";
 import { emitLog } from "./logger.ts";
+import { buildIconMapPayloadFromRaw, ICON_MAP_KV_KEY } from "./itemIcons.ts";
 import { upsertBenchmarkCacheBatch } from "./supabaseCache.ts";
 
 export interface PagesEnv {
@@ -1250,6 +1251,16 @@ export async function handleDictProxy(
 
   if (env.MARKET_CACHE) {
     ctx.waitUntil(env.MARKET_CACHE.put(kvKey, text, { expirationTtl: 86400 }).catch(() => {}));
+    if (name === "items") {
+      const iconMap = buildIconMapPayloadFromRaw(text);
+      if (iconMap) {
+        ctx.waitUntil(
+          env.MARKET_CACHE.put(ICON_MAP_KV_KEY, JSON.stringify(iconMap), {
+            expirationTtl: 86400,
+          }).catch(() => {}),
+        );
+      }
+    }
   }
   if (cache) {
     ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));

@@ -1,6 +1,6 @@
 # 玩樂宇宙交易所看板（Rebirth Maple Market Companion）
 
-> 目前版本：**`v0.9.2`**（修復浮動框 PNG 與推播卡片裝備圖示解析、KV 詞典回退與測試預覽圖示）
+> 目前版本：**`v1.0.0`**（指紋差異全市場掃描、嚴格零重複 Claim-Before-Send 推播、定時 TOP 5 最低價 5 合 1 看板 PNG、楓之谷浮動框 v2 @2x 銳利渲染與完整 7,058 字庫）
 
 整合 **繁體中文雙語詞典**、**67 項官方能力與潛能進階篩選**、**各職業重點裝備即時掃描**、**30 日歷史均價價差比較（方案 A）** 與 **5 分鐘定時低價追蹤看板** 的全端 Web 應用，部署架構採用 **Cloudflare Pages（靜態前端 + Pages Functions）**、**Cloudflare Workers Cron** 與 **Supabase（PostgreSQL）**。
 

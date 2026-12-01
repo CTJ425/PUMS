@@ -1,8 +1,10 @@
 import { parseDiscordWebhookUrl } from "../../../../shared/discord.ts";
-import type {
-  DiscordJobRuleDto,
-  DiscordPushAdminState,
-  DiscordPushConfigDto,
+import {
+  buildRuleSignature,
+  extractWebhookId,
+  type DiscordJobRuleDto,
+  type DiscordPushAdminState,
+  type DiscordPushConfigDto,
 } from "../../../../shared/discordPush.ts";
 import {
   SPOTLIGHT_JOB_ORDER,
@@ -29,6 +31,11 @@ export interface DiscordPushConfigRow {
   enabled: boolean;
   cooldown_minutes: number;
   top_n: number;
+  push_on_price_drop?: boolean;
+  min_drop_pct?: number;
+  summary_enabled?: boolean;
+  summary_hours_tw?: number[];
+  summary_replace_previous?: boolean;
   updated_at: string | null;
 }
 
@@ -36,6 +43,7 @@ export interface DiscordJobRuleRow {
   job_id: SpotlightJobId;
   enabled: boolean;
   webhook_url?: string | null;
+  webhook_id?: string | null;
   webhook_preview: string | null;
   push_weapon: boolean;
   weapon_op: SpotlightStatOp;
@@ -45,6 +53,8 @@ export interface DiscordJobRuleRow {
   armour_op: SpotlightStatOp;
   armour_threshold: number;
   armour_max_price: number | null;
+  weapon_baseline_seeded?: boolean;
+  armour_baseline_seeded?: boolean;
   last_weapon_scanned_at: string | null;
   last_armour_scanned_at: string | null;
   last_test_sent_at: string | null;
@@ -52,9 +62,10 @@ export interface DiscordJobRuleRow {
   updated_at: string | null;
 }
 
-const PUBLIC_CFG_COLS = "id,enabled,cooldown_minutes,top_n,updated_at";
+const PUBLIC_CFG_COLS =
+  "id,enabled,cooldown_minutes,top_n,push_on_price_drop,min_drop_pct,summary_enabled,summary_hours_tw,summary_replace_previous,updated_at";
 const PUBLIC_JOB_COLS =
-  "job_id,enabled,webhook_preview,push_weapon,weapon_op,weapon_threshold,weapon_max_price,push_armour,armour_op,armour_threshold,armour_max_price,last_weapon_scanned_at,last_armour_scanned_at,last_test_sent_at,last_error,updated_at";
+  "job_id,enabled,webhook_id,webhook_preview,push_weapon,weapon_op,weapon_threshold,weapon_max_price,push_armour,armour_op,armour_threshold,armour_max_price,weapon_baseline_seeded,armour_baseline_seeded,last_weapon_scanned_at,last_armour_scanned_at,last_test_sent_at,last_error,updated_at";
 
 function defaultJobDto(jobId: SpotlightJobId): DiscordJobRuleDto {
   return {
@@ -84,13 +95,29 @@ function toConfigDto(row: DiscordPushConfigRow | null): DiscordPushConfigDto {
       enabled: false,
       cooldownMinutes: 360,
       topN: 3,
+      pushOnPriceDrop: false,
+      minDropPct: 5,
+      summaryEnabled: false,
+      summaryHoursTw: [12, 21],
+      summaryReplacePrevious: false,
       updatedAt: null,
     };
   }
+  const rawHours = Array.isArray(row.summary_hours_tw)
+    ? row.summary_hours_tw.filter((h) => Number.isInteger(h) && h >= 0 && h <= 23)
+    : [12, 21];
   return {
     enabled: Boolean(row.enabled),
     cooldownMinutes: row.cooldown_minutes,
     topN: row.top_n,
+    pushOnPriceDrop: Boolean(row.push_on_price_drop ?? false),
+    minDropPct:
+      typeof row.min_drop_pct === "number" && Number.isInteger(row.min_drop_pct)
+        ? row.min_drop_pct
+        : 5,
+    summaryEnabled: Boolean(row.summary_enabled ?? false),
+    summaryHoursTw: [...new Set(rawHours)].sort((a, b) => a - b),
+    summaryReplacePrevious: Boolean(row.summary_replace_previous ?? false),
     updatedAt: row.updated_at,
   };
 }
@@ -216,6 +243,11 @@ interface PutPayload {
     enabled?: unknown;
     cooldownMinutes?: unknown;
     topN?: unknown;
+    pushOnPriceDrop?: unknown;
+    minDropPct?: unknown;
+    summaryEnabled?: unknown;
+    summaryHoursTw?: unknown;
+    summaryReplacePrevious?: unknown;
   };
   jobs?: Array<{
     jobId?: unknown;
@@ -231,6 +263,20 @@ interface PutPayload {
     armourThreshold?: unknown;
     armourMaxPrice?: unknown;
   }>;
+}
+
+function isSlotRuleLoosened(
+  prev: { enabled: boolean; pushSlot: boolean; op: SpotlightStatOp; threshold: number; maxPrice: number | null } | null,
+  next: { enabled: boolean; pushSlot: boolean; op: SpotlightStatOp; threshold: number; maxPrice: number | null },
+): boolean {
+  if (!next.enabled || !next.pushSlot) return false;
+  if (!prev || !prev.enabled || !prev.pushSlot) return true;
+  if (prev.op !== next.op) return true;
+  if ((next.op === "gte" || next.op === "gt") && next.threshold < prev.threshold) return true;
+  if (next.op === "lt" && next.threshold > prev.threshold) return true;
+  if (next.op === "eq" && next.threshold !== prev.threshold) return true;
+  if (prev.maxPrice != null && (next.maxPrice == null || next.maxPrice > prev.maxPrice)) return true;
+  return false;
 }
 
 export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) => {
@@ -265,12 +311,46 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
         ? cfgIn.cooldownMinutes
         : current.state.config.cooldownMinutes;
     const topN = typeof cfgIn.topN === "number" ? cfgIn.topN : current.state.config.topN;
+    const pushOnPriceDrop =
+      typeof cfgIn.pushOnPriceDrop === "boolean"
+        ? cfgIn.pushOnPriceDrop
+        : current.state.config.pushOnPriceDrop;
+    const minDropPct =
+      typeof cfgIn.minDropPct === "number" ? cfgIn.minDropPct : current.state.config.minDropPct;
+    const summaryEnabled =
+      typeof cfgIn.summaryEnabled === "boolean"
+        ? cfgIn.summaryEnabled
+        : current.state.config.summaryEnabled;
+    const summaryReplacePrevious =
+      typeof cfgIn.summaryReplacePrevious === "boolean"
+        ? cfgIn.summaryReplacePrevious
+        : current.state.config.summaryReplacePrevious;
+    let summaryHoursTw = current.state.config.summaryHoursTw;
+    if (cfgIn.summaryHoursTw !== undefined) {
+      if (!Array.isArray(cfgIn.summaryHoursTw)) {
+        return privateJsonResponse({ error: "定時排行榜時段須為整數陣列（0 ~ 23）。" }, 400);
+      }
+      const normalized: number[] = [];
+      for (const h of cfgIn.summaryHoursTw) {
+        if (typeof h !== "number" || !Number.isInteger(h) || h < 0 || h > 23) {
+          return privateJsonResponse({ error: "定時排行榜時段須為 0 ~ 23 的整點。" }, 400);
+        }
+        if (!normalized.includes(h)) normalized.push(h);
+      }
+      if (normalized.length > 6) {
+        return privateJsonResponse({ error: "定時排行榜每日最多勾選 6 個整點時段。" }, 400);
+      }
+      summaryHoursTw = normalized.sort((a, b) => a - b);
+    }
 
     if (!Number.isInteger(cooldownMinutes) || cooldownMinutes < 5 || cooldownMinutes > 10080) {
       return privateJsonResponse({ error: "冷卻時間須為 5 ~ 10080 分鐘之間的整數。" }, 400);
     }
     if (!Number.isInteger(topN) || topN < 1 || topN > 5) {
       return privateJsonResponse({ error: "單次推送筆數須介於 1 ~ 5 之間。" }, 400);
+    }
+    if (!Number.isInteger(minDropPct) || minDropPct < 1 || minDropPct > 50) {
+      return privateJsonResponse({ error: "降價通知門檻須介於 1% ~ 50% 之間。" }, 400);
     }
 
     const jobsInput = Array.isArray(body.jobs) ? body.jobs : [];
@@ -323,10 +403,12 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
       }
 
       let jobWebhookUrl = prevRow?.webhook_url ?? null;
+      let jobWebhookId = prevRow?.webhook_id ?? extractWebhookId(prevRow?.webhook_url);
       let jobWebhookPreview = prevRow?.webhook_preview ?? null;
 
       if (item.clearWebhook === true) {
         jobWebhookUrl = null;
+        jobWebhookId = null;
         jobWebhookPreview = null;
       } else if (typeof item.webhookUrl === "string" && item.webhookUrl.trim()) {
         const parsed = parseDiscordWebhookUrl(item.webhookUrl);
@@ -334,24 +416,78 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
           return privateJsonResponse({ error: `${jobId} Webhook 無效：${parsed.error}` }, 400);
         }
         jobWebhookUrl = parsed.url;
+        jobWebhookId = parsed.webhookId;
         jobWebhookPreview = parsed.preview;
       }
 
+      const nextEnabled =
+        typeof item.enabled === "boolean" ? item.enabled : (prevRow?.enabled ?? false);
+      const nextPushWeapon =
+        typeof item.pushWeapon === "boolean" ? item.pushWeapon : (prevRow?.push_weapon ?? true);
+      const nextPushArmour =
+        typeof item.pushArmour === "boolean" ? item.pushArmour : (prevRow?.push_armour ?? true);
+
+      const weaponLoosened = isSlotRuleLoosened(
+        prevRow
+          ? {
+              enabled: prevRow.enabled,
+              pushSlot: prevRow.push_weapon,
+              op: prevRow.weapon_op,
+              threshold: prevRow.weapon_threshold,
+              maxPrice: prevRow.weapon_max_price,
+            }
+          : null,
+        {
+          enabled: nextEnabled,
+          pushSlot: nextPushWeapon,
+          op: weaponOp,
+          threshold: wThreshold.value,
+          maxPrice: wMaxPrice.value,
+        },
+      );
+      const armourLoosened = isSlotRuleLoosened(
+        prevRow
+          ? {
+              enabled: prevRow.enabled,
+              pushSlot: prevRow.push_armour,
+              op: prevRow.armour_op,
+              threshold: prevRow.armour_threshold,
+              maxPrice: prevRow.armour_max_price,
+            }
+          : null,
+        {
+          enabled: nextEnabled,
+          pushSlot: nextPushArmour,
+          op: armourOp,
+          threshold: aThreshold.value,
+          maxPrice: aMaxPrice.value,
+        },
+      );
+
       jobUpserts.push({
         job_id: jobId,
-        enabled: typeof item.enabled === "boolean" ? item.enabled : (prevRow?.enabled ?? false),
+        enabled: nextEnabled,
         webhook_url: jobWebhookUrl,
+        webhook_id: jobWebhookId,
         webhook_preview: jobWebhookPreview,
-        push_weapon:
-          typeof item.pushWeapon === "boolean" ? item.pushWeapon : (prevRow?.push_weapon ?? true),
+        push_weapon: nextPushWeapon,
         weapon_op: weaponOp,
         weapon_threshold: wThreshold.value,
         weapon_max_price: wMaxPrice.value,
-        push_armour:
-          typeof item.pushArmour === "boolean" ? item.pushArmour : (prevRow?.push_armour ?? true),
+        push_armour: nextPushArmour,
         armour_op: armourOp,
         armour_threshold: aThreshold.value,
         armour_max_price: aMaxPrice.value,
+        rule_signature: buildRuleSignature({
+          weaponOp,
+          weaponThreshold: wThreshold.value,
+          weaponMaxPrice: wMaxPrice.value,
+          armourOp,
+          armourThreshold: aThreshold.value,
+          armourMaxPrice: aMaxPrice.value,
+        }),
+        weapon_baseline_seeded: weaponLoosened ? false : (prevRow?.weapon_baseline_seeded ?? false),
+        armour_baseline_seeded: armourLoosened ? false : (prevRow?.armour_baseline_seeded ?? false),
         last_error: null,
       });
     }
@@ -368,6 +504,11 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
             enabled,
             cooldown_minutes: cooldownMinutes,
             top_n: topN,
+            push_on_price_drop: pushOnPriceDrop,
+            min_drop_pct: minDropPct,
+            summary_enabled: summaryEnabled,
+            summary_hours_tw: summaryHoursTw,
+            summary_replace_previous: summaryReplacePrevious,
           },
         ]),
       },

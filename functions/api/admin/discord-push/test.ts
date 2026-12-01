@@ -1,9 +1,15 @@
 import {
   classifyDiscordError,
+  getTaiwanTimeParts,
   resolveJobWebhookTarget,
 } from "../../../../shared/discordPush.ts";
 import { SPOTLIGHT_JOBS, isSpotlightJobId, type SpotlightJobId } from "../../../../shared/spotlight.ts";
-import { buildSignedTooltipUrl, type TooltipCardPayload } from "../../../../shared/tooltipCard.ts";
+import {
+  buildSignedBoardUrl,
+  buildSignedTooltipUrl,
+  type TooltipCardPayload,
+  type Top5BoardPayload,
+} from "../../../../shared/tooltipCard.ts";
 import { emitLog } from "../../_lib/logger.ts";
 import {
   isSupabaseConfigured,
@@ -88,6 +94,62 @@ function buildSampleTestTooltipPayload(jobId: SpotlightJobId): TooltipCardPayloa
   };
 }
 
+function buildSampleTestBoardPayload(jobId: SpotlightJobId, nowMs: number): Top5BoardPayload {
+  const sample = buildSampleTestTooltipPayload(jobId);
+  const jobLabel = SPOTLIGHT_JOBS[jobId].labelZh;
+  const { timeLabel } = getTaiwanTimeParts(nowMs);
+  return {
+    jb: jobLabel,
+    sl: "武器",
+    ru: jobId === "magician" ? "魔攻 ≥ 12%" : "物攻 ≥ 28",
+    ts: timeLabel,
+    it: [
+      {
+        r: 1,
+        t: sample.t,
+        g: "傳說",
+        st: sample.st,
+        p: 68_000_000,
+        a: 92_000_000,
+        c: 2,
+        m: sample.m,
+        sc: "餘2卷/+5/加工",
+        pt: sample.pt.slice(0, 2).join(" / "),
+        tag: "CROWN",
+        ic: sample.ic,
+      },
+      {
+        r: 2,
+        t: `${sample.st} 範例二 (+1)`,
+        g: "罕見",
+        st: sample.st,
+        p: 75_000_000,
+        a: 90_000_000,
+        c: 1,
+        m: sample.m,
+        sc: "餘3卷/+3/加工",
+        pt: sample.pt.slice(0, 2).join(" / "),
+        tag: "DROP",
+        dropPct: 12,
+        ic: sample.ic,
+      },
+      {
+        r: 3,
+        t: `${sample.st} 範例三`,
+        g: "稀有",
+        st: sample.st,
+        p: 88_000_000,
+        c: 3,
+        m: sample.m,
+        sc: "餘5卷/未加工",
+        pt: sample.pt[0] ?? "",
+        tag: "NEW",
+        ic: sample.ic,
+      },
+    ],
+  };
+}
+
 export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, waitUntil }) => {
   const startedAt = Date.now();
   try {
@@ -102,9 +164,9 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, wai
       return privateJsonResponse({ error: "Supabase is not configured" }, 503);
     }
 
-    let body: { jobId?: unknown };
+    let body: { jobId?: unknown; mode?: unknown };
     try {
-      body = (await request.json()) as { jobId?: unknown };
+      body = (await request.json()) as { jobId?: unknown; mode?: unknown };
     } catch {
       return privateJsonResponse({ error: "Invalid JSON body" }, 400);
     }
@@ -113,6 +175,7 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, wai
       return privateJsonResponse({ error: "無效的職業代碼。" }, 400);
     }
     const jobId = rawJobId;
+    const mode: "alert" | "summary" = body.mode === "summary" ? "summary" : "alert";
 
     const jobRes = await supabaseFetch<DiscordJobRuleRow[]>(
       env,
@@ -146,11 +209,20 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, wai
     const nowIso = new Date().toISOString();
     const jobLabel = SPOTLIGHT_JOBS[jobId].labelZh;
     const origin = new URL(request.url).origin;
-    const sampleImageUrl = await buildSignedTooltipUrl(
-      origin,
-      buildSampleTestTooltipPayload(jobId),
-      env.SUPABASE_SERVICE_ROLE_KEY!.trim(),
-    );
+    const secret = env.SUPABASE_SERVICE_ROLE_KEY!.trim();
+    const sampleImageUrl =
+      mode === "summary"
+        ? await buildSignedBoardUrl(origin, buildSampleTestBoardPayload(jobId, startedAt), secret)
+        : await buildSignedTooltipUrl(origin, buildSampleTestTooltipPayload(jobId), secret);
+
+    const embedTitle =
+      mode === "summary"
+        ? `📊 測試 TOP 5 看板預覽｜${jobLabel}專屬推送頻道`
+        : `✅ 測試連線成功｜${jobLabel}專屬推送頻道`;
+    const embedDesc =
+      mode === "summary"
+        ? `此頻道定時 TOP 5 最低價看板預覽（實際定時發送將讀取全市場最新快照）。`
+        : `此頻道已成功綁定 **${jobLabel}** 的職業重點裝備自動推送（下方為楓之谷浮動框卡片預覽）。`;
 
     let discordRes: Response;
     let discordText = "";
@@ -169,9 +241,9 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, wai
           username: "PUMS 交易所撿便宜機器人",
           embeds: [
             {
-              title: `✅ 測試連線成功｜${jobLabel}專屬推送頻道`,
-              description: `此頻道已成功綁定 **${jobLabel}** 的職業重點裝備自動推送（下方為楓之谷浮動框卡片預覽）。`,
-              color: 0x15803d,
+              title: embedTitle,
+              description: embedDesc,
+              color: mode === "summary" ? 0xd97706 : 0x15803d,
               image: { url: sampleImageUrl },
               timestamp: nowIso,
             },
@@ -289,6 +361,7 @@ export const onRequestPost: PagesFunction<PagesEnv> = async ({ request, env, wai
         status: 200,
         ms: Date.now() - startedAt,
         jobId,
+        mode,
         reason: "ok",
       },
       env,
