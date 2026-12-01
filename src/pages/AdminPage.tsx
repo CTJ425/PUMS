@@ -424,7 +424,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
         className="sticky top-0 z-30 border-b"
         style={{ borderColor: "var(--border)", backgroundColor: "var(--bg-surface)" }}
       >
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2.5 px-4 py-3">
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -478,7 +478,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
             <div
               role="tablist"
               aria-label="管理後台功能分頁"
-              className="mx-auto flex max-w-6xl gap-4 px-4"
+              className="mx-auto flex max-w-6xl gap-5 overflow-x-auto whitespace-nowrap px-4"
             >
               <button
                 id="admin-page-tab-discord"
@@ -1167,15 +1167,15 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
                         尚無推播紀錄，待下次 2 分鐘排程或發送測試推送後即會顯示。
                       </p>
                     ) : (
-                      <table className="w-full text-left text-[11px]">
+                      <table className="w-full min-w-[680px] text-left text-xs">
                         <thead style={{ color: "var(--text-secondary)" }}>
                           <tr className="border-b" style={{ borderColor: "var(--border)" }}>
-                            <th className="px-3 py-2">時間</th>
-                            <th className="px-3 py-2">類型</th>
-                            <th className="px-3 py-2">職業 / 部位</th>
-                            <th className="px-3 py-2">狀態</th>
-                            <th className="px-3 py-2 text-right">耗時</th>
-                            <th className="px-3 py-2">推播內容／說明</th>
+                            <th className="px-3.5 py-2.5 font-semibold">時間</th>
+                            <th className="px-3.5 py-2.5 font-semibold">類型</th>
+                            <th className="px-3.5 py-2.5 font-semibold">職業 / 部位</th>
+                            <th className="px-3.5 py-2.5 font-semibold">狀態</th>
+                            <th className="px-3.5 py-2.5 text-right font-semibold">耗時</th>
+                            <th className="px-3.5 py-2.5 font-semibold">推播內容／說明</th>
                           </tr>
                         </thead>
                         <tbody>

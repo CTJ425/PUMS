@@ -1,5 +1,5 @@
 import { useMemo, useRef } from "react";
-import { Bookmark, BookmarkCheck, RefreshCw, RotateCcw } from "lucide-react";
+import { Bookmark, BookmarkCheck, ChevronRight, RefreshCw, RotateCcw } from "lucide-react";
 import { getCategoryLabelZhTw } from "../../shared/categories.ts";
 import { canonicalizeItemKey } from "../../shared/itemKey.ts";
 import type { GroupedItem } from "../../shared/types.ts";
@@ -21,6 +21,43 @@ export interface FilterChipItem {
   label: string;
   onRemove: () => void;
 }
+
+const SORT_OPTIONS: ReadonlyArray<{
+  value: `${TableSortColumn}:${SortDirection}`;
+  col: TableSortColumn;
+  dir: SortDirection;
+  label: string;
+  shortLabel: string;
+}> = [
+  {
+    value: "minPrice:ascending",
+    col: "minPrice",
+    dir: "ascending",
+    label: "最低單價：低 → 高",
+    shortLabel: "最低價優先",
+  },
+  {
+    value: "minPrice:descending",
+    col: "minPrice",
+    dir: "descending",
+    label: "最低單價：高 → 低",
+    shortLabel: "最高價",
+  },
+  {
+    value: "onSaleCount:descending",
+    col: "onSaleCount",
+    dir: "descending",
+    label: "在售數量：多 → 少",
+    shortLabel: "在售數量",
+  },
+  {
+    value: "latestCreatedAt:descending",
+    col: "latestCreatedAt",
+    dir: "descending",
+    label: "最新上架優先",
+    shortLabel: "最新上架",
+  },
+];
 
 interface MarketCardListProps {
   items: GroupedItem[];
@@ -167,7 +204,7 @@ export function MarketCardList({
         </div>
       </div>
 
-      {/* Row 2: Sort Selector + Count */}
+      {/* Row 2: Segmented Sort Bar (Desktop) + Compact Select (Mobile) + Count */}
       <div
         className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border px-3 py-2"
         style={{
@@ -183,6 +220,8 @@ export function MarketCardList({
           >
             排序
           </label>
+
+          {/* Mobile compact select */}
           <select
             id="market-sort-select"
             aria-label="排序方式"
@@ -191,26 +230,50 @@ export function MarketCardList({
               const [col, dir] = e.target.value.split(":") as [TableSortColumn, SortDirection];
               onChangeSort(col, dir);
             }}
-            className="rounded-lg border px-2.5 py-1 text-xs font-medium"
+            className="rounded-lg border px-2.5 py-1 text-xs font-medium sm:hidden"
             style={{
               borderColor: "var(--border)",
               backgroundColor: "var(--bg-canvas)",
               color: "var(--text-primary)",
             }}
           >
-            <option value="minPrice:ascending">最低單價：低 → 高</option>
-            <option value="minPrice:descending">最低單價：高 → 低</option>
-            <option value="onSaleCount:descending">在售數量：多 → 少</option>
-            <option value="latestCreatedAt:descending">最新上架優先</option>
+            {SORT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
           </select>
+
+          {/* Desktop segmented pills */}
+          <div className="hidden items-center gap-1 sm:flex" role="group" aria-label="排序方式">
+            {SORT_OPTIONS.map((opt) => {
+              const active = sortSelectValue === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onChangeSort(opt.col, opt.dir)}
+                  className="rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors"
+                  style={{
+                    borderColor: active ? "var(--accent)" : "transparent",
+                    backgroundColor: active ? "var(--accent-soft)" : "transparent",
+                    color: active ? "var(--accent-text)" : "var(--text-secondary)",
+                  }}
+                >
+                  {opt.shortLabel}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        <p role="status" className="tabular-nums text-xs" style={{ color: "var(--text-secondary)" }}>
+        <p role="status" className="tabular-nums text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
           顯示 {items.length} 件商品
         </p>
       </div>
 
-      {/* Comparison Cards Stack */}
+      {/* Two-Tier Ledger Rows */}
       {requiresSubtype ? (
         <div
           className="rounded-[10px] border p-8 text-center text-sm"
@@ -227,7 +290,7 @@ export function MarketCardList({
           {Array.from({ length: 6 }).map((_, idx) => (
             <div
               key={`skeleton-card-${idx}`}
-              className="h-[74px] w-full animate-pulse rounded-[10px] border"
+              className="h-[92px] w-full animate-pulse rounded-[10px] border"
               style={{
                 backgroundColor: "var(--bg-surface)",
                 borderColor: "var(--border)",
@@ -249,7 +312,7 @@ export function MarketCardList({
       ) : (
         <div
           ref={listContainerRef}
-          className="space-y-2.5 transition-opacity"
+          className="space-y-2 transition-opacity"
           style={{ opacity: loading ? 0.65 : 1 }}
           aria-busy={loading}
         >
@@ -281,101 +344,139 @@ export function MarketCardList({
               <div
                 key={itemKey}
                 data-bench-key={benchKey}
-                className="flex items-center justify-between gap-2.5 rounded-[10px] px-3.5 py-3 transition-colors hover:border-[var(--border-strong)]"
+                className="rounded-[10px] px-3.5 py-3 transition-colors hover:border-[var(--border-strong)] sm:px-4 sm:py-3.5"
                 style={{
                   border: isSelected
-                    ? "2px solid var(--accent)"
+                    ? "1.5px solid var(--accent)"
                     : "1px solid var(--border)",
                   backgroundColor: isSelected
-                    ? "color-mix(in srgb, var(--accent-soft) 35%, var(--bg-surface))"
+                    ? "color-mix(in srgb, var(--accent-soft) 45%, var(--bg-surface))"
                     : "var(--bg-surface)",
                 }}
               >
-                {/* Primary Card Action Button */}
-                <button
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => onInspect(item)}
-                  className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-3 text-left sm:flex-nowrap"
-                >
-                  <div className="flex min-w-0 flex-1 items-center gap-3">
-                    <ItemThumb src={iconUrl} alt={zhTw} />
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex flex-wrap items-baseline gap-2">
-                        <span
-                          className="truncate text-[15px] font-bold leading-snug"
-                          style={{ color: "var(--text-primary)" }}
-                        >
-                          {zhTw}
-                        </span>
-                        {subtitle && (
+                {/* Tier 1: Identity + Price/Spread + Bookmark */}
+                <div className="flex items-start justify-between gap-2.5">
+                  <button
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => onInspect(item)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      {/* Left: Icon + Title + Subtitle */}
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <ItemThumb src={iconUrl} alt={zhTw} />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                            <span
+                              className="truncate text-[15px] font-bold leading-snug"
+                              style={{ color: "var(--text-primary)" }}
+                            >
+                              {zhTw}
+                            </span>
+                            {subtitle && (
+                              <span
+                                className="truncate text-xs"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {subtitle}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Right: Prominent Price + Spread + Desktop Stock */}
+                      <div className="flex shrink-0 items-center gap-2.5 sm:gap-3.5">
+                        <div className="tabular-nums text-right leading-tight">
+                          <div
+                            className="text-[15px] font-bold sm:text-base"
+                            style={{ color: "var(--accent-text)" }}
+                          >
+                            {formatMesoExact(item.minPrice)}
+                          </div>
+                          {item.minPrice >= 1e4 && (
+                            <div
+                              className="mt-0.5 text-[11px] font-semibold sm:text-xs"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {formatMesoCompact(item.minPrice)}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="hidden items-center gap-2.5 sm:flex">
+                          <AvgSpreadBadge
+                            currentPrice={item.minPrice}
+                            benchmark={benchmarkMap.get(benchKey)}
+                          />
                           <span
-                            className="hidden truncate text-xs sm:inline"
+                            className="tabular-nums whitespace-nowrap text-xs font-medium"
                             style={{ color: "var(--text-secondary)" }}
                           >
-                            {subtitle}
+                            在售 {item.onSaleCount.toLocaleString("zh-TW")} 件
                           </span>
-                        )}
+                        </div>
                       </div>
+                    </div>
+
+                    {/* Tier 2: Dedicated Full-Width Breathable Stat Strip (never cramped) */}
+                    <div className="mt-2.5 sm:pl-[52px]">
                       <StatBadges
                         extra={item.itemOption}
+                        maxStats={5}
+                        maxPotentials={3}
                         fallbackCategoryLabel={catFallback}
                       />
                     </div>
-                  </div>
 
-                  {/* Right Info inside primary button: Dual-line Price + 30d Avg Diff + Stock */}
-                  <div className="flex w-full shrink-0 flex-wrap items-center justify-end gap-2 sm:w-auto sm:flex-nowrap sm:gap-3">
-                    <div className="tabular-nums text-right leading-tight">
-                      <div
-                        className="text-base font-bold"
-                        style={{ color: "var(--accent-text)" }}
-                      >
-                        {formatMesoExact(item.minPrice)}
-                      </div>
-                      {item.minPrice >= 1e4 && (
-                        <div
-                          className="text-xs font-semibold"
+                    {/* Mobile Tier 3: Spread + Stock + Detail Cue */}
+                    <div
+                      className="mt-2.5 flex items-center justify-between gap-2 border-t pt-2 sm:hidden"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      <div className="flex items-center gap-2">
+                        <AvgSpreadBadge
+                          currentPrice={item.minPrice}
+                          benchmark={benchmarkMap.get(benchKey)}
+                        />
+                        <span
+                          className="tabular-nums text-xs font-medium"
                           style={{ color: "var(--text-secondary)" }}
                         >
-                          {formatMesoCompact(item.minPrice)}
-                        </div>
-                      )}
+                          在售 {item.onSaleCount.toLocaleString("zh-TW")} 件
+                        </span>
+                      </div>
+                      <span
+                        className="inline-flex items-center gap-0.5 text-xs font-semibold"
+                        style={{ color: "var(--accent-text)" }}
+                      >
+                        詳情
+                        <ChevronRight size={13} aria-hidden="true" />
+                      </span>
                     </div>
+                  </button>
 
-                    <AvgSpreadBadge
-                      currentPrice={item.minPrice}
-                      benchmark={benchmarkMap.get(benchKey)}
-                    />
-
-                    <span
-                      className="tabular-nums whitespace-nowrap text-xs font-medium"
-                      style={{ color: "var(--text-secondary)" }}
-                    >
-                      在售 {item.onSaleCount.toLocaleString("zh-TW")} 件
-                    </span>
-                  </div>
-                </button>
-
-                {/* Sibling Bookmark Action Button */}
-                <button
-                  type="button"
-                  onClick={() => onTrack(item)}
-                  aria-label={isTracked ? `已在追蹤清單：${zhTw}` : `加入追蹤：${zhTw}`}
-                  title={isTracked ? "已追蹤（點此更新／查看）" : "加入 5 分鐘低價追蹤"}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors hover:bg-[var(--bg-subtle)]"
-                  style={{
-                    borderColor: isTracked ? "var(--accent)" : "var(--border)",
-                    backgroundColor: isTracked ? "var(--accent-soft)" : "var(--bg-surface)",
-                    color: isTracked ? "var(--accent-text)" : "var(--text-secondary)",
-                  }}
-                >
-                  {isTracked ? (
-                    <BookmarkCheck size={15} aria-hidden="true" />
-                  ) : (
-                    <Bookmark size={15} aria-hidden="true" />
-                  )}
-                </button>
+                  {/* Sibling Bookmark Action Button */}
+                  <button
+                    type="button"
+                    onClick={() => onTrack(item)}
+                    aria-label={isTracked ? `已在追蹤清單：${zhTw}` : `加入追蹤：${zhTw}`}
+                    title={isTracked ? "已追蹤（點此更新／查看）" : "加入 5 分鐘低價追蹤"}
+                    className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border transition-colors hover:bg-[var(--bg-subtle)]"
+                    style={{
+                      borderColor: isTracked ? "var(--accent)" : "var(--border)",
+                      backgroundColor: isTracked ? "var(--accent-soft)" : "var(--bg-surface)",
+                      color: isTracked ? "var(--accent-text)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {isTracked ? (
+                      <BookmarkCheck size={15} aria-hidden="true" />
+                    ) : (
+                      <Bookmark size={15} aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
               </div>
             );
           })}

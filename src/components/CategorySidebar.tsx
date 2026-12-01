@@ -424,7 +424,7 @@ export function CategorySidebar({
   return (
     <aside
       aria-label="商品分類與屬性篩選"
-      className="w-full shrink-0 rounded-[10px] border lg:sticky lg:top-[112px] lg:flex lg:max-h-[calc(100dvh-128px)] lg:w-[252px] lg:flex-col lg:overflow-hidden"
+      className="w-full shrink-0 rounded-[10px] border lg:sticky lg:top-[108px] lg:flex lg:max-h-[calc(100dvh-124px)] lg:w-[228px] lg:flex-col lg:overflow-hidden"
       style={{
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border)",

@@ -41,25 +41,32 @@ function getGradeBadgeStyle(grade: number | null): {
   }
 }
 
-/** Shared color-coded potential grade and equipment stat badges for cards and inspector panels. */
+/** Shared grouped potential-grade and equipment-stat badges for Two-Tier Ledger rows and inspector panels. */
 export function StatBadges({
   extra,
-  maxStats = 4,
+  maxStats = 5,
   maxPotentials = 3,
   fallbackCategoryLabel,
 }: StatBadgesProps) {
   const stats = decodeStatChips(extra);
   const pot = decodePotentials(extra);
   const visibleStats = stats.slice(0, maxStats);
-  const visiblePotLines = pot?.lines.slice(0, maxPotentials) ?? [];
-  const hasAny = Boolean(pot?.gradeLabel || visibleStats.length > 0 || visiblePotLines.length > 0);
+  const allPotLines = pot?.lines ?? [];
+  const visiblePotLines = allPotLines.slice(0, maxPotentials);
+  const hiddenCount =
+    Math.max(0, stats.length - visibleStats.length) +
+    Math.max(0, allPotLines.length - visiblePotLines.length);
 
-  if (!hasAny) {
+  const hasGrade = Boolean(pot?.gradeLabel && pot.grade !== 0);
+  const hasStats = visibleStats.length > 0;
+  const hasPotGroup = hasGrade || visiblePotLines.length > 0;
+
+  if (!hasStats && !hasPotGroup) {
     if (!fallbackCategoryLabel) return null;
     return (
-      <div className="flex flex-wrap items-center gap-1">
+      <div className="flex flex-wrap items-center gap-1.5">
         <span
-          className="rounded border px-1.5 py-0.5 text-[11px] font-medium"
+          className="whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-medium"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--bg-subtle)",
@@ -75,23 +82,11 @@ export function StatBadges({
   const gradeStyle = getGradeBadgeStyle(pot?.grade ?? null);
 
   return (
-    <div className="flex flex-wrap items-center gap-1">
-      {pot?.gradeLabel && pot.grade !== 0 && (
-        <span
-          className="rounded border px-1.5 py-0.5 text-[11px] font-semibold"
-          style={{
-            backgroundColor: gradeStyle.bg,
-            color: gradeStyle.text,
-            borderColor: gradeStyle.border,
-          }}
-        >
-          {pot.gradeLabel}
-        </span>
-      )}
+    <div className="flex flex-wrap items-center gap-1.5">
       {visibleStats.map((chip) => (
         <span
           key={chip}
-          className="rounded border px-1.5 py-0.5 text-[11px] font-medium tabular-nums"
+          className="tabular-nums whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-medium leading-4"
           style={{
             borderColor: "var(--border)",
             backgroundColor: "var(--bg-subtle)",
@@ -101,10 +96,32 @@ export function StatBadges({
           {chip}
         </span>
       ))}
+
+      {hasStats && hasPotGroup && (
+        <span
+          aria-hidden="true"
+          className="mx-0.5 hidden h-3.5 w-px sm:inline-block"
+          style={{ backgroundColor: "var(--border-strong)" }}
+        />
+      )}
+
+      {hasGrade && pot?.gradeLabel && (
+        <span
+          className="whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-semibold leading-4"
+          style={{
+            backgroundColor: gradeStyle.bg,
+            color: gradeStyle.text,
+            borderColor: gradeStyle.border,
+          }}
+        >
+          {pot.gradeLabel}
+        </span>
+      )}
+
       {visiblePotLines.map((line, idx) => (
         <span
           key={`${line}-${idx}`}
-          className="rounded border px-1.5 py-0.5 text-[11px] font-medium tabular-nums"
+          className="tabular-nums whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-medium leading-4"
           style={{
             borderColor: "color-mix(in srgb, var(--accent) 32%, transparent)",
             backgroundColor: "var(--accent-soft)",
@@ -114,6 +131,20 @@ export function StatBadges({
           {line}
         </span>
       ))}
+
+      {hiddenCount > 0 && (
+        <span
+          className="tabular-nums whitespace-nowrap rounded border px-1.5 py-0.5 text-[11px] font-medium leading-4"
+          style={{
+            borderColor: "var(--border)",
+            backgroundColor: "var(--bg-canvas)",
+            color: "var(--text-secondary)",
+          }}
+          title={`另有 ${hiddenCount} 項素質／詞綴，點選商品檢視完整明細`}
+        >
+          +{hiddenCount}
+        </span>
+      )}
     </div>
   );
 }

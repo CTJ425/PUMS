@@ -110,6 +110,7 @@ export function ItemInspector({
   const [snapshots, setSnapshots] = useState<PriceSnapshotSummary[]>([]);
   const [targetInput, setTargetInput] = useState("");
   const [savingWatch, setSavingWatch] = useState(false);
+  const [mobileSection, setMobileSection] = useState<"listings" | "trend">("listings");
   const [isModalDrawer, setIsModalDrawer] = useState(() =>
     typeof window !== "undefined" ? window.matchMedia("(max-width: 1199px)").matches : false,
   );
@@ -433,6 +434,14 @@ export function ItemInspector({
         aria-label={`${zhTwName} 商品明細與行情`}
         className="inspector-panel"
       >
+        {/* Mobile bottom-sheet drag handle */}
+        <div className="flex justify-center pt-2 sm:hidden" aria-hidden="true">
+          <span
+            className="h-1 w-10 rounded-full"
+            style={{ backgroundColor: "var(--border-strong)" }}
+          />
+        </div>
+
         {/* 1. Compact Header + Inline Joined Target Track Bar */}
         <div className="border-b p-3.5" style={{ borderColor: "var(--border)" }}>
           <div className="flex items-start justify-between gap-2.5">
@@ -628,8 +637,42 @@ export function ItemInspector({
             )}
           </div>
 
+          {/* Mobile Segmented Tab Switcher (prevents endless scrolling on phones) */}
+          <div
+            className="grid grid-cols-2 rounded-lg p-0.5 sm:hidden"
+            style={{ backgroundColor: "var(--bg-subtle)" }}
+            role="tablist"
+            aria-label="詳情檢視切換"
+          >
+            {(
+              [
+                { id: "listings" as const, label: `賣家清單 (${sortedListings.length})` },
+                { id: "trend" as const, label: `歷史走勢 (${days}天)` },
+              ] as const
+            ).map((tab) => {
+              const active = mobileSection === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setMobileSection(tab.id)}
+                  className="rounded-md py-1.5 text-xs font-semibold transition-all"
+                  style={{
+                    backgroundColor: active ? "var(--bg-surface)" : "transparent",
+                    color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                    boxShadow: active ? "0 1px 2px rgba(0, 0, 0, 0.08)" : "none",
+                  }}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
           {/* 3. Historical Chart (7天 | 30天 | 90天 segmented pill) */}
-          <section className="space-y-2">
+          <section className={mobileSection === "trend" ? "space-y-2" : "hidden space-y-2 sm:block"}>
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-xs font-bold" style={{ color: "var(--text-primary)" }}>
                 歷史成交行情與快照
@@ -732,7 +775,7 @@ export function ItemInspector({
           )}
 
           {/* 5. Seller Listings */}
-          <section className="space-y-2">
+          <section className={mobileSection === "listings" ? "space-y-2" : "hidden space-y-2 sm:block"}>
             <div className="flex items-center justify-between gap-2">
               <div>
                 <h3 className="text-xs font-bold" style={{ color: "var(--text-primary)" }}>

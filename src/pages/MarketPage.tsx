@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { X } from "lucide-react";
+import { ChevronDown, SlidersHorizontal, X } from "lucide-react";
 import { findCategoryPath, getCategoryLabelZhTw } from "../../shared/categories.ts";
 import { normalizeExtra } from "../../shared/extraKeys.ts";
 import { canonicalizeItemKey } from "../../shared/itemKey.ts";
@@ -70,6 +70,7 @@ export function MarketPage({ onOpenAdminPage }: { onOpenAdminPage?: () => void }
 
   const [advOpen, setAdvOpen] = useState(false);
   const [watchlistOpen, setWatchlistOpen] = useState(false);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [inspectTarget, setInspectTarget] = useState<InspectTarget | null>(null);
 
   const [viewMode, setViewMode] = useState<"market" | "spotlight">(() => {
@@ -462,29 +463,72 @@ export function MarketPage({ onOpenAdminPage }: { onOpenAdminPage?: () => void }
             className={
               mobileTab === "watchlist"
                 ? "hidden w-full lg:block lg:w-auto"
-                : "max-h-[44dvh] w-full overflow-y-auto lg:max-h-none lg:w-auto lg:overflow-visible"
+                : "w-full lg:w-auto"
             }
           >
-            <CategorySidebar
-              categories={market.categories}
-              selectedCategory={market.selectedCategory}
-              onSelectCategory={(cat) => {
-                if (cat !== market.selectedCategory) setInspectTarget(null);
-                market.selectCategory(cat);
-                setViewMode("market");
+            {/* Mobile collapsible filter trigger so item cards sit above the fold */}
+            <button
+              type="button"
+              aria-expanded={mobileFiltersOpen}
+              onClick={() => setMobileFiltersOpen((o) => !o)}
+              className="flex w-full items-center justify-between gap-2 rounded-[10px] border px-3.5 py-2.5 text-xs font-semibold lg:hidden"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border)",
+                color: "var(--text-primary)",
               }}
-              selectedJob={market.selectedJob}
-              supportsJobFilter={market.categoryParams.supportsJobFilter}
-              onSelectJob={(jobId) => {
-                setInspectTarget(null);
-                market.selectJob(jobId);
-                setViewMode("market");
-              }}
-              supportsOptionFilters={market.categoryParams.supportsOptionFilters}
-              optionFilters={market.optionFilters}
-              onChangeOptionFilters={market.setOptionFilters}
-              onOpenOptionsDialog={() => setAdvOpen(true)}
-            />
+            >
+              <span className="inline-flex items-center gap-2">
+                <SlidersHorizontal size={14} aria-hidden="true" style={{ color: "var(--accent-text)" }} />
+                <span>分類與素質篩選</span>
+                {filterChips.length > 0 && (
+                  <span
+                    className="tabular-nums rounded-full px-2 py-0.5 text-[11px] font-bold"
+                    style={{
+                      backgroundColor: "var(--accent-soft)",
+                      color: "var(--accent-text)",
+                    }}
+                  >
+                    {filterChips.length}
+                  </span>
+                )}
+              </span>
+              <ChevronDown
+                size={15}
+                aria-hidden="true"
+                className={mobileFiltersOpen ? "rotate-180 transition-transform" : "transition-transform"}
+                style={{ color: "var(--text-secondary)" }}
+              />
+            </button>
+
+            <div
+              className={
+                mobileFiltersOpen
+                  ? "mt-2 max-h-[55dvh] overflow-y-auto lg:mt-0 lg:block lg:max-h-none lg:overflow-visible"
+                  : "hidden lg:block"
+              }
+            >
+              <CategorySidebar
+                categories={market.categories}
+                selectedCategory={market.selectedCategory}
+                onSelectCategory={(cat) => {
+                  if (cat !== market.selectedCategory) setInspectTarget(null);
+                  market.selectCategory(cat);
+                  setViewMode("market");
+                }}
+                selectedJob={market.selectedJob}
+                supportsJobFilter={market.categoryParams.supportsJobFilter}
+                onSelectJob={(jobId) => {
+                  setInspectTarget(null);
+                  market.selectJob(jobId);
+                  setViewMode("market");
+                }}
+                supportsOptionFilters={market.categoryParams.supportsOptionFilters}
+                optionFilters={market.optionFilters}
+                onChangeOptionFilters={market.setOptionFilters}
+                onOpenOptionsDialog={() => setAdvOpen(true)}
+              />
+            </div>
           </div>
         )}
 

@@ -12,6 +12,7 @@ import {
   ArrowUp,
   Bookmark,
   BookmarkCheck,
+  ChevronRight,
   RefreshCw,
   RotateCcw,
   Shield,
@@ -733,217 +734,252 @@ export function JobSpotlightPanel({
               <div
                 key={variant.variantId}
                 data-bench-key={benchKey}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border p-3.5 transition-colors hover:border-[var(--border-strong)] sm:flex-nowrap"
+                className="rounded-[10px] border px-3.5 py-3 transition-colors hover:border-[var(--border-strong)] sm:px-4 sm:py-3.5"
                 style={{
                   borderColor: "var(--border)",
                   backgroundColor: "var(--bg-surface)",
                 }}
               >
-                {/* Left + Center Clickable Info Zone */}
-                <button
-                  type="button"
-                  onClick={() => onInspect(variant)}
-                  className="flex w-full min-w-0 flex-1 items-start gap-3 overflow-hidden text-left"
-                >
-                  <ItemThumb src={iconUrl} alt={zhTw} />
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    {/* Row 1: 物品名稱 */}
-                    <div className="flex flex-wrap items-baseline gap-2">
-                      <span
-                        className="text-[15px] font-bold leading-snug"
-                        style={{ color: "var(--text-primary)" }}
-                      >
-                        {zhTw}
-                      </span>
-                      {subtitle && (
-                        <span
-                          className="text-xs"
-                          style={{ color: "var(--text-secondary)" }}
-                        >
-                          {subtitle}
-                        </span>
-                      )}
+                {/* Tier 1: Identity + Price/Spread/Stock + Track CTA */}
+                <div className="flex items-start justify-between gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => onInspect(variant)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <ItemThumb src={iconUrl} alt={zhTw} />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                            <span
+                              className="truncate text-[15px] font-bold leading-snug"
+                              style={{ color: "var(--text-primary)" }}
+                            >
+                              {zhTw}
+                            </span>
+                            {subtitle && (
+                              <span
+                                className="truncate text-xs"
+                                style={{ color: "var(--text-secondary)" }}
+                              >
+                                {subtitle}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-2.5 sm:gap-3.5">
+                        <div className="tabular-nums text-right leading-tight">
+                          <div
+                            className="text-[15px] font-bold sm:text-base"
+                            style={{ color: "var(--accent-text)" }}
+                          >
+                            {formatMesoExact(variant.minPrice)}
+                          </div>
+                          {variant.minPrice >= 1e4 && (
+                            <div
+                              className="mt-0.5 text-[11px] font-semibold sm:text-xs"
+                              style={{ color: "var(--text-secondary)" }}
+                            >
+                              {formatMesoCompact(variant.minPrice)}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="hidden items-center gap-2.5 sm:flex">
+                          <AvgSpreadBadge
+                            currentPrice={variant.minPrice}
+                            benchmark={benchmarkMap.get(benchKey)}
+                          />
+                          <span
+                            className="tabular-nums whitespace-nowrap text-xs font-medium"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            在售 {variant.onSaleCount} 件
+                          </span>
+                        </div>
+                      </div>
                     </div>
 
-                    {/* Row 2: 潛能狀態(罕見等) ・ 總%數/強化重點 ・ 可用捲 ・ 加工 (・已衝) */}
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {variant.gradeLabel && (
+                    {/* Tier 2: Full-width breathable Stat, Scroll & Potential strips */}
+                    <div className="mt-2.5 space-y-1.5 sm:pl-[52px]">
+                      {/* Row A: 潛能階級・達標重點・可用捲・已衝・加工 */}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {variant.gradeLabel && (
+                          <span
+                            className="whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-semibold"
+                            style={{
+                              borderColor: "var(--border-strong)",
+                              backgroundColor: "var(--bg-canvas)",
+                              color: "var(--text-primary)",
+                            }}
+                          >
+                            {variant.gradeLabel}
+                          </span>
+                        )}
                         <span
-                          className="rounded border px-1.5 py-0.5 text-[11px] font-semibold"
+                          className="tabular-nums whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-bold"
                           style={{
-                            borderColor: "var(--border-strong)",
-                            backgroundColor: "var(--bg-canvas)",
-                            color: "var(--text-primary)",
-                          }}
-                        >
-                          {variant.gradeLabel}
-                        </span>
-                      )}
-                      <span
-                        className="rounded border px-1.5 py-0.5 text-[11px] font-bold tabular-nums"
-                        style={{
-                          borderColor: "color-mix(in srgb, var(--accent) 40%, transparent)",
-                          backgroundColor: "var(--accent-soft)",
-                          color: "var(--accent-text)",
-                        }}
-                      >
-                        {variant.matchedStats.length > 1
-                          ? variant.ruleSummary
-                          : `${variant.metricLabel} ${variant.metricValue}`}
-                      </span>
-
-                      {meta.upgradeRemaining != null && (
-                        <span
-                          className="tabular-nums rounded border px-1.5 py-0.5 text-[11px] font-semibold"
-                          style={{
-                            borderColor:
-                              meta.upgradeRemaining > 0
-                                ? "color-mix(in srgb, #0284c7 35%, transparent)"
-                                : "var(--border)",
-                            backgroundColor:
-                              meta.upgradeRemaining > 0
-                                ? "color-mix(in srgb, #0284c7 10%, transparent)"
-                                : "var(--bg-canvas)",
-                            color:
-                              meta.upgradeRemaining > 0
-                                ? "var(--text-primary)"
-                                : "var(--text-secondary)",
-                          }}
-                        >
-                          可用 {meta.upgradeRemaining} 卷
-                        </span>
-                      )}
-
-                      {meta.scrollApplied != null && meta.scrollApplied > 0 ? (
-                        <span
-                          className="tabular-nums rounded border px-1.5 py-0.5 text-[11px] font-semibold"
-                          style={{
-                            borderColor: "color-mix(in srgb, #d97706 40%, transparent)",
-                            backgroundColor: "color-mix(in srgb, #f59e0b 14%, transparent)",
+                            borderColor: "color-mix(in srgb, var(--accent) 40%, transparent)",
+                            backgroundColor: "var(--accent-soft)",
                             color: "var(--accent-text)",
                           }}
                         >
-                          已衝 +{meta.scrollApplied}
+                          {variant.matchedStats.length > 1
+                            ? variant.ruleSummary
+                            : `${variant.metricLabel} ${variant.metricValue}`}
                         </span>
-                      ) : (
-                        meta.scrollAttempts != null &&
-                        meta.scrollAttempts > 0 && (
+
+                        {meta.upgradeRemaining != null && (
                           <span
-                            className="tabular-nums rounded border px-1.5 py-0.5 text-[11px] font-semibold"
+                            className="tabular-nums whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-semibold"
+                            style={{
+                              borderColor:
+                                meta.upgradeRemaining > 0
+                                  ? "color-mix(in srgb, #0284c7 35%, transparent)"
+                                  : "var(--border)",
+                              backgroundColor:
+                                meta.upgradeRemaining > 0
+                                  ? "color-mix(in srgb, #0284c7 10%, transparent)"
+                                  : "var(--bg-canvas)",
+                              color:
+                                meta.upgradeRemaining > 0
+                                  ? "var(--text-primary)"
+                                  : "var(--text-secondary)",
+                            }}
+                          >
+                            可用 {meta.upgradeRemaining} 卷
+                          </span>
+                        )}
+
+                        {meta.scrollApplied != null && meta.scrollApplied > 0 ? (
+                          <span
+                            className="tabular-nums whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-semibold"
                             style={{
                               borderColor: "color-mix(in srgb, #d97706 40%, transparent)",
                               backgroundColor: "color-mix(in srgb, #f59e0b 14%, transparent)",
                               color: "var(--accent-text)",
                             }}
                           >
-                            已衝 {meta.scrollAttempts} 次
+                            已衝 +{meta.scrollApplied}
                           </span>
-                        )
-                      )}
+                        ) : (
+                          meta.scrollAttempts != null &&
+                          meta.scrollAttempts > 0 && (
+                            <span
+                              className="tabular-nums whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-semibold"
+                              style={{
+                                borderColor: "color-mix(in srgb, #d97706 40%, transparent)",
+                                backgroundColor: "color-mix(in srgb, #f59e0b 14%, transparent)",
+                                color: "var(--accent-text)",
+                              }}
+                            >
+                              已衝 {meta.scrollAttempts} 次
+                            </span>
+                          )
+                        )}
 
-                      {meta.isCrafted && (
-                        <span
-                          className="rounded border px-1.5 py-0.5 text-[11px] font-semibold"
-                          style={{
-                            borderColor: "color-mix(in srgb, #6366f1 38%, transparent)",
-                            backgroundColor: "color-mix(in srgb, #6366f1 12%, transparent)",
-                            color: "var(--text-primary)",
-                          }}
-                        >
-                          {craftedDetail ? `已加工 · ${craftedDetail}` : "已加工"}
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Row 3: 潛能數值 */}
-                    {variant.potentials.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1 text-xs">
-                        <span
-                          className="mr-0.5 text-[11px] font-semibold"
-                          style={{ color: "var(--text-secondary)" }}
-                        >
-                          潛能：
-                        </span>
-                        {variant.potentials.map((line, i) => (
+                        {meta.isCrafted && (
                           <span
-                            key={`${variant.variantId}-pot-${i}`}
-                            className="rounded border px-1.5 py-0.5 text-[11px] font-medium tabular-nums"
+                            className="whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-semibold"
                             style={{
-                              borderColor: "color-mix(in srgb, var(--accent) 28%, transparent)",
-                              backgroundColor: "var(--accent-soft)",
-                              color: "var(--accent-text)",
-                            }}
-                          >
-                            {line}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-
-                    {/* Row 4: 能力 */}
-                    {meta.stats.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-1 text-xs">
-                        <span
-                          className="mr-0.5 text-[11px] font-semibold"
-                          style={{ color: "var(--text-secondary)" }}
-                        >
-                          能力：
-                        </span>
-                        {meta.stats.map((stat) => (
-                          <span
-                            key={`${variant.variantId}-${stat}`}
-                            className="rounded border px-1.5 py-0.5 text-[11px] font-medium tabular-nums"
-                            style={{
-                              borderColor: "var(--border)",
-                              backgroundColor: "var(--bg-canvas)",
+                              borderColor: "color-mix(in srgb, #6366f1 38%, transparent)",
+                              backgroundColor: "color-mix(in srgb, #6366f1 12%, transparent)",
                               color: "var(--text-primary)",
                             }}
                           >
-                            {stat}
+                            {craftedDetail ? `已加工 · ${craftedDetail}` : "已加工"}
                           </span>
-                        ))}
+                        )}
                       </div>
-                    )}
-                  </div>
-                </button>
 
-                {/* Right Price, 30d Avg Diff, Stock & Track CTA */}
-                <div className="flex w-full shrink-0 flex-wrap items-center justify-between gap-2 sm:w-auto sm:flex-nowrap sm:justify-end sm:gap-3">
-                  <div className="tabular-nums text-right leading-tight">
-                    <div
-                      className="text-base font-bold"
-                      style={{ color: "var(--accent-text)" }}
-                    >
-                      {formatMesoExact(variant.minPrice)}
+                      {/* Row B: 潛能詞綴 */}
+                      {variant.potentials.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <span
+                            className="text-[11px] font-semibold"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            潛能
+                          </span>
+                          {variant.potentials.map((line, i) => (
+                            <span
+                              key={`${variant.variantId}-pot-${i}`}
+                              className="tabular-nums whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-medium"
+                              style={{
+                                borderColor: "color-mix(in srgb, var(--accent) 28%, transparent)",
+                                backgroundColor: "var(--accent-soft)",
+                                color: "var(--accent-text)",
+                              }}
+                            >
+                              {line}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Row C: 基礎能力 */}
+                      {meta.stats.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <span
+                            className="text-[11px] font-semibold"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            能力
+                          </span>
+                          {meta.stats.map((stat) => (
+                            <span
+                              key={`${variant.variantId}-${stat}`}
+                              className="tabular-nums whitespace-nowrap rounded border px-2 py-0.5 text-[11px] font-medium"
+                              style={{
+                                borderColor: "var(--border)",
+                                backgroundColor: "var(--bg-subtle)",
+                                color: "var(--text-primary)",
+                              }}
+                            >
+                              {stat}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                    {variant.minPrice >= 1e4 && (
-                      <div
-                        className="text-xs font-semibold"
-                        style={{ color: "var(--text-secondary)" }}
-                      >
-                        {formatMesoCompact(variant.minPrice)}
+
+                    {/* Mobile Tier 3: Spread + Stock + Detail Cue */}
+                    <div
+                      className="mt-2.5 flex items-center justify-between gap-2 border-t pt-2 sm:hidden"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      <div className="flex items-center gap-2">
+                        <AvgSpreadBadge
+                          currentPrice={variant.minPrice}
+                          benchmark={benchmarkMap.get(benchKey)}
+                        />
+                        <span
+                          className="tabular-nums text-xs font-medium"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          在售 {variant.onSaleCount} 件
+                        </span>
                       </div>
-                    )}
-                  </div>
+                      <span
+                        className="inline-flex items-center gap-0.5 text-xs font-semibold"
+                        style={{ color: "var(--accent-text)" }}
+                      >
+                        詳情
+                        <ChevronRight size={13} aria-hidden="true" />
+                      </span>
+                    </div>
+                  </button>
 
-                  <AvgSpreadBadge
-                    currentPrice={variant.minPrice}
-                    benchmark={benchmarkMap.get(benchKey)}
-                  />
-
-                  <span
-                    className="tabular-nums whitespace-nowrap text-xs font-medium"
-                    style={{ color: "var(--text-secondary)" }}
-                  >
-                    在售 {variant.onSaleCount} 件
-                  </span>
-
+                  {/* Sibling Track Button */}
                   <button
                     type="button"
                     onClick={() => onTrack(variant)}
                     aria-label={isTracked ? `已在追蹤清單：${zhTw}` : `加入追蹤：${zhTw}`}
                     title="加入 5 分鐘低價追蹤"
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors hover:bg-[var(--bg-subtle)]"
+                    className="mt-0.5 inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors hover:bg-[var(--bg-subtle)]"
                     style={{
                       borderColor: isTracked ? "var(--accent)" : "var(--border)",
                       backgroundColor: isTracked ? "var(--accent-soft)" : "var(--bg-surface)",
@@ -955,7 +991,7 @@ export function JobSpotlightPanel({
                     ) : (
                       <Bookmark size={14} aria-hidden="true" />
                     )}
-                    <span>追蹤</span>
+                    <span className="hidden sm:inline">追蹤</span>
                   </button>
                 </div>
               </div>
