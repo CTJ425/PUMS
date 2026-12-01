@@ -25,8 +25,12 @@ export interface TooltipCardPayload {
   bs: string[];
   /** Decoded potential lines */
   pt: string[];
-  /** Sanitized upstream item icon filename (e.g. "item.png") */
+  /** Sanitized upstream item icon filename (e.g. "item_1402009.png") */
   ic?: string;
+  /** Korean item name for dictionary icon fallback */
+  ko?: string;
+  /** Item code for dictionary icon fallback */
+  cd?: string;
 }
 
 const MAX_ENCODED_LEN = 1800;
@@ -106,6 +110,12 @@ export function decodeTooltipPayload(encoded: string): TooltipCardPayload | null
     bs: (obj.bs as string[]).slice(0, 12),
     pt: (obj.pt as string[]).slice(0, 4),
     ...(typeof obj.ic === "string" && /^[^/\\?#]+\.png$/i.test(obj.ic) ? { ic: obj.ic } : {}),
+    ...(typeof obj.ko === "string" && obj.ko.trim() && obj.ko.length <= 80
+      ? { ko: obj.ko.trim() }
+      : {}),
+    ...(typeof obj.cd === "string" && obj.cd.trim() && obj.cd.length <= 24
+      ? { cd: obj.cd.trim() }
+      : {}),
   };
 }
 

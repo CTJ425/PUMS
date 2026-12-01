@@ -290,7 +290,9 @@ export function buildDealTooltipPayload(params: {
     ...(isCrafted ? { cr: true } : {}),
     bs: stats.slice(0, 10),
     pt: variant.potentials.slice(0, 4),
-    ic: `${variant.nameKo}.png`,
+    ic: variant.itemCode ? `${variant.nameKo}_${variant.itemCode}.png` : `${variant.nameKo}.png`,
+    ko: variant.nameKo,
+    ...(variant.itemCode ? { cd: variant.itemCode } : {}),
   };
 }
 
@@ -387,7 +389,10 @@ export function buildSpotlightDiscordEmbeds(params: {
       });
     }
 
-    const fileParam = encodeURIComponent(`${variant.nameKo}.png`);
+    const fileName = variant.itemCode
+      ? `${variant.nameKo}_${variant.itemCode}.png`
+      : `${variant.nameKo}.png`;
+    const fileParam = encodeURIComponent(fileName);
     const embed: Record<string, unknown> = {
       title: `${prefix}｜${jobLabel}・${slotLabel}：${zhName}`,
       color: reason === "price_drop" ? 0x15803d : 0xea580c,

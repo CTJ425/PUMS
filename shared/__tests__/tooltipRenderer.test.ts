@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildDealTooltipPayload } from "../discordPush.ts";
 import {
   buildSignedTooltipUrl,
   decodeTooltipPayload,
@@ -26,6 +27,8 @@ const SAMPLE_PAYLOAD: TooltipCardPayload = {
   bs: ["INT +4", "LUK +18", "物防 +41", "魔防 +20", "移速 +2"],
   pt: ["INT +9%", "INT +6%", "魔防 +6%"],
   ic: "test-shoe.png",
+  ko: "테스트신발",
+  cd: "1072001",
 };
 
 describe("tooltipCard codec & HMAC signature", () => {
@@ -48,6 +51,42 @@ describe("tooltipCard codec & HMAC signature", () => {
 
     const url = await buildSignedTooltipUrl("https://pums.ctj425.com", SAMPLE_PAYLOAD, "secret-key-123");
     expect(url).toMatch(/^https:\/\/pums\.ctj425\.com\/api\/card\/tooltip\?d=.+&s=[A-Za-z0-9_-]{22}$/);
+  });
+
+  it("buildDealTooltipPayload emits nameKo_itemCode.png, ko, and cd for icon lookup", () => {
+    const payload = buildDealTooltipPayload({
+      deal: {
+        reason: "new",
+        variant: {
+          variantId: "v1",
+          itemCode: "1082002",
+          mainType: "ARMOUR",
+          subType: "Gloves",
+          nameKo: "노가다 목장갑",
+          jobs: ["Warrior"],
+          minPrice: 50_000_000,
+          maxPrice: 50_000_000,
+          onSaleCount: 1,
+          hasMoreListings: false,
+          extra: null,
+          grade: 2,
+          gradeLabel: "稀有",
+          potentials: ["STR +6%"],
+          metricLabel: "STR +6%",
+          metricValue: "+6%",
+          numericMetric: 6,
+          matchedStat: "STR",
+          matchedStats: ["STR"],
+          ruleSummary: "STR % ≥ 6%",
+        },
+      },
+      slot: "armour_accessory",
+      resolveZhTwName: () => "褐色工作手套",
+      avgPrice: 60_000_000,
+    });
+    expect(payload.ic).toBe("노가다 목장갑_1082002.png");
+    expect(payload.ko).toBe("노가다 목장갑");
+    expect(payload.cd).toBe("1082002");
   });
 });
 

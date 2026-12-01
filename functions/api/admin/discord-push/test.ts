@@ -27,7 +27,7 @@ function redactErrorSummary(err: unknown): string {
 function buildSampleTestTooltipPayload(jobId: SpotlightJobId): TooltipCardPayload {
   const presets: Record<
     SpotlightJobId,
-    { t: string; st: string; j: string[]; m: string; bs: string[]; pt: string[] }
+    { t: string; st: string; j: string[]; m: string; bs: string[]; pt: string[]; ic: string }
   > = {
     warrior: {
       t: "測試範例・雙手劍 (+2)",
@@ -36,6 +36,7 @@ function buildSampleTestTooltipPayload(jobId: SpotlightJobId): TooltipCardPayloa
       m: "物攻 +32",
       bs: ["物攻 +118", "STR +16", "DEX +6"],
       pt: ["物攻 +16", "物攻 +16", "STR +6%"],
+      ic: "나무 야구 방망이_1402009.png",
     },
     archer: {
       t: "測試範例・長弓 (+2)",
@@ -44,6 +45,7 @@ function buildSampleTestTooltipPayload(jobId: SpotlightJobId): TooltipCardPayloa
       m: "物攻 +30",
       bs: ["物攻 +105", "DEX +18"],
       pt: ["物攻 +15", "物攻 +15", "DEX +6%"],
+      ic: "워 보우_1452002.png",
     },
     thief: {
       t: "測試範例・拳套 (+2)",
@@ -52,6 +54,7 @@ function buildSampleTestTooltipPayload(jobId: SpotlightJobId): TooltipCardPayloa
       m: "物攻 +30",
       bs: ["物攻 +68", "LUK +15"],
       pt: ["物攻 +15", "物攻 +15", "LUK +6%"],
+      ic: "가니어_1472000.png",
     },
     magician: {
       t: "測試範例・長杖 (+2)",
@@ -60,6 +63,7 @@ function buildSampleTestTooltipPayload(jobId: SpotlightJobId): TooltipCardPayloa
       m: "魔攻 +12%",
       bs: ["魔攻 +132", "INT +14", "LUK +6"],
       pt: ["魔攻 +6%", "魔攻 +6%", "INT +6%"],
+      ic: "나무 스태프_1382000.png",
     },
     pirate: {
       t: "測試範例・火槍 (+2)",
@@ -68,6 +72,7 @@ function buildSampleTestTooltipPayload(jobId: SpotlightJobId): TooltipCardPayloa
       m: "物攻 +30",
       bs: ["物攻 +92", "DEX +14"],
       pt: ["物攻 +15", "物攻 +15", "DEX +6%"],
+      ic: "피스톨_1492000.png",
     },
   };
   const preset = presets[jobId];
