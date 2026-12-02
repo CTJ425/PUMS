@@ -802,7 +802,12 @@ export async function renderTop5BoardPng(
   canvas.fillRect(3, 3, BOARD_WIDTH - 6, headerH - 3, [26, 38, 58]);
   canvas.fillRect(3, headerH - 1, BOARD_WIDTH - 6, 1, [212, 180, 96], 180);
 
-  const titleText = `【${board.jb}・${board.sl}】TOP ${board.it.length} 最低價看板 (${board.ru})`;
+  const firstRank = board.it[0]?.r ?? 1;
+  const lastRank = board.it[board.it.length - 1]?.r ?? board.it.length;
+  const titleText =
+    firstRank > 1
+      ? `【${board.jb}・${board.sl}】最低價看板 #${firstRank}-#${lastRank} (${board.ru})`
+      : `【${board.jb}・${board.sl}】TOP ${lastRank} 最低價看板 (${board.ru})`;
   canvas.drawText(12, 11, titleText, [253, 224, 71], true, BOARD_WIDTH - 110);
 
   const tsLabel = `快照 ${board.ts}`;
@@ -819,11 +824,14 @@ export async function renderTop5BoardPng(
       canvas.drawDashedHLine(10, rowY, BOARD_WIDTH - 20, [52, 66, 88]);
     }
 
-    // Rank pill (#1..#5)
+    // Rank pill (#1..#10)
     const rankCol = RANK_COLORS[item.r] ?? [148, 163, 184];
-    canvas.fillRect(10, rowY + 13, 24, 22, [11, 15, 25]);
-    canvas.strokeRect(10, rowY + 13, 24, 22, rankCol);
-    canvas.drawText(16, rowY + 18, `#${item.r}`, rankCol);
+    canvas.fillRect(10, rowY + 13, 26, 22, [11, 15, 25]);
+    canvas.strokeRect(10, rowY + 13, 26, 22, rankCol);
+    const rankLabel = `#${item.r}`;
+    const rankW = canvas.measureText(rankLabel);
+    const rankX = 10 + Math.max(2, Math.floor((26 - rankW) / 2));
+    canvas.drawText(rankX, rowY + 18, rankLabel, rankCol);
 
     // 40x40 Icon box
     const iconBox = 40;

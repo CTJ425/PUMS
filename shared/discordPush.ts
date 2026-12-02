@@ -23,6 +23,7 @@ export interface DiscordPushConfigDto {
   summaryEnabled: boolean;
   summaryHoursTw: number[];
   summaryReplacePrevious: boolean;
+  summaryTopN?: 5 | 10;
   updatedAt: string | null;
 }
 
@@ -545,6 +546,7 @@ export function buildTop5BoardPayload(params: {
   previousTop5Prices?: Readonly<Record<string, number>> | null;
   previousRank1VariantId?: string | null;
   snapshotTimeLabel: string;
+  rankOffset?: number;
 }): Top5BoardPayload {
   const {
     jobId,
@@ -557,6 +559,7 @@ export function buildTop5BoardPayload(params: {
     previousTop5Prices,
     previousRank1VariantId,
     snapshotTimeLabel,
+    rankOffset = 0,
   } = params;
   const jobLabel = SPOTLIGHT_JOBS[jobId].labelZh;
   const slotLabel = slot === "weapon" ? "武器" : "防具／飾品";
@@ -575,7 +578,7 @@ export function buildTop5BoardPayload(params: {
   const hasPrev = Boolean(previousTop5Prices && Object.keys(previousTop5Prices).length > 0);
 
   const items: Top5BoardItem[] = variants.slice(0, 5).map((v, idx) => {
-    const rank = idx + 1;
+    const rank = rankOffset + idx + 1;
     const prevPrice = previousTop5Prices?.[v.variantId];
     let tag: Top5BoardItem["tag"] = "HOLD";
     let dropPct: number | undefined;
@@ -635,6 +638,8 @@ export function buildSummaryDiscordEmbed(params: {
   staleWarning?: boolean;
   publicAppUrl?: string;
   nowIso: string;
+  summaryTopN?: 5 | 10;
+  rankRange?: string;
 }): Record<string, unknown> {
   const {
     jobId,
@@ -646,16 +651,19 @@ export function buildSummaryDiscordEmbed(params: {
     staleWarning = false,
     publicAppUrl,
     nowIso,
+    summaryTopN = 5,
+    rankRange,
   } = params;
   const jobLabel = SPOTLIGHT_JOBS[jobId].labelZh;
   const slotLabel = slot === "weapon" ? "武器" : "防具／飾品";
   const baseApp = publicAppUrl?.trim().replace(/\/+$/, "") || "";
+  const rangeSuffix = rankRange ? ` (${rankRange})` : "";
   const footerNote = staleWarning
     ? `⚠️ 快照超過 60 分鐘未更新・PUMS 交易所定時排行榜`
-    : `PUMS 交易所定時最低價 TOP 5・${jobLabel} ${slotLabel}`;
+    : `PUMS 交易所定時最低價 TOP ${summaryTopN}${rangeSuffix}・${jobLabel} ${slotLabel}`;
 
   const embed: Record<string, unknown> = {
-    title: `📊 定時 TOP 5 最低價｜${jobLabel}・${slotLabel}`,
+    title: `📊 定時 TOP ${summaryTopN} 最低價${rangeSuffix}｜${jobLabel}・${slotLabel}`,
     color: slot === "weapon" ? 0xd97706 : 0x2563eb,
     footer: { text: footerNote },
     timestamp: nowIso,

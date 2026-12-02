@@ -240,6 +240,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
   const [summaryEnabled, setSummaryEnabled] = useState(false);
   const [summaryHoursTw, setSummaryHoursTw] = useState<number[]>([12, 21]);
   const [summaryReplacePrevious, setSummaryReplacePrevious] = useState(false);
+  const [summaryTopN, setSummaryTopN] = useState<5 | 10>(10);
   const [jobs, setJobs] = useState<JobDraft[]>([]);
 
   // Tab 2: Metrics & Logs State
@@ -259,6 +260,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
       Array.isArray(state.config.summaryHoursTw) ? state.config.summaryHoursTw : [12, 21],
     );
     setSummaryReplacePrevious(Boolean(state.config.summaryReplacePrevious));
+    setSummaryTopN(state.config.summaryTopN === 5 ? 5 : 10);
     setJobs(toJobDrafts(state.jobs));
   }, []);
 
@@ -359,6 +361,7 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
           summaryEnabled,
           summaryHoursTw,
           summaryReplacePrevious,
+          summaryTopN,
         },
         jobs: jobs.map((j) => ({
           jobId: j.jobId,
@@ -707,20 +710,42 @@ export function AdminPage({ onBackToMarket }: AdminPageProps) {
                         checked={summaryEnabled}
                         onChange={(e) => setSummaryEnabled(e.target.checked)}
                       />
-                      <span>啟用定時最低價 TOP 5 排行榜（5 合 1 看板 PNG，台灣時間 UTC+8 整點發送）</span>
-                    </label>
-
-                    <label className="inline-flex cursor-pointer items-center gap-1.5">
-                      <input
-                        type="checkbox"
-                        disabled={!summaryEnabled}
-                        checked={summaryReplacePrevious}
-                        onChange={(e) => setSummaryReplacePrevious(e.target.checked)}
-                      />
-                      <span style={{ color: "var(--text-secondary)" }}>
-                        發送新排行榜時自動收回上一則舊訊息
+                      <span>
+                        啟用定時最低價 TOP {summaryTopN} 排行榜（台灣時間 UTC+8 整點發送，TOP 10 自動拆為 #1–#5 與 #6–#10 兩張看板）
                       </span>
                     </label>
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <label className="inline-flex items-center gap-1.5">
+                        <span style={{ color: "var(--text-secondary)" }}>筆數</span>
+                        <select
+                          disabled={!summaryEnabled}
+                          value={summaryTopN}
+                          onChange={(e) => setSummaryTopN(Number(e.target.value) === 5 ? 5 : 10)}
+                          className="rounded border px-2 py-0.5 text-xs font-semibold disabled:opacity-40"
+                          style={{
+                            borderColor: "var(--border)",
+                            backgroundColor: "var(--bg-canvas)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          <option value={10}>TOP 10（2 張 5 合 1）</option>
+                          <option value={5}>TOP 5（1 張 5 合 1）</option>
+                        </select>
+                      </label>
+
+                      <label className="inline-flex cursor-pointer items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          disabled={!summaryEnabled}
+                          checked={summaryReplacePrevious}
+                          onChange={(e) => setSummaryReplacePrevious(e.target.checked)}
+                        />
+                        <span style={{ color: "var(--text-secondary)" }}>
+                          發送新排行榜時自動收回上一則舊訊息
+                        </span>
+                      </label>
+                    </div>
                   </div>
 
                   <div className="space-y-2">

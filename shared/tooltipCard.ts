@@ -235,7 +235,7 @@ export async function decodeTop5BoardPayload(encoded: string): Promise<Top5Board
   for (const rawItem of obj.it) {
     if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) return null;
     const it = rawItem as Record<string, unknown>;
-    if (typeof it.r !== "number" || !Number.isInteger(it.r) || it.r < 1 || it.r > 5) return null;
+    if (typeof it.r !== "number" || !Number.isInteger(it.r) || it.r < 1 || it.r > 10) return null;
     if (typeof it.t !== "string" || !it.t.trim() || it.t.length > 80) return null;
     if (typeof it.st !== "string" || !it.st.trim() || it.st.length > 32) return null;
     if (typeof it.p !== "number" || !Number.isFinite(it.p) || it.p < 0) return null;

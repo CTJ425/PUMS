@@ -64,6 +64,7 @@ interface DiscordPushConfigRow {
   summary_enabled?: boolean;
   summary_hours_tw?: number[];
   summary_replace_previous?: boolean;
+  summary_top_n?: number;
   last_summary_slot_key?: string | null;
 }
 
@@ -904,8 +905,9 @@ async function runSummaryDispatchTick(params: {
     snapByScope.set(row.scope_key, row);
   }
 
-  // 4. Compute Top-5 per (job, slot) & collect variantIds for 1 batch benchmark_cache read
-  const top5ByJobSlot = new Map<string, { variants: SpotlightVariant[]; staleWarning: boolean }>();
+  // 4. Compute Top-N (5 or 10) per (job, slot) & collect variantIds for 1 batch benchmark_cache read
+  const summaryTopN: 5 | 10 = pushCfg.summary_top_n === 5 ? 5 : 10;
+  const topNByJobSlot = new Map<string, { variants: SpotlightVariant[]; staleWarning: boolean }>();
   const allVariantIds = new Set<string>();
 
   for (const job of eligibleJobs) {
@@ -914,12 +916,12 @@ async function runSummaryDispatchTick(params: {
       const fetchedMs = snap?.fetched_at ? Date.parse(snap.fetched_at) : NaN;
       const staleWarning = !Number.isFinite(fetchedMs) || nowMs - fetchedMs > SUMMARY_STALE_WARNING_MS;
       const rawVariants = snap?.payload?.variants ?? [];
-      const top5 = rawVariants
+      const topItems = rawVariants
         .filter((v) => s.maxPrice == null || v.minPrice <= s.maxPrice)
         .toSorted((a, b) => a.minPrice - b.minPrice || b.onSaleCount - a.onSaleCount)
-        .slice(0, 5);
-      top5ByJobSlot.set(`${job.rule.job_id}:${s.slot}`, { variants: top5, staleWarning });
-      for (const v of top5) allVariantIds.add(v.variantId);
+        .slice(0, summaryTopN);
+      topNByJobSlot.set(`${job.rule.job_id}:${s.slot}`, { variants: topItems, staleWarning });
+      for (const v of topItems) allVariantIds.add(v.variantId);
     }
   }
 
@@ -957,43 +959,76 @@ async function runSummaryDispatchTick(params: {
     };
 
     for (const s of job.slots) {
-      const entry = top5ByJobSlot.get(`${job.rule.job_id}:${s.slot}`) ?? {
+      const entry = topNByJobSlot.get(`${job.rule.job_id}:${s.slot}`) ?? {
         variants: [],
         staleWarning: true,
       };
       const prevSlotPrices = job.rule.last_summary_top5?.[s.slot] ?? null;
       const prevRank1 = findPreviousRank1VariantId(prevSlotPrices);
 
-      let boardUrl: string | undefined;
-      if (publicAppUrl && entry.variants.length > 0) {
-        const boardPayload = buildTop5BoardPayload({
-          jobId: job.rule.job_id,
-          slot: s.slot,
-          op: s.op,
-          threshold: s.threshold,
-          variants: entry.variants,
-          resolveZhTwName,
-          avgPriceByVariantId: avgMap,
-          previousTop5Prices: prevSlotPrices,
-          previousRank1VariantId: prevRank1,
-          snapshotTimeLabel: timeLabel,
-        });
-        boardUrl = (await buildSignedBoardUrl(publicAppUrl, boardPayload, serviceKey)) ?? undefined;
-      }
+      if (entry.variants.length === 0) {
+        embeds.push(
+          buildSummaryDiscordEmbed({
+            jobId: job.rule.job_id,
+            slot: s.slot,
+            op: s.op,
+            threshold: s.threshold,
+            itemCount: 0,
+            staleWarning: entry.staleWarning,
+            publicAppUrl,
+            nowIso,
+            summaryTopN,
+          }),
+        );
+      } else {
+        const chunks: Array<{ slice: SpotlightVariant[]; offset: number; range?: string }> = [];
+        if (summaryTopN === 10 && entry.variants.length > 5) {
+          chunks.push({ slice: entry.variants.slice(0, 5), offset: 0, range: "#1–#5" });
+          chunks.push({
+            slice: entry.variants.slice(5, 10),
+            offset: 5,
+            range: `#6–#${entry.variants.length}`,
+          });
+        } else {
+          chunks.push({ slice: entry.variants.slice(0, 5), offset: 0 });
+        }
 
-      embeds.push(
-        buildSummaryDiscordEmbed({
-          jobId: job.rule.job_id,
-          slot: s.slot,
-          op: s.op,
-          threshold: s.threshold,
-          boardUrl,
-          itemCount: entry.variants.length,
-          staleWarning: entry.staleWarning,
-          publicAppUrl,
-          nowIso,
-        }),
-      );
+        for (const chunk of chunks) {
+          let boardUrl: string | undefined;
+          if (publicAppUrl) {
+            const boardPayload = buildTop5BoardPayload({
+              jobId: job.rule.job_id,
+              slot: s.slot,
+              op: s.op,
+              threshold: s.threshold,
+              variants: chunk.slice,
+              resolveZhTwName,
+              avgPriceByVariantId: avgMap,
+              previousTop5Prices: prevSlotPrices,
+              previousRank1VariantId: prevRank1,
+              snapshotTimeLabel: timeLabel,
+              rankOffset: chunk.offset,
+            });
+            boardUrl = (await buildSignedBoardUrl(publicAppUrl, boardPayload, serviceKey)) ?? undefined;
+          }
+
+          embeds.push(
+            buildSummaryDiscordEmbed({
+              jobId: job.rule.job_id,
+              slot: s.slot,
+              op: s.op,
+              threshold: s.threshold,
+              boardUrl,
+              itemCount: entry.variants.length,
+              staleWarning: entry.staleWarning,
+              publicAppUrl,
+              nowIso,
+              summaryTopN,
+              rankRange: chunk.range,
+            }),
+          );
+        }
+      }
 
       const curPrices: Record<string, number> = {};
       for (const v of entry.variants) {
@@ -1010,7 +1045,7 @@ async function runSummaryDispatchTick(params: {
     const postRes = await postToDiscordWebhook(
       job.targetUrl,
       {
-        username: `PUMS ${SPOTLIGHT_JOBS[job.rule.job_id].labelZh}定時 TOP 5`,
+        username: `PUMS ${SPOTLIGHT_JOBS[job.rule.job_id].labelZh}定時 TOP ${summaryTopN}`,
         embeds,
       },
       budget,

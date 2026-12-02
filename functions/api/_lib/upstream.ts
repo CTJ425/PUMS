@@ -15,6 +15,10 @@ export interface PagesEnv {
   UPSTREAM_RELAY_URL?: string;
   /** Shared secret sent as X-Relay-Secret to the Egress Relay */
   UPSTREAM_RELAY_SECRET?: string;
+  /** Discord Application Public Key (hex) for Ed25519 HTTP Interactions verification */
+  DISCORD_PUBLIC_KEY?: string;
+  /** Optional public app URL override for Discord links & signed card URLs */
+  PUBLIC_APP_URL?: string;
 }
 
 export const UPSTREAM_BASE = "https://rebirth-maple.com";

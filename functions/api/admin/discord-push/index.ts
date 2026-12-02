@@ -36,6 +36,7 @@ export interface DiscordPushConfigRow {
   summary_enabled?: boolean;
   summary_hours_tw?: number[];
   summary_replace_previous?: boolean;
+  summary_top_n?: number;
   updated_at: string | null;
 }
 
@@ -63,7 +64,7 @@ export interface DiscordJobRuleRow {
 }
 
 const PUBLIC_CFG_COLS =
-  "id,enabled,cooldown_minutes,top_n,push_on_price_drop,min_drop_pct,summary_enabled,summary_hours_tw,summary_replace_previous,updated_at";
+  "id,enabled,cooldown_minutes,top_n,push_on_price_drop,min_drop_pct,summary_enabled,summary_hours_tw,summary_replace_previous,summary_top_n,updated_at";
 const PUBLIC_JOB_COLS =
   "job_id,enabled,webhook_id,webhook_preview,push_weapon,weapon_op,weapon_threshold,weapon_max_price,push_armour,armour_op,armour_threshold,armour_max_price,weapon_baseline_seeded,armour_baseline_seeded,last_weapon_scanned_at,last_armour_scanned_at,last_test_sent_at,last_error,updated_at";
 
@@ -100,6 +101,7 @@ function toConfigDto(row: DiscordPushConfigRow | null): DiscordPushConfigDto {
       summaryEnabled: false,
       summaryHoursTw: [12, 21],
       summaryReplacePrevious: false,
+      summaryTopN: 10,
       updatedAt: null,
     };
   }
@@ -118,6 +120,7 @@ function toConfigDto(row: DiscordPushConfigRow | null): DiscordPushConfigDto {
     summaryEnabled: Boolean(row.summary_enabled ?? false),
     summaryHoursTw: [...new Set(rawHours)].sort((a, b) => a - b),
     summaryReplacePrevious: Boolean(row.summary_replace_previous ?? false),
+    summaryTopN: row.summary_top_n === 5 ? 5 : 10,
     updatedAt: row.updated_at,
   };
 }
@@ -248,6 +251,7 @@ interface PutPayload {
     summaryEnabled?: unknown;
     summaryHoursTw?: unknown;
     summaryReplacePrevious?: unknown;
+    summaryTopN?: unknown;
   };
   jobs?: Array<{
     jobId?: unknown;
@@ -325,6 +329,13 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
       typeof cfgIn.summaryReplacePrevious === "boolean"
         ? cfgIn.summaryReplacePrevious
         : current.state.config.summaryReplacePrevious;
+    const summaryTopN: 5 | 10 =
+      cfgIn.summaryTopN === 5 || cfgIn.summaryTopN === 10
+        ? cfgIn.summaryTopN
+        : (current.state.config.summaryTopN ?? 10);
+    if (cfgIn.summaryTopN !== undefined && cfgIn.summaryTopN !== 5 && cfgIn.summaryTopN !== 10) {
+      return privateJsonResponse({ error: "定時排行榜筆數僅支援 TOP 5 或 TOP 10。" }, 400);
+    }
     let summaryHoursTw = current.state.config.summaryHoursTw;
     if (cfgIn.summaryHoursTw !== undefined) {
       if (!Array.isArray(cfgIn.summaryHoursTw)) {
@@ -509,6 +520,7 @@ export const onRequestPut: PagesFunction<PagesEnv> = async ({ request, env }) =>
             summary_enabled: summaryEnabled,
             summary_hours_tw: summaryHoursTw,
             summary_replace_previous: summaryReplacePrevious,
+            summary_top_n: summaryTopN,
           },
         ]),
       },

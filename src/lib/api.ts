@@ -364,6 +364,7 @@ export interface SaveDiscordPushPayload {
     summaryEnabled: boolean;
     summaryHoursTw: number[];
     summaryReplacePrevious: boolean;
+    summaryTopN?: 5 | 10;
   };
   jobs: Array<{
     jobId: SpotlightJobId;
